@@ -9,7 +9,7 @@ Shadow is an ultra-fast version control engine leveraging operating system Copy-
 ## Key Features
 
 - **Copy-on-Write Workspaces**: Instant physical directories via kernel reflink cloning (`FICLONE`). Storage starts at ~0 bytes — files share disk extents with the project until you edit them, then only the modified extents are copied. On filesystems without reflink support, shadow transparently falls back to full byte copies.
-- **Selective Cloning**: Engine state, `.git`, `node_modules/` and build output in `target/` are never copied into workspaces (a source folder that happens to be called `target` is); builds and dependencies stay isolated per workspace. `shadow new` warns before cloning very large trees (> 1 GiB or > 50k tracked files), where copy-fallback filesystems would pay the full cost.
+- **Selective Cloning**: Engine state, `.git`, dependencies, caches and build output are never copied into workspaces (see [Dependencies](#dependencies)). `shadow new` warns before cloning very large trees (> 1 GiB or > 50k tracked files), where copy-fallback filesystems would pay the full cost.
 - **Interactive Subshell Checkout**: `shadow checkout <name>` spawns an interactive shell locked inside the workspace directory. Type `exit` to return to the root.
 - **Dual Merge Architecture**:
   - **Root Promotion**: Squashed HEAD promotion back to project root `main` via atomic staging swaps (`std::fs::rename`).
@@ -173,6 +173,23 @@ my-project/
 
 File contents, the executable bit, and symlinks that point inside the project.
 Symlinks leading out of the project are copied into workspaces but never merged back.
+
+---
+
+## Dependencies
+
+These folders are never copied, tracked or merged: `node_modules/`, Python virtual
+environments, `target/` next to a `Cargo.toml`, `pom.xml` or `build.sbt`, `.next`,
+`.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache`, `.gradle`, `.tox`, `__pycache__`,
+and any folder with a `CACHEDIR.TAG` file.
+
+- **Node**: install once in the project. Workspaces live inside it, so Node and
+  `npm run` find its `node_modules/` by themselves. Run `npm install` in a workspace
+  only if it needs different packages.
+- **Monorepos**: a package's own `node_modules/` is not found from a workspace, and
+  linked local packages resolve to the project's copy, not the workspace's. Install in
+  the workspace in both cases.
+- **Python**: activate the project's virtual environment, then work in the workspace.
 
 ---
 

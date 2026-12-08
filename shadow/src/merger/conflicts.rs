@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::co_w::cow;
 use crate::engine::snapshot::{self, Blob, FileEntry, Kind, Manifest, sha256};
 use crate::engine::workspace::Engine;
 use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
@@ -223,6 +224,8 @@ fn merge_onto(
     let paths: Vec<String> = snapshot::diff(&base, &ours)
         .into_iter()
         .map(|c| c.path)
+        // The project may have stopped tracking a folder since.
+        .filter(|path| !cow::in_generated(engine.root(), path))
         .collect();
 
     // Baseline manifests are plain files, so treat every key as hostile

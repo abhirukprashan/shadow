@@ -233,11 +233,16 @@ impl Engine {
     }
 
     /// Load the baseline manifest recorded at creation time.
+    ///
+    /// Leaves out folders that are no longer tracked in the workspace, or their
+    /// files would look deleted and a merge would delete them from the project.
     pub fn baseline(&self, ws: &Workspace) -> Result<Manifest> {
         let path = Path::new(&ws.path).join(BASELINE_FILE);
         let raw = fs::read(&path)
             .with_context(|| format!("missing baseline manifest for '{}'", ws.name))?;
-        Ok(serde_json::from_slice(&raw)?)
+        let mut manifest: Manifest = serde_json::from_slice(&raw)?;
+        manifest.retain(|rel, _| !cow::in_generated(Path::new(&ws.path), rel));
+        Ok(manifest)
     }
 
     /// Directory holding the workspace's pristine base tree (merge base).

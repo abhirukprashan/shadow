@@ -294,6 +294,95 @@ fn source_folders_called_target_are_kept_and_build_output_is_not() {
     assert_eq!(read(proj.path().join("target/x")), "x\n");
 }
 
+/// Create `rel` (and its parents) below `root`.
+fn put(root: &Path, rel: &str, data: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, data).unwrap();
+}
+
+#[test]
+fn dependency_and_cache_folders_are_not_copied_or_merged() {
+    let heavy = [
+        "node_modules/p/i.js",
+        "packages/a/node_modules/p/i.js",
+        "env/lib/site.py",
+        "app/.next/cache",
+        "src/__pycache__/m.pyc",
+        "anycache/blob",
+    ];
+    let proj = project(&[("f.txt", "base\n")]);
+    put(proj.path(), "env/pyvenv.cfg", "");
+    put(proj.path(), "anycache/CACHEDIR.TAG", "");
+    put(proj.path(), "build/keep.txt", "may be source\n");
+    for rel in heavy {
+        put(proj.path(), rel, "root\n");
+    }
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    assert!(file(&ws, "build/keep.txt").exists());
+    for rel in heavy {
+        assert!(!file(&ws, rel).exists(), "{rel} was copied");
+        assert!(!file(&ws, ".shadow-baseline").join(rel).exists());
+    }
+
+    // A workspace may install its own; that stays in the workspace.
+    put(Path::new(&ws.path), "env/pyvenv.cfg", "");
+    put(Path::new(&ws.path), "env/lib/site.py", "ws\n");
+    put(Path::new(&ws.path), "node_modules/p/i.js", "ws\n");
+    fs::write(file(&ws, "f.txt"), "ws\n").unwrap();
+    let report = conflicts::promote(&engine, "dev").unwrap();
+    assert_eq!(report.written, ["f.txt"]);
+    for rel in heavy {
+        assert_eq!(read(proj.path().join(rel)), "root\n");
+    }
+}
+
+#[test]
+fn folders_that_stop_being_tracked_are_not_deleted_or_overwritten() {
+    // `marked` says where the folder turns into build output after branching.
+    for marked in ["root", "workspace"] {
+        let proj = project(&[("f.txt", "base\n")]);
+        put(proj.path(), "target/x", "base\n");
+        put(proj.path(), "target/y", "base\n");
+        let engine = Engine::open(proj.path()).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        assert!(file(&ws, "target/x").exists());
+
+        let side = match marked {
+            "root" => proj.path(),
+            _ => Path::new(&ws.path),
+        };
+        put(side, "target/CACHEDIR.TAG", "");
+        fs::write(file(&ws, "target/x"), "ws\n").unwrap();
+        fs::remove_file(file(&ws, "target/y")).unwrap();
+        fs::write(file(&ws, "f.txt"), "ws\n").unwrap();
+
+        let report = conflicts::promote(&engine, "dev").unwrap();
+        assert!(report.clean, "{marked}");
+        assert_eq!(report.written, ["f.txt"], "{marked}");
+        assert!(report.deleted.is_empty(), "{marked}");
+        assert_eq!(read(proj.path().join("target/x")), "base\n");
+        assert_eq!(read(proj.path().join("target/y")), "base\n");
+    }
+}
+
+#[test]
+fn exec_does_not_give_each_workspace_its_own_npm_cache() {
+    let proj = project(&[("f.txt", "base\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(proj.path(), &["exec", "dev", "--", "env"])
+        .env("npm_config_cache", "/shared/npm")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("npm_config_cache=/shared/npm\n"));
+}
+
 #[test]
 fn checkpoints_can_be_restored_and_the_restore_undone() {
     let proj = project(&[("f.txt", "base\n"), ("gone.txt", "base\n")]);

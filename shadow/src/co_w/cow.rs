@@ -11,8 +11,8 @@ use walkdir::WalkDir;
 /// Internal directories that must never be copied into a workspace. This
 /// includes engine state (which would recurse) and per-workspace build
 /// artifacts (`node_modules/`, `.shadow-artifacts/`) which are isolated per
-/// workspace rather than shared. `target/` needs a closer look: see
-/// [`is_build_target`].
+/// workspace rather than shared. Folders that need a closer look are
+/// handled by [`is_generated`].
 pub const RESERVED_DIRS: &[&str] = &[
     ".shadow",
     ".shadow-workspaces",
@@ -37,14 +37,42 @@ pub fn is_reserved(rel: &Path) -> bool {
     })
 }
 
-/// Whether `dir` is build output rather than a source folder that happens to be
-/// called `target` (e.g. `src/target/`).
-fn is_build_target(dir: &Path) -> bool {
-    dir.file_name().is_some_and(|n| n == "target")
-        && (dir.join("CACHEDIR.TAG").exists()
-            || ["Cargo.toml", "pom.xml", "build.sbt"]
+/// Folders that tools fill with caches and build output.
+const GENERATED_DIRS: &[&str] = &[
+    "__pycache__",
+    ".gradle",
+    ".next",
+    ".nuxt",
+    ".parcel-cache",
+    ".svelte-kit",
+    ".tox",
+    ".turbo",
+];
+
+/// Whether `dir` holds installed dependencies, caches or build output, which
+/// are large, easy to recreate, and never copied, tracked or merged.
+///
+/// Names that projects also use for source code (`dist`, `build`, `vendor`) are
+/// left alone, and `target` only counts next to a build file that produces it.
+fn is_generated(dir: &Path) -> bool {
+    let named = |name: &str| dir.file_name().is_some_and(|n| n == name);
+    GENERATED_DIRS.iter().any(|name| named(name))
+        || dir.join("CACHEDIR.TAG").exists()
+        // A Python virtual environment, whatever it is called.
+        || dir.join("pyvenv.cfg").exists()
+        || named("target")
+            && ["Cargo.toml", "pom.xml", "build.sbt"]
                 .iter()
-                .any(|f| dir.with_file_name(f).exists()))
+                .any(|f| dir.with_file_name(f).exists())
+}
+
+/// Whether `rel` lies in a folder below `root` that [`walk`] leaves out.
+pub fn in_generated(root: &Path, rel: &str) -> bool {
+    Path::new(rel)
+        .ancestors()
+        .skip(1)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .any(|dir| is_generated(&root.join(dir)))
 }
 
 /// Walk everything below `root` that belongs to the project, directories before
@@ -56,7 +84,7 @@ pub fn walk(root: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEnt
         .into_iter()
         .filter_entry(move |e| {
             !is_reserved(e.path().strip_prefix(root).unwrap_or(e.path()))
-                && !(e.file_type().is_dir() && is_build_target(e.path()))
+                && !(e.file_type().is_dir() && is_generated(e.path()))
         })
 }
 

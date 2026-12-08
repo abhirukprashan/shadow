@@ -267,7 +267,8 @@ fn cmd_exec(engine: Engine, name: &str, cmd: Vec<String>) -> Result<()> {
     // before running a command of unknown length.
     drop(engine);
 
-    // Local artifact isolation: keep compiler/test caches inside the workspace.
+    // Local artifact isolation: keep build output inside the workspace. npm's
+    // download cache is safe to share, and saves downloading everything again.
     let artifacts = ws_path.join(".shadow-artifacts");
     std::fs::create_dir_all(&artifacts)?;
 
@@ -275,7 +276,6 @@ fn cmd_exec(engine: Engine, name: &str, cmd: Vec<String>) -> Result<()> {
     command.args(&cmd[1..]);
     command.current_dir(ws_path);
     command.env("CARGO_TARGET_DIR", artifacts.join("target"));
-    command.env("npm_config_cache", artifacts.join("npm"));
     command.env("NODE_PATH", ws_path.join("node_modules"));
     command.env("SHADOW_WORKSPACE", &ws.name);
     command.env("SHADOW_WORKSPACE_PATH", ws_path);
@@ -459,7 +459,7 @@ fn warn_if_large(engine: &Engine) {
         };
         eprintln!(
             "{} large project tree: {} across {files} files — each workspace clones all \
-             of it ({cost}); reserved dirs (.git, target/, node_modules/) are excluded",
+             of it ({cost}); .git, dependencies, caches and build output are excluded",
             "!".yellow(),
             humanize_bytes(bytes),
         );
