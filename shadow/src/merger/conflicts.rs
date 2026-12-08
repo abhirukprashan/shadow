@@ -14,21 +14,26 @@
 //! and are delivered either to a TTY or as a machine-readable
 //! `.shadow/conflicts.json` manifest.
 //!
+//! Edits made to the staged conflict files are picked up by the next merge
+//! (see [`save_staged_edits`]), so resolving them there and retrying works.
+//!
 //! Decisions are evaluated in parallel (one task per changed path) and files
 //! whose content is provably identical on both sides (via the manifests'
 //! hashes) are read from disk at most once.
 
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::engine::snapshot::{self, Manifest};
 use crate::engine::workspace::Engine;
 use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
 use crate::merger::merger;
-use crate::storage::models::OperationLog;
+use crate::storage::models::{OperationLog, Workspace};
 
 /// Which flavour of merge is being performed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +57,10 @@ pub struct FileConflict {
     pub path: String,
     pub staged_path: PathBuf,
     pub hunks: Vec<ConflictHunk>,
+    /// Identifies the exact inputs that conflicted; see [`fingerprint`].
+    fingerprint: String,
+    /// Hash of the staged file as written, `None` when nothing was staged.
+    staged_hash: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,7 +86,8 @@ impl MergeReport {
 enum Decision {
     Write(String, Vec<u8>),
     Delete(String),
-    Conflict(String, Vec<ConflictHunk>, Option<Vec<u8>>),
+    /// Path, hunks, content to stage, fingerprint.
+    Conflict(String, Vec<ConflictHunk>, Option<Vec<u8>>, String),
 }
 
 /// Following a symlink here would let a crafted workspace promote arbitrary
@@ -88,6 +98,24 @@ fn read_opt(dir: &Path, rel: &str) -> Result<Option<Vec<u8>>> {
         Ok(md) if md.file_type().is_file() => Ok(Some(std::fs::read(path)?)),
         _ => Ok(None),
     }
+}
+
+/// Identify a conflict by its path and the content hashes of its three inputs.
+///
+/// A saved resolution only applies to the inputs it was made for: if any side
+/// changes afterwards, the fingerprint differs and the conflict is raised anew.
+fn fingerprint(path: &str, base: Option<&str>, ours: Option<&str>, theirs: Option<&str>) -> String {
+    sha256(format!("{path}\0{base:?}\0{ours:?}\0{theirs:?}").as_bytes())
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn has_conflict_markers(bytes: &[u8]) -> bool {
+    bytes
+        .split(|b| *b == b'\n')
+        .any(|line| line.starts_with(b"<<<<<<< ") || line.starts_with(b">>>>>>> "))
 }
 
 /// Three-way merge of a single path's contents.
@@ -101,6 +129,7 @@ fn merge_path(
     theirs: Option<Vec<u8>>,
     ours_label: &str,
     theirs_label: &str,
+    id: String,
 ) -> Decision {
     match ours {
         None => {
@@ -113,7 +142,7 @@ fn merge_path(
                 }
                 (Some(b), Some(t)) if b == t => Decision::Delete(path.to_string()),
                 // Deleted on our side but modified on theirs.
-                _ => Decision::Conflict(path.to_string(), binary_hunks(), None),
+                _ => Decision::Conflict(path.to_string(), binary_hunks(), None, id),
             }
         }
         Some(o) => {
@@ -164,6 +193,7 @@ fn merge_path(
                                     path.to_string(),
                                     conflicts,
                                     Some(diff3::join_lines(&lines).into_bytes()),
+                                    id,
                                 );
                             }
                         }
@@ -171,7 +201,7 @@ fn merge_path(
                 }
 
                 // Binary (or non-UTF-8) conflict: keep our bytes for inspection.
-                Decision::Conflict(path.to_string(), binary_hunks(), Some(o))
+                Decision::Conflict(path.to_string(), binary_hunks(), Some(o), id)
             } else if base.as_deref() == Some(o.as_slice()) {
                 // We did not change it and theirs deleted it: propagate delete.
                 Decision::Delete(path.to_string())
@@ -180,7 +210,7 @@ fn merge_path(
                 Decision::Write(path.to_string(), o)
             } else {
                 // Theirs deleted but we modified it.
-                Decision::Conflict(path.to_string(), binary_hunks(), Some(o))
+                Decision::Conflict(path.to_string(), binary_hunks(), Some(o), id)
             }
         }
     }
@@ -200,38 +230,34 @@ fn binary_hunks() -> Vec<ConflictHunk> {
     }]
 }
 
-/// Evaluate every path that the *source* side changed, in parallel.
+/// Merge everything `ws` changed since its own baseline onto the project root.
 ///
-/// When `theirs_is_target` is set (promotion), paths changed only on the
-/// theirs/root side are skipped entirely: the outcome would write the root's
-/// own bytes back over itself (or delete an already-absent file), which is a
-/// no-op. This keeps promotion cost proportional to the workspace's changes
-/// rather than to churn on both sides.
+/// `prior` (with the label of the workspace it came from) holds decisions
+/// already taken for an earlier workspace; they stand in for the root's copy of
+/// those paths. The result contains `prior` plus this workspace's decisions.
+///
+/// Paths changed only in the root are skipped entirely: the outcome would write
+/// the root's own bytes back over itself. This keeps the cost proportional to
+/// the workspace's changes.
 ///
 /// Content hashes from the manifests are used to avoid reading a file from
 /// multiple directories when its bytes are provably identical.
-#[allow(clippy::too_many_arguments)] // a paths+manifests bundle would obscure callers more than it helps
-fn decisions(
-    base_dir: &Path,
-    ours_dir: &Path,
-    theirs_dir: &Path,
-    base: &Manifest,
-    ours: &Manifest,
-    theirs: &Manifest,
-    ours_label: &str,
-    theirs_label: &str,
-    theirs_is_target: bool,
-) -> Result<Vec<Decision>> {
-    use std::collections::BTreeSet;
-    let mut paths: BTreeSet<String> = BTreeSet::new();
-    for c in snapshot::diff(base, ours) {
-        paths.insert(c.path);
-    }
-    if !theirs_is_target {
-        for c in snapshot::diff(base, theirs) {
-            paths.insert(c.path);
-        }
-    }
+fn merge_onto(
+    engine: &Engine,
+    ws: &Workspace,
+    root: &Manifest,
+    mut prior: BTreeMap<String, Decision>,
+    prior_label: &str,
+    used: &mut Vec<String>,
+) -> Result<BTreeMap<String, Decision>> {
+    let base_dir = engine.baseline_dir(ws);
+    let ours_dir = Path::new(&ws.path);
+    let base = engine.baseline(ws)?;
+    let ours = engine.workspace_manifest(ws)?;
+    let paths: Vec<String> = snapshot::diff(&base, &ours)
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
 
     // Baseline manifests are plain files, so treat every key as hostile
     // before it touches the filesystem.
@@ -239,28 +265,101 @@ fn decisions(
         merger::sanitize_rel(p)?;
     }
 
-    paths
+    let merged = paths
         .into_par_iter()
+        // An unresolved conflict has no content to merge onto yet.
+        .filter(|path| !matches!(prior.get(path), Some(Decision::Conflict(..))))
         .map(|path| {
             let bh = base.get(&path).map(|e| e.hash.as_str());
             let oh = ours.get(&path).map(|e| e.hash.as_str());
-            let th = theirs.get(&path).map(|e| e.hash.as_str());
+            let th = root.get(&path).map(|e| e.hash.as_str());
 
-            let b = read_opt(base_dir, &path)?;
+            let b = read_opt(&base_dir, &path)?;
             // Same hash on both sides ⇒ same bytes: read once, reuse.
             let o = if oh == bh {
                 b.clone()
             } else {
                 read_opt(ours_dir, &path)?
             };
-            let t = if th == bh {
-                b.clone()
-            } else {
-                read_opt(theirs_dir, &path)?
+            let (t, theirs_hash, theirs_label) = match prior.get(&path) {
+                Some(Decision::Write(_, bytes)) => {
+                    (Some(bytes.clone()), Some(sha256(bytes)), prior_label)
+                }
+                Some(_) => (None, None, prior_label),
+                None if th == bh => (b.clone(), th.map(String::from), "root"),
+                None => (
+                    read_opt(engine.root(), &path)?,
+                    th.map(String::from),
+                    "root",
+                ),
             };
-            Ok(merge_path(&path, b, o, t, ours_label, theirs_label))
+            let id = fingerprint(&path, bh, oh, theirs_hash.as_deref());
+            let decision = merge_path(&path, b, o, t, &ws.name, theirs_label, id);
+            Ok((path, decision))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+
+    for (path, decision) in merged {
+        prior.insert(path, apply_saved_edit(engine, decision, used)?);
+    }
+    Ok(prior)
+}
+
+/// Keep the edits a user or agent made to the staged conflict files.
+///
+/// Staging is wiped by every merge, so this must run first. Each edited file is
+/// stored under its conflict's fingerprint. A missing file is not an edit:
+/// clearing out staging must never delete anything from the project.
+fn save_staged_edits(engine: &Engine) -> Result<()> {
+    let json_path = engine.conflicts_json_path();
+    if !json_path.exists() {
+        return Ok(());
+    }
+    let manifest: ConflictManifest = serde_json::from_slice(&std::fs::read(&json_path)?)
+        .with_context(|| {
+            format!(
+                "cannot read {}; delete it to discard any staged conflict resolutions",
+                json_path.display()
+            )
+        })?;
+    for c in manifest.conflicts {
+        // The manifest is a plain file: never trust it to name paths. An empty
+        // fingerprint means an older version of shadow wrote it.
+        merger::sanitize_rel(&c.path)?;
+        if c.fingerprint.len() != 64 || !c.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if let Some(bytes) = read_opt(engine.staging_dir(), &c.path)?
+            && Some(sha256(&bytes)) != c.staged_hash
+        {
+            write_into(&engine.resolutions_dir(), &c.fingerprint, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Replace a conflict with the user's saved edit of it, if there is one.
+///
+/// An edit that still contains conflict markers is unfinished: it stays a
+/// conflict, but is staged again as the user left it.
+fn apply_saved_edit(
+    engine: &Engine,
+    decision: Decision,
+    used: &mut Vec<String>,
+) -> Result<Decision> {
+    let Decision::Conflict(path, hunks, staged, fp) = decision else {
+        return Ok(decision);
+    };
+    Ok(match read_opt(&engine.resolutions_dir(), &fp)? {
+        Some(saved) if has_conflict_markers(&saved) => {
+            Decision::Conflict(path, hunks, Some(saved), fp)
+        }
+        Some(saved) => {
+            used.push(fp);
+            Decision::Write(path, saved)
+        }
+        None => Decision::Conflict(path, hunks, staged, fp),
+    })
 }
 
 fn write_into(dir: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
@@ -282,25 +381,11 @@ fn remove_from(dir: &Path, rel: &str) {
 /// Promotion merge: squash a workspace's HEAD into the project root.
 pub fn promote(engine: &Engine, name: &str) -> Result<MergeReport> {
     let ws = engine.find(name)?;
-    let base_dir = engine.baseline_dir(&ws);
-    let ours_dir = PathBuf::from(&ws.path);
-    let theirs_dir = engine.root().to_path_buf();
+    save_staged_edits(engine)?;
 
-    let base = engine.baseline(&ws)?;
-    let ours = engine.workspace_manifest(&ws)?;
-    let theirs = engine.root_manifest()?;
-
-    let decisions = decisions(
-        &base_dir,
-        &ours_dir,
-        &theirs_dir,
-        &base,
-        &ours,
-        &theirs,
-        name,
-        "root",
-        true,
-    )?;
+    let root = engine.root_manifest()?;
+    let mut used = Vec::new();
+    let decisions = merge_onto(engine, &ws, &root, BTreeMap::new(), "root", &mut used)?;
 
     let report = finalize(
         engine,
@@ -309,6 +394,7 @@ pub fn promote(engine: &Engine, name: &str) -> Result<MergeReport> {
         &[name.to_string()],
         "root",
         None,
+        &used,
     )?;
 
     // A fully promoted workspace is consumed: directory reclaimed, record
@@ -323,16 +409,17 @@ pub fn promote(engine: &Engine, name: &str) -> Result<MergeReport> {
 fn finalize(
     engine: &Engine,
     kind: MergeKind,
-    decisions: &[Decision],
+    decisions: &BTreeMap<String, Decision>,
     sources: &[String],
     target_label: &str,
     output_workspace: Option<&str>,
+    used_resolutions: &[String],
 ) -> Result<MergeReport> {
     let staging = engine.reset_staging()?;
 
     let mut conflicts: Vec<FileConflict> = Vec::new();
-    for d in decisions {
-        if let Decision::Conflict(path, hunks, staged) = d {
+    for d in decisions.values() {
+        if let Decision::Conflict(path, hunks, staged, fingerprint) = d {
             let staged_path = staging.join(path);
             if let Some(bytes) = staged {
                 write_into(&staging, path, bytes)?;
@@ -341,6 +428,8 @@ fn finalize(
                 path: path.clone(),
                 staged_path,
                 hunks: hunks.clone(),
+                fingerprint: fingerprint.clone(),
+                staged_hash: staged.as_deref().map(sha256),
             });
         }
     }
@@ -375,7 +464,7 @@ fn finalize(
     // Clean merge: stage writes then apply.
     let mut write_paths = Vec::new();
     let mut delete_paths = Vec::new();
-    for d in decisions {
+    for d in decisions.values() {
         match d {
             Decision::Write(path, bytes) => {
                 write_into(&staging, path, bytes)?;
@@ -427,6 +516,13 @@ fn finalize(
     };
     engine.db().put_operation(&op)?;
 
+    // The merge is in place, so its resolutions are spent, and the manifest
+    // describes staged files that no longer exist.
+    for fingerprint in used_resolutions {
+        remove_from(&engine.resolutions_dir(), fingerprint);
+    }
+    remove_from(engine.root(), ".shadow/conflicts.json");
+
     Ok(MergeReport {
         kind,
         clean: true,
@@ -439,7 +535,7 @@ fn finalize(
 }
 
 /// Serialisable manifest written to `.shadow/conflicts.json`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ConflictManifest {
     kind: String,
     sources: Vec<String>,
@@ -448,11 +544,15 @@ struct ConflictManifest {
     conflicts: Vec<ConflictEntry>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ConflictEntry {
     path: String,
     staged_path: String,
     hunks: Vec<ConflictHunk>,
+    #[serde(default)]
+    fingerprint: String,
+    #[serde(default)]
+    staged_hash: Option<String>,
 }
 
 fn write_conflicts_json(
@@ -473,6 +573,8 @@ fn write_conflicts_json(
                 path: c.path.clone(),
                 staged_path: c.staged_path.to_string_lossy().to_string(),
                 hunks: c.hunks.clone(),
+                fingerprint: c.fingerprint.clone(),
+                staged_hash: c.staged_hash.clone(),
             })
             .collect(),
     };
@@ -485,31 +587,22 @@ fn write_conflicts_json(
 }
 
 /// Integration merge: combine two workspaces into a new one.
+///
+/// The new workspace starts from the current root, so each source contributes
+/// what it changed since its *own* baseline, exactly as promoting them one
+/// after the other would. The sources may have been created at different times
+/// and the root may have moved on since.
 pub fn integrate(engine: &Engine, first: &str, second: &str, out: &str) -> Result<MergeReport> {
     let ws1 = engine.find(first)?;
     let ws2 = engine.find(second)?;
 
-    // The merge base is the first workspace's baseline (both are expected to
-    // descend from the same `main` snapshot).
-    let base_dir = engine.baseline_dir(&ws1);
-    let ours_dir = PathBuf::from(&ws1.path);
-    let theirs_dir = PathBuf::from(&ws2.path);
+    save_staged_edits(engine)?;
 
-    let base = engine.baseline(&ws1)?;
-    let ours = engine.workspace_manifest(&ws1)?;
-    let theirs = engine.workspace_manifest(&ws2)?;
-
-    let decisions = decisions(
-        &base_dir,
-        &ours_dir,
-        &theirs_dir,
-        &base,
-        &ours,
-        &theirs,
-        first,
-        second,
-        false,
-    )?;
+    let root = engine.root_manifest()?;
+    let mut used = Vec::new();
+    // Second goes first so that conflicts read `<<<<<<< first` / `>>>>>>> second`.
+    let decisions = merge_onto(engine, &ws2, &root, BTreeMap::new(), "root", &mut used)?;
+    let decisions = merge_onto(engine, &ws1, &root, decisions, second, &mut used)?;
 
     finalize(
         engine,
@@ -518,5 +611,6 @@ pub fn integrate(engine: &Engine, first: &str, second: &str, out: &str) -> Resul
         &[first.to_string(), second.to_string()],
         out,
         Some(out),
+        &used,
     )
 }

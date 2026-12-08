@@ -28,7 +28,7 @@ Shadow is an ultra-fast version control engine leveraging operating system Copy-
 
 - **Operating System**: 
   - **Linux**: Kernel 4.5+ with `FICLONE` support (recommended: Btrfs, XFS).
-- **Rust Toolchain**: Rust 1.70+ (stable).
+- **Rust Toolchain**: Rust 1.88+ (stable).
 
 ---
 
@@ -105,7 +105,7 @@ shadow merge ws1 ws2 --out combined
 | `shadow commit -m "<msg>"` | Record an internal checkpoint snapshot in the timeline. |
 | `shadow log` | View the internal commit timeline for the workspace. |
 | `shadow merge <source>` | Promotes squashed HEAD state atomically back to project root. The workspace directory is reclaimed and its record stays listed as `merged`. |
-| `shadow merge <s> <t> --out <o>` | Combines two workspaces into a new integration sandbox. |
+| `shadow merge <s> <t> --out <o>` | Combines two workspaces into a new integration sandbox based on the current project root. Each side contributes what it changed since it was created. |
 | `shadow undo` | Roll back the last metadata transaction pointer. |
 | `shadow drop <name>` | Clean up and delete a workspace directory and its metadata. |
 
@@ -171,11 +171,18 @@ my-project/
 
 When merge conflicts occur, Shadow:
 1. **Aborts Merge**: Preserves both source and target environments to prevent corruption.
-2. **Injects Markers**: Writes standard Git-compatible conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) into target files for native IDE plugin compatibility.
+2. **Injects Markers**: Writes standard Git-compatible conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) into copies under `.shadow/staging/` for native IDE plugin compatibility.
 3. **Generates Manifest**: Writes `.shadow/conflicts.json` with machine-readable hunk line ranges for headless AI agents.
 4. **TTY Editor Targets**: Suggests precise editor commands (e.g., `code --goto file:line`) when executed in an interactive terminal.
 
-*Resolve conflicts in the staged files, then re-attempt the merge command.*
+To resolve, edit the staged files until no conflict markers are left, then run the
+same merge command again. Half-finished edits are kept between attempts. If either
+side of a file changes after you resolved it, that file is reported as a conflict
+again rather than overwriting the newer version.
+
+For conflicts without markers (binary files, or a file deleted on one side), save a
+changed file at the staged path, or make the workspace and the project root agree on
+that file, then merge again.
 
 ---
 

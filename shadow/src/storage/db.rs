@@ -14,16 +14,19 @@
 
 use crate::storage::models::{Commit, OperationLog, Workspace};
 use anyhow::Result;
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, DatabaseError, ReadableTable, TableDefinition};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WORKSPACES: TableDefinition<&str, &[u8]> = TableDefinition::new("workspaces");
 const COMMITS: TableDefinition<&str, &[u8]> = TableDefinition::new("commits");
 const OPS: TableDefinition<&str, &[u8]> = TableDefinition::new("operations");
 
 const MAX_RETRIES: u32 = 8;
+
+/// How long to wait for another shadow process to release the database.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handle to the embedded metadata database. Cheap to clone; the underlying
 /// [`redb::Database`] is shared behind an `Arc<Mutex<..>>`.
@@ -51,11 +54,27 @@ fn is_transient(err: &redb::Error) -> bool {
 
 impl Db {
     /// Open (creating if necessary) the metadata database at `path`.
+    ///
+    /// Only one process can hold the database, so wait for a concurrent
+    /// command to finish instead of failing straight away.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let db = Database::create(path)?;
+        let deadline = Instant::now() + OPEN_TIMEOUT;
+        let db = loop {
+            match Database::create(path) {
+                Err(DatabaseError::DatabaseAlreadyOpen) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(DatabaseError::DatabaseAlreadyOpen) => anyhow::bail!(
+                    "another shadow command is still running in this project \
+                     (waited {}s); try again when it finishes",
+                    OPEN_TIMEOUT.as_secs()
+                ),
+                other => break other?,
+            }
+        };
         {
             let txn = db.begin_write()?;
             let _ = txn.open_table(WORKSPACES)?;

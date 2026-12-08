@@ -115,6 +115,11 @@ impl Engine {
         self.root.join(".shadow/conflicts.json")
     }
 
+    /// Directory holding the user's saved edits to conflicted files.
+    pub fn resolutions_dir(&self) -> PathBuf {
+        self.root.join(".shadow/resolutions")
+    }
+
     pub fn db(&self) -> &Db {
         &self.db
     }

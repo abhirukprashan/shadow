@@ -16,12 +16,12 @@
 //! per-line heap allocations — only the final joined output and any conflict
 //! marker lines are ever allocated.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 
 /// A conflicting region, expressed as 1-based inclusive line ranges in each of
 /// the three inputs, together with the competing snippets.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConflictHunk {
     pub base_start: usize,
     pub base_end: usize,

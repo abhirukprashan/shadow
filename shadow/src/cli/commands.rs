@@ -44,12 +44,12 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
     match cmd {
         Commands::Init => cmd_init(&engine),
         Commands::New { name, parent } => cmd_new(&engine, &name, parent.as_deref()),
-        Commands::Checkout { name } => cmd_checkout(&engine, &name),
+        Commands::Checkout { name } => cmd_checkout(engine, &name),
         Commands::Path { name } => cmd_path(&engine, &name),
         Commands::Touch { name } => cmd_touch(&engine, &name),
         Commands::Status => cmd_status(&engine),
         Commands::Diff { name } => cmd_diff(&engine, &name),
-        Commands::Exec { name, cmd } => cmd_exec(&engine, &name, cmd),
+        Commands::Exec { name, cmd } => cmd_exec(engine, &name, cmd),
         Commands::Commit { message } => cmd_commit(&engine, &cwd, &message),
         Commands::Log => cmd_log(&engine),
         Commands::Merge { workspaces, out } => cmd_merge(&engine, &workspaces, out.as_deref()),
@@ -99,7 +99,7 @@ pub fn checkout_command(shell: &str, dir: &Path) -> std::process::Command {
     command
 }
 
-fn cmd_checkout(engine: &Engine, name: &str) -> Result<()> {
+fn cmd_checkout(engine: Engine, name: &str) -> Result<()> {
     let ws = engine.find(name)?;
     let ws_path = Path::new(&ws.path);
 
@@ -116,6 +116,10 @@ fn cmd_checkout(engine: &Engine, name: &str) -> Result<()> {
         );
         return Ok(());
     }
+
+    // The open database locks out every other shadow process, so release it
+    // before handing over to the shell.
+    drop(engine);
 
     let shell = shell_path();
     println!(
@@ -243,12 +247,15 @@ fn cmd_diff(engine: &Engine, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_exec(engine: &Engine, name: &str, cmd: Vec<String>) -> Result<()> {
+fn cmd_exec(engine: Engine, name: &str, cmd: Vec<String>) -> Result<()> {
     if cmd.is_empty() {
         anyhow::bail!("no command specified; usage: shadow exec <name> -- <cmd...>");
     }
     let ws = engine.find(name)?;
     let ws_path = Path::new(&ws.path);
+    // The open database locks out every other shadow process, so release it
+    // before running a command of unknown length.
+    drop(engine);
 
     // Local artifact isolation: keep compiler/test caches inside the workspace.
     let artifacts = ws_path.join(".shadow-artifacts");
