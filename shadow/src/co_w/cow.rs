@@ -150,6 +150,64 @@ where
     Ok((files, used))
 }
 
+/// Give the workspace `ws` the Node packages installed in the project `root`
+/// without copying them.
+///
+/// Every `node_modules` becomes a real folder with one link per package. Linking
+/// the folder itself would be simpler, but then `npm ci` in the workspace empties
+/// the project's `node_modules`.
+pub fn link_packages(root: &Path, ws: &Path) -> Result<()> {
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    let root = &root.canonicalize()?;
+    link_folder(root, ws, &root.join("node_modules"))?;
+    for entry in walk(root) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            link_folder(root, ws, &entry.path().join("node_modules"))?;
+        }
+    }
+    Ok(())
+}
+
+fn link_folder(root: &Path, ws: &Path, from: &Path) -> Result<()> {
+    let to = ws.join(from.strip_prefix(root)?);
+    let has_parent = to
+        .parent()
+        .is_some_and(|p| p.symlink_metadata().is_ok_and(|md| md.is_dir()));
+    if !from.is_dir() || !has_parent {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is = |prefix: &str| name.to_string_lossy().starts_with(prefix);
+        if entry.file_type()?.is_dir() && (is("@") || name == ".bin") {
+            link_folder(root, ws, &entry.path())?;
+            continue;
+        }
+        // Skip package manager bookkeeping, caches, and links leading nowhere.
+        let Ok(real) = entry.path().canonicalize() else {
+            continue;
+        };
+        if is(".") {
+            continue;
+        }
+        // A monorepo's own packages are links to its source: use the
+        // workspace's version of that, not the project's.
+        let local = real
+            .strip_prefix(root)
+            .ok()
+            .filter(|rel| !is_reserved(rel))
+            .map(|rel| ws.join(rel))
+            .filter(|path| path.exists());
+        fs_utils::make_symlink(&local.unwrap_or(real), &to.join(&name))?;
+    }
+    Ok(())
+}
+
 /// Aggregate size of the tree [`materialize`] would copy.
 ///
 /// Uses the exact same reserved-directory pruning as the copy walk, so the

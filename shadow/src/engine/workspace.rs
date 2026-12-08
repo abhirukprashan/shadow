@@ -168,6 +168,11 @@ impl Engine {
         cow::materialize(&base_dir, &base_snapshot, self.strategy)
             .with_context(|| format!("recording merge base for '{name}'"))?;
 
+        // Always the project's packages, even for a stacked workspace: links to
+        // a parent's would break once the parent is merged or dropped.
+        cow::link_packages(&self.root, &ws_path)
+            .with_context(|| format!("linking installed packages into '{name}'"))?;
+
         fs::write(
             ws_path.join(BASELINE_FILE),
             serde_json::to_vec(&base_manifest)?,

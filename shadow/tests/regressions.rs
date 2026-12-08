@@ -322,13 +322,15 @@ fn dependency_and_cache_folders_are_not_copied_or_merged() {
     let ws = engine.create("dev", None).unwrap();
     assert!(file(&ws, "build/keep.txt").exists());
     for rel in heavy {
-        assert!(!file(&ws, rel).exists(), "{rel} was copied");
+        let copied = fs::canonicalize(file(&ws, rel)).is_ok_and(|p| p.starts_with(&ws.path));
+        assert!(!copied, "{rel} was copied");
         assert!(!file(&ws, ".shadow-baseline").join(rel).exists());
     }
 
     // A workspace may install its own; that stays in the workspace.
     put(Path::new(&ws.path), "env/pyvenv.cfg", "");
     put(Path::new(&ws.path), "env/lib/site.py", "ws\n");
+    let _ = fs::remove_file(file(&ws, "node_modules/p"));
     put(Path::new(&ws.path), "node_modules/p/i.js", "ws\n");
     fs::write(file(&ws, "f.txt"), "ws\n").unwrap();
     let report = conflicts::promote(&engine, "dev").unwrap();
@@ -556,6 +558,57 @@ mod unix {
         engine.undo().unwrap();
         assert_eq!(read(proj.path().join("link")), "a\n");
         assert!(proj.path().join("sub/up").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn installed_packages_are_linked_one_by_one() {
+        let proj = project(&[("package.json", "{}")]);
+        let root = proj.path().canonicalize().unwrap();
+        put(&root, "node_modules/one/cli.js", "one\n");
+        put(&root, "node_modules/@scope/two/i.js", "two\n");
+        put(&root, "node_modules/.package-lock.json", "{}");
+        put(&root, "packages/a/i.js", "root\n");
+        put(&root, "packages/a/node_modules/nested/i.js", "nested\n");
+        fs::create_dir(root.join("node_modules/.bin")).unwrap();
+        symlink("../one/cli.js", root.join("node_modules/.bin/one")).unwrap();
+        symlink("../packages/a", root.join("node_modules/a")).unwrap();
+        symlink("nowhere", root.join("node_modules/broken")).unwrap();
+
+        let engine = Engine::open(&root).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        let real = |rel: &str| fs::canonicalize(file(&ws, rel)).unwrap();
+        for rel in ["node_modules/one", "node_modules/@scope/two"] {
+            assert_eq!(real(rel), root.join(rel));
+        }
+        assert_eq!(
+            real("node_modules/.bin/one"),
+            root.join("node_modules/one/cli.js")
+        );
+        assert_eq!(
+            read(file(&ws, "packages/a/node_modules/nested/i.js")),
+            "nested\n"
+        );
+        assert!(!file(&ws, "node_modules/.package-lock.json").exists());
+
+        // The monorepo's own package is the workspace's version.
+        fs::write(file(&ws, "packages/a/i.js"), "ws\n").unwrap();
+        assert_eq!(read(file(&ws, "node_modules/a/i.js")), "ws\n");
+        assert_eq!(read(root.join("node_modules/a/i.js")), "root\n");
+
+        // What `npm ci` does first, then deleting the workspace for good.
+        fs::remove_dir_all(file(&ws, "node_modules")).unwrap();
+        let stacked = engine.create("stacked", Some("dev")).unwrap();
+        assert_eq!(read(file(&stacked, "node_modules/one/cli.js")), "one\n");
+        let report = conflicts::promote(&engine, "dev").unwrap();
+        assert_eq!(report.written, ["packages/a/i.js"]);
+        engine.drop("stacked").unwrap();
+        engine.create("other", None).unwrap();
+        assert_eq!(read(root.join("node_modules/one/cli.js")), "one\n");
+        assert_eq!(read(root.join("node_modules/@scope/two/i.js")), "two\n");
+        assert_eq!(
+            read(root.join("packages/a/node_modules/nested/i.js")),
+            "nested\n"
+        );
     }
 
     #[test]

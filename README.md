@@ -183,12 +183,13 @@ environments, `target/` next to a `Cargo.toml`, `pom.xml` or `build.sbt`, `.next
 `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache`, `.gradle`, `.tox`, `__pycache__`,
 and any folder with a `CACHEDIR.TAG` file.
 
-- **Node**: install once in the project. Workspaces live inside it, so Node and
-  `npm run` find its `node_modules/` by themselves. Run `npm install` in a workspace
-  only if it needs different packages.
-- **Monorepos**: a package's own `node_modules/` is not found from a workspace, and
-  linked local packages resolve to the project's copy, not the workspace's. Install in
-  the workspace in both cases.
+- **Node**: install once in the project, before creating workspaces. Each workspace gets
+  a `node_modules/` with a link to every installed package, so nothing is copied. In a
+  monorepo, links to its own packages lead to the workspace's version of them.
+  If a workspace needs different packages, install them there as usual: `npm` and `bun`
+  replace the links and leave the project alone. Do not edit files inside an installed
+  package from a workspace (e.g. with `patch-package`) without installing there first,
+  because a linked package is the project's own copy.
 - **Python**: activate the project's virtual environment, then work in the workspace.
 
 ---
