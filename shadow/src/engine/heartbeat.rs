@@ -57,11 +57,6 @@ impl Heartbeat {
         Ok(())
     }
 
-    /// Alias for [`Heartbeat::write`], used by long-running agents.
-    pub fn beat(&self) -> Result<()> {
-        self.write()
-    }
-
     /// Whether the heartbeat exists and is younger than [`HEARTBEAT_TTL`].
     pub fn is_alive(&self) -> bool {
         self.last_timestamp()

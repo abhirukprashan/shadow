@@ -14,10 +14,6 @@ pub enum WorkspaceStatus {
     Active,
     /// Changes were merged back into the project root.
     Merged,
-    /// Explicitly removed via `shadow drop`.
-    Dropped,
-    /// Heartbeat expired; safe to garbage-collect.
-    Abandoned,
 }
 
 /// A CoW workspace tracked by the engine.
@@ -33,12 +29,6 @@ pub struct Workspace {
     pub status: WorkspaceStatus,
     /// Timestamp of the last observed heartbeat.
     pub last_heartbeat: DateTime<Utc>,
-}
-
-impl Workspace {
-    pub fn lineage(&self) -> String {
-        self.name.clone()
-    }
 }
 
 /// A lightweight internal checkpoint within a workspace timeline.

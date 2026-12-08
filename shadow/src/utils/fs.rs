@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Filesystem helpers: type detection, content hashing and free-space reporting.
+//! Filesystem helpers: type detection and content hashing.
 
-use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::Path;
@@ -78,20 +77,6 @@ fn magic_to_name(magic: i64) -> String {
         NFS => "nfs".to_string(),
         MSDOS => "vfat".to_string(),
         _ => format!("unknown(0x{magic:x})"),
-    }
-}
-
-/// Report free bytes available on the filesystem containing `path`.
-pub fn available_bytes(path: &Path) -> Result<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let stat = nix::sys::statfs::statfs(path)?;
-        Ok(stat.blocks_available() as u64 * stat.block_size() as u64)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        Ok(0)
     }
 }
 

@@ -130,28 +130,6 @@ pub fn count_changes(base: &Manifest, other: &Manifest) -> usize {
     count + base.keys().filter(|p| !other.contains_key(*p)).count()
 }
 
-/// Detect 3-way merge conflicts.
-///
-/// A conflict exists when both the project root ("theirs") and the workspace
-/// ("ours") changed a path relative to the shared baseline, and their resulting
-/// contents differ.
-pub fn detect_conflicts(base: &Manifest, ours: &Manifest, theirs: &Manifest) -> Vec<String> {
-    let mut conflicts = Vec::new();
-    for (path, ours_entry) in ours {
-        let base_entry = base.get(path);
-        let theirs_entry = theirs.get(path);
-
-        let ours_changed = base_entry != Some(ours_entry);
-        let theirs_changed = base_entry != theirs_entry;
-
-        if ours_changed && theirs_changed && theirs_entry != Some(ours_entry) {
-            conflicts.push(path.clone());
-        }
-    }
-    conflicts.sort();
-    conflicts
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,59 +181,5 @@ mod tests {
         let m = compute(dir.path()).unwrap();
         assert_eq!(m["big.bin"].size, big.len() as u64);
         assert_eq!(m["big.bin"].hash.len(), 64);
-    }
-
-    #[test]
-    fn detects_conflict_when_both_sides_change() {
-        let mut base = Manifest::new();
-        base.insert(
-            "f".into(),
-            FileEntry {
-                size: 1,
-                hash: "base".into(),
-            },
-        );
-        let mut ours = Manifest::new();
-        ours.insert(
-            "f".into(),
-            FileEntry {
-                size: 1,
-                hash: "ours".into(),
-            },
-        );
-        let mut theirs = Manifest::new();
-        theirs.insert(
-            "f".into(),
-            FileEntry {
-                size: 1,
-                hash: "theirs".into(),
-            },
-        );
-        assert_eq!(
-            detect_conflicts(&base, &ours, &theirs),
-            vec!["f".to_string()]
-        );
-    }
-
-    #[test]
-    fn no_conflict_when_only_one_side_changes() {
-        let mut base = Manifest::new();
-        base.insert(
-            "f".into(),
-            FileEntry {
-                size: 1,
-                hash: "base".into(),
-            },
-        );
-        let ours = base.clone();
-        let mut theirs = base.clone();
-        theirs.insert(
-            "f".into(),
-            FileEntry {
-                size: 1,
-                hash: "theirs".into(),
-            },
-        );
-        assert!(detect_conflicts(&base, &ours, &theirs).is_empty());
     }
 }

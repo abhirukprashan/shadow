@@ -51,13 +51,6 @@ impl<'a> MergeOutcome<'a> {
     pub fn is_clean(&self) -> bool {
         matches!(self, MergeOutcome::Clean(_))
     }
-
-    pub fn into_lines(self) -> Vec<Cow<'a, str>> {
-        match self {
-            MergeOutcome::Clean(lines) => lines,
-            MergeOutcome::Conflicted { lines, .. } => lines,
-        }
-    }
 }
 
 /// A contiguous run of changes from `base` to a derived version.

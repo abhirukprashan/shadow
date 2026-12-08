@@ -7,7 +7,7 @@
 //! heartbeat liveness tracker and the manifest-based snapshotting. It is the
 //! single entry point used by the CLI.
 
-use crate::co_w::cow::{self, RESERVED_FILES};
+use crate::co_w::cow;
 use crate::co_w::fs_utils::CowStrategy;
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{self, FileEntry, Manifest};
@@ -89,17 +89,8 @@ impl Engine {
         Self::open(&root)
     }
 
-    /// The copy strategy in effect for this project.
-    pub fn strategy(&self) -> CowStrategy {
-        self.strategy
-    }
-
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    pub fn workspaces_dir(&self) -> &Path {
-        &self.workspaces_dir
     }
 
     pub fn staging_dir(&self) -> &Path {
@@ -350,29 +341,6 @@ impl Engine {
     /// Reconcile metadata against the physical workspace directory.
     pub fn reconcile(&self) -> Result<crate::engine::reconciler::ReconcileReport> {
         crate::engine::reconciler::reconcile(&self.db, &self.workspaces_dir)
-    }
-
-    /// Remove engine-internal sidecar files from a staging tree before merge.
-    fn scrub(path: &Path) -> Result<()> {
-        for name in RESERVED_FILES {
-            let f = path.join(name);
-            if f.exists() {
-                let _ = fs::remove_file(f);
-            }
-        }
-        Ok(())
-    }
-
-    /// Stage a workspace's tracked changes into the staging directory and
-    /// return the staging path.
-    pub fn stage(&self, ws: &Workspace) -> Result<PathBuf> {
-        if self.staging_dir.exists() {
-            fs::remove_dir_all(&self.staging_dir)?;
-        }
-        fs::create_dir_all(&self.staging_dir)?;
-        crate::merger::merger::stage_changes(Path::new(&ws.path), &self.staging_dir)?;
-        Self::scrub(&self.staging_dir)?;
-        Ok(self.staging_dir.clone())
     }
 
     /// Finalise a successful merge: reclaim the workspace directory but keep
