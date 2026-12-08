@@ -4,8 +4,10 @@
 //! Staging and atomic application of workspace changes into the project root.
 
 use anyhow::{Context, Result};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use walkdir::WalkDir;
 
 use crate::co_w::cow::is_reserved;
 
@@ -33,65 +35,132 @@ pub fn sanitize_rel(rel: &str) -> Result<()> {
     Ok(())
 }
 
-/// Replace `target` with `replacement` atomically when possible.
-///
-/// `replacement` must live on the same filesystem as `target`.
-pub fn replace_path(replacement: &Path, target: &Path) -> Result<()> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if target.exists() {
-        // Renaming over a file is atomic. Renaming over a non-empty directory is
-        // not permitted, so fall back to a remove-then-rename.
-        if target.is_dir() {
-            fs::remove_dir_all(target)?;
-        }
-    }
-    fs::rename(replacement, target).with_context(|| {
-        format!(
-            "moving {} into place at {}",
-            replacement.display(),
-            target.display()
-        )
-    })
+/// The first parent of `rel` below `root` that exists but is no real directory.
+/// Going through a symlink could touch files outside the project.
+fn blocking_parent<'a>(root: &Path, rel: &'a str) -> Option<&'a Path> {
+    Path::new(rel)
+        .ancestors()
+        .skip(1)
+        .filter(|a| !a.as_os_str().is_empty())
+        .find(|a| root.join(a).symlink_metadata().is_ok_and(|md| !md.is_dir()))
 }
 
-/// Apply a specific set of relative paths from `staging` into `root` using
-/// per-file atomic renames. Paths absent from `staging` are ignored.
-pub fn apply_paths(staging: &Path, root: &Path, paths: &[String]) -> Result<usize> {
-    let mut applied = 0usize;
-    for rel in paths {
-        sanitize_rel(rel)?;
-        let source = staging.join(rel);
-        // exists() follows symlinks, and a link in staging isn't a file we
-        // want to promote.
-        if !source
+/// Whether `rel` exists below `root` as something other than a directory.
+pub fn occupied(root: &Path, rel: &str) -> bool {
+    blocking_parent(root, rel).is_none()
+        && root
+            .join(rel)
             .symlink_metadata()
-            .map(|m| m.is_file())
-            .unwrap_or(false)
+            .is_ok_and(|md| !md.is_dir())
+}
+
+/// Check that [`apply`] can go through, before anything is touched.
+pub fn check(root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
+    for rel in writes.iter().chain(deletes) {
+        sanitize_rel(rel)?;
+    }
+    let deleted: BTreeSet<&Path> = deletes.iter().map(Path::new).collect();
+    for rel in writes {
+        if let Some(parent) = blocking_parent(root, rel)
+            && !deleted.contains(parent)
         {
-            continue;
+            anyhow::bail!(
+                "cannot write '{rel}': '{}' is not a directory in {}",
+                parent.display(),
+                root.display()
+            );
         }
         let target = root.join(rel);
-        replace_path(&source, &target)?;
-        applied += 1;
+        if !target.symlink_metadata().is_ok_and(|md| md.is_dir()) {
+            continue;
+        }
+        for entry in WalkDir::new(&target) {
+            let entry = entry?;
+            let inside = entry.path().strip_prefix(root)?;
+            if !entry.file_type().is_dir() && !deleted.contains(inside) {
+                anyhow::bail!(
+                    "cannot replace directory '{rel}' with a file: it still contains '{}'",
+                    inside.display()
+                );
+            }
+        }
     }
-    Ok(applied)
+    Ok(())
+}
+
+/// Delete `deletes` from `root`, then move `writes` from `staging` into it, one
+/// atomic rename per file. `staging` must be on the same filesystem.
+pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
+    check(root, writes, deletes)?;
+    for rel in deletes {
+        if occupied(root, rel) {
+            fs::remove_file(root.join(rel)).with_context(|| format!("deleting '{rel}'"))?;
+        }
+    }
+    for rel in writes {
+        let target = root.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if target.symlink_metadata().is_ok_and(|md| md.is_dir()) {
+            // `check` made sure only empty directories are left in here.
+            for dir in WalkDir::new(&target).contents_first(true) {
+                fs::remove_dir(dir?.path())?;
+            }
+        }
+        fs::rename(staging.join(rel), &target)
+            .with_context(|| format!("moving '{rel}' into place"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn strings(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
     #[test]
-    fn replace_path_overwrites_files() {
+    fn apply_swaps_files_and_directories() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("t.txt");
-        let repl = dir.path().join("r.txt");
-        fs::write(&target, b"old").unwrap();
-        fs::write(&repl, b"new").unwrap();
-        replace_path(&repl, &target).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let (staging, root) = (dir.path().join("staging"), dir.path().join("root"));
+        fs::create_dir_all(staging.join("b")).unwrap();
+        fs::create_dir_all(root.join("a/deep")).unwrap();
+        fs::write(root.join("a/deep/old"), b"old").unwrap();
+        fs::write(root.join("b"), b"old").unwrap();
+        fs::write(staging.join("a"), b"new").unwrap();
+        fs::write(staging.join("b/x"), b"new").unwrap();
+
+        let writes = strings(&["a", "b/x"]);
+        // A file the merge does not know about blocks it before any change.
+        fs::write(root.join("a/extra"), b"keep").unwrap();
+        assert!(apply(&staging, &root, &writes, &strings(&["a/deep/old", "b"])).is_err());
+        assert!(root.join("a/deep/old").exists() && root.join("b").is_file());
+
+        fs::remove_file(root.join("a/extra")).unwrap();
+        apply(&staging, &root, &writes, &strings(&["a/deep/old", "b"])).unwrap();
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"new");
+        assert_eq!(fs::read(root.join("b/x")).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_never_goes_through_a_symlinked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staging, root) = (dir.path().join("staging"), dir.path().join("root"));
+        let outside = dir.path().join("outside");
+        for d in [&staging.join("d"), &root, &outside] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(outside.join("x"), b"precious").unwrap();
+        fs::write(staging.join("d/x"), b"new").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("d")).unwrap();
+
+        assert!(apply(&staging, &root, &strings(&["d/x"]), &[]).is_err());
+        apply(&staging, &root, &[], &strings(&["d/x"])).unwrap();
+        assert_eq!(fs::read(outside.join("x")).unwrap(), b"precious");
     }
 
     #[test]

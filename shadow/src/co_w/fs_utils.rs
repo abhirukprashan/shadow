@@ -74,6 +74,8 @@ pub fn reflink(src: &Path, dst: &Path) -> Result<()> {
     unsafe { ficlone(dest.as_raw_fd(), source.as_raw_fd() as libc::c_ulong) }
         .map_err(anyhow::Error::from)
         .with_context(|| format!("FICLONE failed for {}", src.display()))?;
+    // FICLONE shares data only; unlike `fs::copy` it leaves the mode behind.
+    dest.set_permissions(source.metadata()?.permissions())?;
     Ok(())
 }
 
@@ -90,6 +92,16 @@ pub fn copy_file(src: &Path, dst: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::copy(src, dst)?;
+    Ok(())
+}
+
+/// Create a symlink. Links are only tracked on Unix, so elsewhere this is a no-op.
+pub fn make_symlink(target: &Path, link: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link)
+        .with_context(|| format!("creating symlink {}", link.display()))?;
+    #[cfg(not(unix))]
+    let _ = (target, link);
     Ok(())
 }
 
@@ -133,11 +145,15 @@ mod tests {
         let src = dir.path().join("src.bin");
         let dst = dir.path().join("dst.bin");
         std::fs::write(&src, vec![7u8; 1 << 20]).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&src, PermissionsExt::from_mode(0o750)).unwrap();
 
         match reflink(&src, &dst) {
             Ok(()) => {
                 assert_eq!(std::fs::read(&dst).unwrap(), vec![7u8; 1 << 20]);
                 assert_eq!(std::fs::metadata(&src).unwrap().len(), 1 << 20);
+                let mode = std::fs::metadata(&dst).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o750);
             }
             Err(e) => {
                 let errno = e.chain().find_map(|c| c.downcast_ref::<Errno>()).copied();

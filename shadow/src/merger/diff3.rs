@@ -297,9 +297,11 @@ pub fn merge_lines<'a>(
     }
 }
 
-/// Whether `bytes` look like text (valid UTF-8 with no NUL bytes).
-pub fn is_text(bytes: &[u8]) -> bool {
-    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
+/// `bytes` as text, if they look like it (valid UTF-8 with no NUL bytes).
+pub fn as_text(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0'))
 }
 
 /// Split file content into lines in a way that round-trips exactly through

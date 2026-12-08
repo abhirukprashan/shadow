@@ -212,6 +212,29 @@ impl Db {
         Ok(out)
     }
 
+    pub fn remove_commit(&self, key: &str) -> Result<()> {
+        self.with_retry(|db| {
+            let txn = db.begin_write()?;
+            txn.open_table(COMMITS)?.remove(key)?;
+            txn.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The operation log, oldest first.
+    pub fn operations(&self) -> Result<Vec<OperationLog>> {
+        let guard = self.lock()?;
+        let txn = guard.begin_read()?;
+        let table = txn.open_table(OPS)?;
+        let mut out = Vec::new();
+        for row in table.iter()? {
+            let (_, value) = row?;
+            out.push(serde_json::from_slice::<OperationLog>(value.value())?);
+        }
+        out.sort_by_key(|op| op.timestamp);
+        Ok(out)
+    }
+
     /// Append an operation to the immutable operation log.
     pub fn put_operation(&self, op: &OperationLog) -> Result<()> {
         let key = op.id.to_string();

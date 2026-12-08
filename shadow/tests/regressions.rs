@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Parallel CLI use, integration merges against a moving root, and resolving
-//! conflicts through the staged files.
+//! Parallel CLI use, integration merges against a moving root, resolving
+//! conflicts through the staged files, checkpoints, undo, and what is tracked.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -245,4 +245,264 @@ fn integration_conflicting_with_root_and_both_sides_can_be_resolved() {
 
     let out = engine.find("out").unwrap();
     assert_eq!(read(file(&out, "f.txt")), "a+b+root\n");
+}
+
+#[test]
+fn conflicted_merge_exits_with_an_error() {
+    let (proj, engine, _) = conflicted();
+    drop(engine);
+    let out = shadow(proj.path(), &["merge", "dev"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("2 conflicted file(s)"));
+}
+
+#[test]
+fn diff_compares_with_the_baseline_and_survives_binary_files() {
+    let proj = project(&[("f.txt", "old\n"), ("bin", "a\0b")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(file(&ws, "f.txt"), "new\n").unwrap();
+    fs::write(file(&ws, "bin"), [0, 255]).unwrap();
+    fs::remove_file(proj.path().join("bin")).unwrap();
+    fs::write(proj.path().join("f.txt"), "root\n").unwrap();
+    drop(engine);
+
+    let out = shadow(proj.path(), &["diff", "dev"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success());
+    assert!(text.contains("- old") && text.contains("+ new"), "{text}");
+    assert!(!text.contains("root"), "{text}");
+    assert!(text.contains("binary content differs"), "{text}");
+}
+
+#[test]
+fn source_folders_called_target_are_kept_and_build_output_is_not() {
+    let proj = project(&[("Cargo.toml", "")]);
+    for dir in ["src/target", "target", "sub/target"] {
+        fs::create_dir_all(proj.path().join(dir)).unwrap();
+        fs::write(proj.path().join(dir).join("x"), "x\n").unwrap();
+    }
+    fs::write(proj.path().join("sub/target/CACHEDIR.TAG"), "").unwrap();
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    assert!(!file(&ws, "target").exists());
+    assert!(!file(&ws, "sub/target").exists());
+
+    fs::write(file(&ws, "src/target/x"), "edited\n").unwrap();
+    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert_eq!(read(proj.path().join("src/target/x")), "edited\n");
+    assert_eq!(read(proj.path().join("target/x")), "x\n");
+}
+
+#[test]
+fn checkpoints_can_be_restored_and_the_restore_undone() {
+    let proj = project(&[("f.txt", "base\n"), ("gone.txt", "base\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    let dir = Path::new(&ws.path);
+
+    fs::write(file(&ws, "f.txt"), "one\n").unwrap();
+    fs::write(file(&ws, "new.txt"), "one\n").unwrap();
+    let one = engine.commit(dir, "one").unwrap();
+
+    fs::write(file(&ws, "f.txt"), "two\n").unwrap();
+    fs::remove_file(file(&ws, "new.txt")).unwrap();
+    fs::remove_file(file(&ws, "gone.txt")).unwrap();
+    fs::write(file(&ws, "later.txt"), "two\n").unwrap();
+
+    engine.restore(&one.id.to_string()[..8]).unwrap();
+    assert_eq!(read(file(&ws, "f.txt")), "one\n");
+    assert_eq!(read(file(&ws, "new.txt")), "one\n");
+    assert_eq!(read(file(&ws, "gone.txt")), "base\n");
+    assert!(!file(&ws, "later.txt").exists());
+
+    // The uncommitted state from before the restore is not lost.
+    engine.undo().unwrap();
+    assert_eq!(read(file(&ws, "f.txt")), "two\n");
+    assert_eq!(read(file(&ws, "later.txt")), "two\n");
+    assert!(!file(&ws, "new.txt").exists());
+    assert!(!file(&ws, "gone.txt").exists());
+
+    // Checkpoints are not project files.
+    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(!proj.path().join(".shadow-checkpoints").exists());
+    assert!(engine.restore(&one.id.to_string()).is_err());
+}
+
+#[test]
+fn undo_commit_removes_only_the_checkpoint() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(file(&ws, "f.txt"), "edited\n").unwrap();
+    engine.commit(Path::new(&ws.path), "one").unwrap();
+
+    engine.undo().unwrap();
+    assert!(engine.commits().unwrap().is_empty());
+    assert_eq!(read(file(&ws, "f.txt")), "edited\n");
+    assert!(
+        engine.undo().is_err(),
+        "only the latest operation is undone"
+    );
+}
+
+#[test]
+fn undo_drop_and_new_bring_the_workspace_back() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    let child = engine.create("child", Some("dev")).unwrap();
+    fs::write(file(&ws, "f.txt"), "edited\n").unwrap();
+
+    engine.drop("dev").unwrap();
+    assert!(!Path::new(&ws.path).exists());
+    engine.undo().unwrap();
+    assert_eq!(
+        read(file(&engine.find("dev").unwrap(), "f.txt")),
+        "edited\n"
+    );
+    assert_eq!(engine.find("child").unwrap().parent_id, child.parent_id);
+
+    // Undoing `new` drops the workspace, work included; undo again returns it.
+    let fresh = engine.create("fresh", None).unwrap();
+    fs::write(file(&fresh, "f.txt"), "work\n").unwrap();
+    engine.undo().unwrap();
+    assert!(engine.find("fresh").is_err());
+    engine.undo().unwrap();
+    assert_eq!(
+        read(file(&engine.find("fresh").unwrap(), "f.txt")),
+        "work\n"
+    );
+}
+
+#[test]
+fn undo_merge_restores_the_root_and_the_workspace() {
+    let proj = project(&[("f.txt", "base\n"), ("gone.txt", "base\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(file(&ws, "f.txt"), "ws\n").unwrap();
+    fs::write(file(&ws, "new.txt"), "ws\n").unwrap();
+    fs::remove_file(file(&ws, "gone.txt")).unwrap();
+    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+
+    // Never throw away edits made after the merge.
+    fs::write(proj.path().join("f.txt"), "newer\n").unwrap();
+    assert!(engine.undo().is_err());
+    assert_eq!(read(proj.path().join("f.txt")), "newer\n");
+    assert!(!proj.path().join("gone.txt").exists());
+
+    fs::write(proj.path().join("f.txt"), "ws\n").unwrap();
+    engine.undo().unwrap();
+    assert_eq!(read(proj.path().join("f.txt")), "base\n");
+    assert_eq!(read(proj.path().join("gone.txt")), "base\n");
+    assert!(!proj.path().join("new.txt").exists());
+
+    // The workspace is usable again: merging it has the same result.
+    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert_eq!(read(proj.path().join("f.txt")), "ws\n");
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn chmod(path: impl AsRef<Path>, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: impl AsRef<Path>) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn merging_keeps_permissions() {
+        let proj = project(&[("run.sh", "1\n2\n3\n"), ("secret", "s\n"), ("tool", "t\n")]);
+        chmod(proj.path().join("run.sh"), 0o755);
+        chmod(proj.path().join("secret"), 0o600);
+        chmod(proj.path().join("tool"), 0o644);
+        let engine = Engine::open(proj.path()).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        assert_eq!(mode(file(&ws, "run.sh")), 0o755);
+
+        // Edited on both sides, edited, only made executable, and added.
+        fs::write(file(&ws, "run.sh"), "ws\n2\n3\n").unwrap();
+        fs::write(proj.path().join("run.sh"), "1\n2\nroot\n").unwrap();
+        fs::write(file(&ws, "secret"), "changed\n").unwrap();
+        chmod(file(&ws, "tool"), 0o755);
+        fs::write(file(&ws, "added.sh"), "a\n").unwrap();
+        chmod(file(&ws, "added.sh"), 0o755);
+
+        assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+        assert_eq!(read(proj.path().join("run.sh")), "ws\n2\nroot\n");
+        assert_eq!(mode(proj.path().join("run.sh")), 0o755);
+        assert_eq!(mode(proj.path().join("secret")), 0o600);
+        assert_eq!(mode(proj.path().join("tool")), 0o755);
+        assert_eq!(mode(proj.path().join("added.sh")), 0o755);
+
+        engine.undo().unwrap();
+        assert_eq!(mode(proj.path().join("tool")), 0o644);
+    }
+
+    #[test]
+    fn symlinks_are_copied_merged_and_undone() {
+        let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+        symlink("a.txt", proj.path().join("link")).unwrap();
+        let engine = Engine::open(proj.path()).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        assert_eq!(
+            fs::read_link(file(&ws, "link")).unwrap(),
+            Path::new("a.txt")
+        );
+
+        fs::remove_file(file(&ws, "link")).unwrap();
+        symlink("b.txt", file(&ws, "link")).unwrap();
+        fs::create_dir(file(&ws, "sub")).unwrap();
+        symlink("../a.txt", file(&ws, "sub/up")).unwrap();
+        assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+        assert_eq!(read(proj.path().join("link")), "b\n");
+        assert_eq!(read(proj.path().join("sub/up")), "a\n");
+        assert_eq!(read(proj.path().join("a.txt")), "a\n");
+
+        engine.undo().unwrap();
+        assert_eq!(read(proj.path().join("link")), "a\n");
+        assert!(proj.path().join("sub/up").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn links_out_of_the_project_are_copied_but_never_merged() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("data"), "data\n").unwrap();
+        let proj = project(&[("a.txt", "a\n")]);
+        symlink(outside.path(), proj.path().join("dataset")).unwrap();
+        let engine = Engine::open(proj.path()).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        assert_eq!(read(file(&ws, "dataset/data")), "data\n");
+
+        fs::remove_file(file(&ws, "dataset")).unwrap();
+        symlink("/etc/passwd", file(&ws, "leak")).unwrap();
+        assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+        assert!(proj.path().join("leak").symlink_metadata().is_err());
+        assert_eq!(read(proj.path().join("dataset/data")), "data\n");
+    }
+
+    #[test]
+    fn workspaces_from_older_versions_still_merge() {
+        let proj = project(&[("run.sh", "x\n"), ("f.txt", "x\n")]);
+        chmod(proj.path().join("run.sh"), 0o755);
+        let engine = Engine::open(proj.path()).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        // Older baselines do not say what kind of file an entry is.
+        let path = file(&ws, ".shadow-baseline.json");
+        let mut json: serde_json::Value = serde_json::from_str(&read(&path)).unwrap();
+        for entry in json.as_object_mut().unwrap().values_mut() {
+            entry.as_object_mut().unwrap().remove("kind").unwrap();
+        }
+        fs::write(&path, json.to_string()).unwrap();
+
+        fs::write(file(&ws, "f.txt"), "y\n").unwrap();
+        assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+        assert_eq!(mode(proj.path().join("run.sh")), 0o755);
+        assert_eq!(read(proj.path().join("f.txt")), "y\n");
+    }
 }

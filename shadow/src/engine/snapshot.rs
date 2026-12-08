@@ -9,21 +9,173 @@
 //! acts as the 3-way merge *base*, while a freshly computed manifest supplies
 //! "ours" (workspace) and "theirs" (project root).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::Path;
-use walkdir::WalkDir;
+use std::fs::{self, Metadata};
+use std::io::ErrorKind;
+use std::path::{Component, Path};
 
-use crate::co_w::cow::is_reserved;
+use crate::co_w::{cow, fs_utils};
 use crate::utils::fs::hash_file;
+
+/// What a tracked path is. Like Git, only the executable bit of a file's mode
+/// counts as a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Kind {
+    #[default]
+    File,
+    Executable,
+    Symlink,
+}
 
 /// Metadata about a single tracked file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub size: u64,
+    /// For a symlink, the hash of its target path.
     pub hash: String,
+    /// Missing in baselines written by older versions.
+    #[serde(default)]
+    pub kind: Kind,
+}
+
+/// A tracked path's content, as used while merging.
+#[derive(Debug, Clone)]
+pub struct Blob {
+    pub kind: Kind,
+    /// File content, or a symlink's target path.
+    pub bytes: Vec<u8>,
+    /// Full permission bits: kept when writing, ignored when comparing.
+    pub mode: u32,
+}
+
+impl PartialEq for Blob {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.bytes == other.bytes
+    }
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[cfg(unix)]
+fn mode_of(md: &Metadata) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o777
+}
+
+#[cfg(not(unix))]
+fn mode_of(_: &Metadata) -> u32 {
+    0o644
+}
+
+/// Whether the link at `rel` points inside the project.
+///
+/// Links leading out are never tracked: promoting one could expose or overwrite
+/// files elsewhere. `..` is only allowed up front, because after a directory
+/// that is itself a link it could climb further than it appears to.
+fn link_stays_inside(rel: &Path, target: &Path) -> bool {
+    let mut ups = 0;
+    let mut descended = false;
+    for c in target.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir if !descended => ups += 1,
+            Component::Normal(_) => descended = true,
+            _ => return false,
+        }
+    }
+    ups < rel.components().count()
+}
+
+/// The metadata and kind of `path`, or `None` when it is absent or untracked
+/// (a directory, a device, a link out of the project).
+fn inspect(path: &Path, rel: &Path) -> Result<Option<(Metadata, Kind)>> {
+    let md = match fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let kind = if md.is_file() {
+        if mode_of(&md) & 0o100 != 0 {
+            Kind::Executable
+        } else {
+            Kind::File
+        }
+    } else if cfg!(unix) && md.is_symlink() && link_stays_inside(rel, &fs::read_link(path)?) {
+        Kind::Symlink
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((md, kind)))
+}
+
+fn link_bytes(path: &Path) -> Result<Vec<u8>> {
+    Ok(fs::read_link(path)?.into_os_string().into_encoded_bytes())
+}
+
+/// Describe the file or link at `path`, which is `rel` within its tree.
+pub fn entry(path: &Path, rel: &str) -> Result<Option<FileEntry>> {
+    let Some((_, kind)) = inspect(path, Path::new(rel))? else {
+        return Ok(None);
+    };
+    let (hash, size) = if kind == Kind::Symlink {
+        let target = link_bytes(path)?;
+        (sha256(&target), target.len() as u64)
+    } else {
+        hash_file(path).with_context(|| format!("reading {}", path.display()))?
+    };
+    Ok(Some(FileEntry { size, hash, kind }))
+}
+
+impl Blob {
+    /// Read `rel` below `dir` without ever following a link at `rel`.
+    pub fn read(dir: &Path, rel: &str) -> Result<Option<Self>> {
+        let path = dir.join(rel);
+        let Some((md, kind)) = inspect(&path, Path::new(rel))? else {
+            return Ok(None);
+        };
+        let bytes = if kind == Kind::Symlink {
+            link_bytes(&path)?
+        } else {
+            fs::read(&path).with_context(|| format!("reading {}", path.display()))?
+        };
+        Ok(Some(Self {
+            kind,
+            bytes,
+            mode: mode_of(&md),
+        }))
+    }
+
+    /// Write to `rel` below `dir`, replacing a file or link already there.
+    pub fn write(&self, dir: &Path, rel: &str) -> Result<()> {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating directory {}", parent.display()))?;
+        }
+        if path.symlink_metadata().is_ok() {
+            fs::remove_file(&path)?;
+        }
+        #[cfg(unix)]
+        if self.kind == Kind::Symlink {
+            use std::os::unix::ffi::OsStrExt;
+            let target = std::ffi::OsStr::from_bytes(&self.bytes);
+            return fs_utils::make_symlink(Path::new(target), &path);
+        }
+        fs::write(&path, &self.bytes).with_context(|| format!("writing {}", path.display()))?;
+        #[cfg(unix)]
+        fs::set_permissions(
+            &path,
+            std::os::unix::fs::PermissionsExt::from_mode(self.mode),
+        )?;
+        Ok(())
+    }
 }
 
 pub type Manifest = BTreeMap<String, FileEntry>;
@@ -39,36 +191,21 @@ pub fn compute(root: &Path) -> Result<Manifest> {
     if !root.exists() {
         return Ok(Manifest::new());
     }
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            // Keep the root; prune reserved subtrees so we never walk the build
-            // tree or engine state. `is_reserved` inspects every path component
-            // (directories *and* engine-internal files) allocation-free.
-            if e.depth() == 0 {
-                return true;
-            }
-            !is_reserved(e.path().strip_prefix(root).unwrap_or(e.path()))
-        })
-    {
+    for entry in cow::walk(root) {
         let entry = entry?;
-        if !entry.file_type().is_file() {
+        if entry.file_type().is_dir() {
             continue;
         }
-        let rel = match entry.path().strip_prefix(root) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
+        let rel = entry.path().strip_prefix(root)?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         files.push((rel_str, entry.path().to_path_buf()));
     }
 
     let entries = files
         .par_iter()
-        .map(|(rel, path)| {
-            let (hash, size) = hash_file(path)?;
-            Ok((rel.clone(), FileEntry { size, hash }))
+        .filter_map(|(rel, path)| match entry(path, rel) {
+            Ok(found) => found.map(|e| Ok((rel.clone(), e))),
+            Err(e) => Some(Err(e)),
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -89,6 +226,11 @@ pub struct Change {
     pub kind: ChangeKind,
 }
 
+/// Whether two entries have the same content and kind.
+fn same(a: &FileEntry, b: &FileEntry) -> bool {
+    a.hash == b.hash && a.kind == b.kind
+}
+
 pub fn diff(base: &Manifest, other: &Manifest) -> Vec<Change> {
     let mut changes = Vec::new();
     for (path, entry) in other {
@@ -97,7 +239,7 @@ pub fn diff(base: &Manifest, other: &Manifest) -> Vec<Change> {
                 path: path.clone(),
                 kind: ChangeKind::Added,
             }),
-            Some(old) if old.hash != entry.hash => changes.push(Change {
+            Some(old) if !same(old, entry) => changes.push(Change {
                 path: path.clone(),
                 kind: ChangeKind::Modified,
             }),
@@ -123,7 +265,7 @@ pub fn count_changes(base: &Manifest, other: &Manifest) -> usize {
     for (path, entry) in other {
         match base.get(path) {
             None => count += 1,
-            Some(old) if old.hash != entry.hash => count += 1,
+            Some(old) if !same(old, entry) => count += 1,
             _ => {}
         }
     }
@@ -165,6 +307,19 @@ mod tests {
 
         assert_eq!(count_changes(&base, &other), 3);
         assert_eq!(count_changes(&base, &base), 0);
+    }
+
+    #[test]
+    fn only_links_inside_the_project_are_tracked() {
+        let ok = |rel: &str, to: &str| link_stays_inside(Path::new(rel), Path::new(to));
+        assert!(ok("link", "file"));
+        assert!(ok("a/link", "../b/file"));
+        assert!(ok("a/b/link", "./../../file"));
+        assert!(!ok("link", "/etc/passwd"));
+        assert!(!ok("link", "../file"));
+        assert!(!ok("a/link", "../../file"));
+        assert!(!ok("link", "dir/../../file"));
+        assert!(!ok("a/b/link", "dir/../file"));
     }
 
     #[test]

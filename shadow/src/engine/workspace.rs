@@ -10,9 +10,10 @@
 use crate::co_w::cow;
 use crate::co_w::fs_utils::CowStrategy;
 use crate::engine::heartbeat::Heartbeat;
-use crate::engine::snapshot::{self, FileEntry, Manifest};
+use crate::engine::snapshot::{self, Manifest};
+use crate::merger::merger;
 use crate::storage::db::Db;
-use crate::storage::models::{Commit, OperationLog, Workspace, WorkspaceStatus};
+use crate::storage::models::{Commit, OperationLog, Undo, Workspace, WorkspaceStatus};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use std::fs;
@@ -25,6 +26,11 @@ pub const BASELINE_FILE: &str = ".shadow-baseline.json";
 /// Directory inside a workspace holding a reflinked copy of the pristine base
 /// tree, used as the merge base for line-level three-way merging.
 pub const BASELINE_DIR: &str = ".shadow-baseline";
+
+/// Directory inside a workspace holding its checkpoints, so that they come and
+/// go with the workspace. Each has a `manifest.json` describing the whole tree,
+/// and under `files/` only what differs from the baseline.
+const CHECKPOINTS_DIR: &str = ".shadow-checkpoints";
 
 /// Root-relative locations owned by the engine.
 #[derive(Clone)]
@@ -108,7 +114,7 @@ impl Engine {
 
     /// Directory holding the user's saved edits to conflicted files.
     pub fn resolutions_dir(&self) -> PathBuf {
-        self.root.join(".shadow/resolutions")
+        self.root.join(".shadow/resolved")
     }
 
     pub fn db(&self) -> &Db {
@@ -148,8 +154,9 @@ impl Engine {
         // from the base, so nothing reserved is copied).
         let mut base_manifest = Manifest::new();
         cow::materialize_with(&base_dir, &ws_path, self.strategy, |src_file, rel| {
-            let (hash, size) = crate::utils::fs::hash_file(src_file)?;
-            base_manifest.insert(rel.to_string(), FileEntry { size, hash });
+            if let Some(entry) = snapshot::entry(src_file, rel)? {
+                base_manifest.insert(rel.to_string(), entry);
+            }
             Ok(())
         })
         .with_context(|| format!("materialising workspace '{name}' from base"))?;
@@ -181,13 +188,15 @@ impl Engine {
         };
         self.db.put_workspace(&ws)?;
 
-        let op = OperationLog {
-            id: Uuid::new_v4(),
-            operation: "new".into(),
-            timestamp: now,
-            details: Some(format!("created workspace '{name}'")),
+        let undo = Undo::Create {
+            name: name.to_string(),
         };
-        self.db.put_operation(&op)?;
+        self.record(
+            Uuid::new_v4(),
+            "new",
+            format!("created workspace '{name}'"),
+            Some(undo),
+        )?;
 
         Ok(ws)
     }
@@ -255,16 +264,108 @@ impl Engine {
         snapshot::compute(&self.root)
     }
 
-    /// Record an internal checkpoint for the workspace whose directory is `cwd`.
+    /// Save a checkpoint of the workspace whose directory contains `cwd`.
     pub fn commit(&self, cwd: &Path, message: &str) -> Result<Commit> {
-        let ws = self.find_by_path(cwd)?;
+        let (commit, _) = self.checkpoint(&self.find_by_path(cwd)?, message)?;
+        self.record(
+            Uuid::new_v4(),
+            "commit",
+            format!("saved checkpoint '{message}'"),
+            Some(Undo::Commit(commit.clone())),
+        )?;
+        Ok(commit)
+    }
+
+    fn checkpoint_dir(ws: &Workspace, id: Uuid) -> PathBuf {
+        Path::new(&ws.path)
+            .join(CHECKPOINTS_DIR)
+            .join(id.to_string())
+    }
+
+    /// Save the workspace's current files, returning them as a manifest too.
+    fn checkpoint(&self, ws: &Workspace, message: &str) -> Result<(Commit, Manifest)> {
         let commit = Commit {
             id: Uuid::new_v4(),
             workspace_id: ws.id,
             message: message.to_string(),
             timestamp: Utc::now(),
         };
+        let dir = Self::checkpoint_dir(ws, commit.id);
+        fs::create_dir_all(&dir)?;
+
+        let base = self.baseline(ws)?;
+        let mut manifest = self.workspace_manifest(ws)?;
+        let mut strategy = self.strategy;
+        for (rel, entry) in &mut manifest {
+            if base.get(rel) == Some(entry) {
+                continue;
+            }
+            let saved = dir.join("files").join(rel);
+            cow::clone_entry(&Path::new(&ws.path).join(rel), &saved, &mut strategy)
+                .with_context(|| format!("saving '{rel}'"))?;
+            // Describe the copy: the original may have changed since the walk.
+            *entry = snapshot::entry(&saved, rel)?
+                .with_context(|| format!("'{rel}' changed while it was being saved"))?;
+        }
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
         self.db.put_commit(&commit)?;
+        Ok((commit, manifest))
+    }
+
+    /// Put a workspace's files back to the checkpoint whose id starts with
+    /// `prefix`. The current files are checkpointed first, so nothing is lost.
+    pub fn restore(&self, prefix: &str) -> Result<Commit> {
+        let mut found = self.db.commits()?;
+        found.retain(|c| c.id.to_string().starts_with(prefix));
+        let commit = match found.as_slice() {
+            [one] => one.clone(),
+            [] => anyhow::bail!("no checkpoint '{prefix}'; see `shadow log`"),
+            _ => anyhow::bail!("checkpoint '{prefix}' is ambiguous; use more characters"),
+        };
+        let short = &commit.id.to_string()[..8];
+        let ws = self
+            .db
+            .workspaces()?
+            .into_iter()
+            .find(|w| w.id == commit.workspace_id && w.status == WorkspaceStatus::Active)
+            .with_context(|| format!("the workspace of checkpoint {short} no longer exists"))?;
+        let dir = Self::checkpoint_dir(&ws, commit.id);
+        let raw = fs::read(dir.join("manifest.json")).with_context(|| {
+            format!("checkpoint {short} has no saved files (made by an older version?)")
+        })?;
+        let wanted: Manifest = serde_json::from_slice(&raw)?;
+
+        let (before, current) = self.checkpoint(&ws, &format!("before restoring {short}"))?;
+        let (mut writes, mut deletes) = (Vec::new(), Vec::new());
+        for change in snapshot::diff(&current, &wanted) {
+            match change.kind {
+                snapshot::ChangeKind::Deleted => deletes.push(change.path),
+                _ => writes.push(change.path),
+            }
+        }
+
+        let ws_path = Path::new(&ws.path);
+        merger::check(ws_path, &writes, &deletes)?;
+        let base = self.baseline(&ws)?;
+        let op = Uuid::new_v4();
+        let staged = self.undo_dir(op).join("restore");
+        let mut strategy = self.strategy;
+        for rel in &writes {
+            let source = if base.get(rel) == wanted.get(rel) {
+                self.baseline_dir(&ws)
+            } else {
+                dir.join("files")
+            };
+            cow::clone_entry(&source.join(rel), &staged.join(rel), &mut strategy)
+                .with_context(|| format!("restoring '{rel}'"))?;
+        }
+        merger::apply(&staged, ws_path, &writes, &deletes)?;
+        self.record(
+            op,
+            "restore",
+            format!("restored '{}' to checkpoint {short}", ws.name),
+            Some(Undo::Restore(before)),
+        )?;
         Ok(commit)
     }
 
@@ -288,7 +389,8 @@ impl Engine {
             .ok_or_else(|| anyhow::anyhow!("not inside a tracked workspace"))
     }
 
-    /// Drop a workspace: detach any children, remove the directory and metadata.
+    /// Drop a workspace: detach any children, set the directory aside and remove
+    /// the metadata.
     ///
     /// Reflink-based children hold independent references to their data, so
     /// deleting a parent never corrupts a child; children are simply detached
@@ -309,32 +411,136 @@ impl Engine {
             })
             .collect();
 
-        let path = PathBuf::from(&ws.path);
-        if path.exists() {
-            fs::remove_dir_all(&path)
-                .with_context(|| format!("removing workspace directory {}", path.display()))?;
-        }
+        let op = Uuid::new_v4();
+        self.set_aside(op, &ws)?;
         self.db
             .apply_workspace_changes(&[ws.id.to_string()], &detached)?;
-
-        let op = OperationLog {
-            id: Uuid::new_v4(),
-            operation: "drop".into(),
-            timestamp: Utc::now(),
-            details: Some(format!("dropped workspace '{name}'")),
+        let undo = Undo::Drop {
+            workspace: ws,
+            children: detached.iter().map(|c| c.id).collect(),
         };
-        self.db.put_operation(&op)?;
+        self.record(
+            op,
+            "drop",
+            format!("dropped workspace '{name}'"),
+            Some(undo),
+        )
+    }
+
+    /// Where operation `op` keeps the files needed to undo it.
+    fn undo_dir(&self, op: Uuid) -> PathBuf {
+        self.root.join(".shadow/undo").join(op.to_string())
+    }
+
+    /// Move a workspace's directory out of the way instead of deleting it.
+    fn set_aside(&self, op: Uuid, ws: &Workspace) -> Result<()> {
+        let dir = self.undo_dir(op);
+        fs::create_dir_all(&dir)?;
+        if Path::new(&ws.path).exists() {
+            fs::rename(&ws.path, dir.join("workspace"))
+                .with_context(|| format!("removing workspace directory {}", ws.path))?;
+        }
         Ok(())
     }
 
-    pub fn undo(&self) -> Result<OperationLog> {
-        let op = OperationLog {
-            id: Uuid::new_v4(),
-            operation: "undo".into(),
+    fn bring_back(&self, op: Uuid, ws: &Workspace) -> Result<()> {
+        fs::rename(self.undo_dir(op).join("workspace"), &ws.path)
+            .with_context(|| format!("bringing back workspace '{}'", ws.name))
+    }
+
+    /// Log an operation. Only the latest one can be undone, so the files kept
+    /// for earlier ones are deleted here.
+    pub fn record(
+        &self,
+        id: Uuid,
+        operation: &str,
+        details: String,
+        undo: Option<Undo>,
+    ) -> Result<()> {
+        self.db.put_operation(&OperationLog {
+            id,
+            operation: operation.to_string(),
             timestamp: Utc::now(),
-            details: Some("rolled back last metadata transaction".into()),
+            details: Some(details),
+            undo,
+        })?;
+        let Ok(kept) = fs::read_dir(self.root.join(".shadow/undo")) else {
+            return Ok(());
         };
-        self.db.put_operation(&op)?;
+        for old in kept {
+            let old = old?.path();
+            if old != self.undo_dir(id) {
+                fs::remove_dir_all(&old)
+                    .with_context(|| format!("cleaning up {}", old.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Roll back the latest operation and return it.
+    pub fn undo(&self) -> Result<OperationLog> {
+        let last = self
+            .db
+            .operations()?
+            .into_iter()
+            // An aborted merge changed nothing.
+            .rfind(|op| !op.operation.ends_with("-conflict"));
+        let Some((op, undo)) = last.and_then(|op| op.undo.clone().map(|undo| (op, undo))) else {
+            anyhow::bail!("nothing to undo");
+        };
+        match undo {
+            // These are ordinary operations, which makes the undo undoable too.
+            Undo::Create { name } => {
+                self.drop(&name)?;
+                return Ok(op);
+            }
+            Undo::Restore(before) => {
+                self.restore(&before.id.to_string())?;
+                return Ok(op);
+            }
+            Undo::Drop {
+                workspace,
+                children,
+            } => {
+                self.bring_back(op.id, &workspace)?;
+                let mut records = self.db.workspaces()?;
+                records.retain(|w| children.contains(&w.id));
+                for child in &mut records {
+                    child.parent_id = Some(workspace.id);
+                }
+                records.push(workspace);
+                self.db.apply_workspace_changes(&[], &records)?;
+            }
+            Undo::Promote {
+                workspace,
+                written,
+                deleted,
+            } => {
+                for rel in written.keys().chain(&deleted) {
+                    let now = snapshot::entry(&self.root.join(rel), rel)?;
+                    if now.as_ref() != written.get(rel) {
+                        anyhow::bail!("cannot undo the merge: '{rel}' has been changed since");
+                    }
+                }
+                let backup = self.undo_dir(op.id).join("root");
+                let (restore, remove): (Vec<String>, Vec<String>) = written
+                    .into_keys()
+                    .chain(deleted)
+                    .partition(|rel| merger::occupied(&backup, rel));
+                merger::apply(&backup, &self.root, &restore, &remove)?;
+                self.bring_back(op.id, &workspace)?;
+                self.db.put_workspace(&workspace)?;
+            }
+            Undo::Commit(commit) => {
+                self.db.remove_commit(&commit.id.to_string())?;
+                let all = self.db.workspaces()?;
+                if let Some(ws) = all.iter().find(|w| w.id == commit.workspace_id) {
+                    let _ = fs::remove_dir_all(Self::checkpoint_dir(ws, commit.id));
+                }
+            }
+        }
+        let details = format!("undid: {}", op.details.as_deref().unwrap_or_default());
+        self.record(Uuid::new_v4(), "undo", details, None)?;
         Ok(op)
     }
 
@@ -343,22 +549,45 @@ impl Engine {
         crate::engine::reconciler::reconcile(&self.db, &self.workspaces_dir)
     }
 
-    /// Finalise a successful merge: reclaim the workspace directory but keep
-    /// the metadata record, flagged `Merged`, so `shadow status` can keep
-    /// reporting the workspace as a consumed member of the project history.
+    /// Apply staged merge results to the project root and retire the workspace.
     ///
-    /// The record survives reconciliation (which otherwise prunes directories
-    /// that vanished) and `find` no longer resolves it, so a merged name is
+    /// The directory is set aside but the metadata record stays, flagged
+    /// `Merged`, so `shadow status` can keep reporting the workspace as a
+    /// consumed member of the project history. The record survives
+    /// reconciliation and `find` no longer resolves it, so a merged name is
     /// inert for checkout/exec/merge while still being visible as history.
-    pub fn finalize_merged(&self, ws: &Workspace) -> Result<()> {
-        let path = PathBuf::from(&ws.path);
-        if path.exists() {
-            fs::remove_dir_all(&path)?;
+    pub fn promote_staged(
+        &self,
+        op: Uuid,
+        ws: &Workspace,
+        writes: &[String],
+        deletes: &[String],
+    ) -> Result<Undo> {
+        let backup = self.undo_dir(op).join("root");
+        let mut strategy = self.strategy;
+        for rel in writes.iter().chain(deletes) {
+            if merger::occupied(&self.root, rel) {
+                cow::clone_entry(&self.root.join(rel), &backup.join(rel), &mut strategy)
+                    .with_context(|| format!("backing up '{rel}'"))?;
+            }
         }
+        merger::apply(&self.staging_dir, &self.root, writes, deletes)?;
+
+        let mut written = Manifest::new();
+        for rel in writes {
+            if let Some(entry) = snapshot::entry(&self.root.join(rel), rel)? {
+                written.insert(rel.clone(), entry);
+            }
+        }
+        self.set_aside(op, ws)?;
         let mut merged = ws.clone();
         merged.status = WorkspaceStatus::Merged;
         self.db.put_workspace(&merged)?;
-        Ok(())
+        Ok(Undo::Promote {
+            workspace: ws.clone(),
+            written,
+            deleted: deletes.to_vec(),
+        })
     }
 
     /// The filesystem name for this project's root (cached at open).

@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::engine::snapshot::Manifest;
+
 /// Lifecycle state of a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkspaceStatus {
@@ -47,4 +49,29 @@ pub struct OperationLog {
     pub operation: String,
     pub timestamp: DateTime<Utc>,
     pub details: Option<String>,
+    /// `None` when there is nothing to roll back.
+    #[serde(default)]
+    pub undo: Option<Undo>,
+}
+
+/// What `shadow undo` needs to reverse an operation. Files it has to bring back
+/// are kept in `.shadow/undo/<operation id>/`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Undo {
+    Create {
+        name: String,
+    },
+    Drop {
+        workspace: Workspace,
+        children: Vec<Uuid>,
+    },
+    Promote {
+        workspace: Workspace,
+        /// The files as the merge left them in the project root.
+        written: Manifest,
+        deleted: Vec<String>,
+    },
+    Commit(Commit),
+    /// Holds the checkpoint taken just before restoring.
+    Restore(Commit),
 }

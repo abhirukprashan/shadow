@@ -9,7 +9,7 @@ Shadow is an ultra-fast version control engine leveraging operating system Copy-
 ## Key Features
 
 - **Copy-on-Write Workspaces**: Instant physical directories via kernel reflink cloning (`FICLONE`). Storage starts at ~0 bytes — files share disk extents with the project until you edit them, then only the modified extents are copied. On filesystems without reflink support, shadow transparently falls back to full byte copies.
-- **Selective Cloning**: Engine state, `.git`, `target/`, and `node_modules/` are never copied into workspaces; builds and dependencies stay isolated per workspace. `shadow new` warns before cloning very large trees (> 1 GiB or > 50k tracked files), where copy-fallback filesystems would pay the full cost.
+- **Selective Cloning**: Engine state, `.git`, `node_modules/` and build output in `target/` are never copied into workspaces (a source folder that happens to be called `target` is); builds and dependencies stay isolated per workspace. `shadow new` warns before cloning very large trees (> 1 GiB or > 50k tracked files), where copy-fallback filesystems would pay the full cost.
 - **Interactive Subshell Checkout**: `shadow checkout <name>` spawns an interactive shell locked inside the workspace directory. Type `exit` to return to the root.
 - **Dual Merge Architecture**:
   - **Root Promotion**: Squashed HEAD promotion back to project root `main` via atomic staging swaps (`std::fs::rename`).
@@ -75,7 +75,8 @@ shadow checkout feature-auth
 # Run isolated commands directly from project root
 shadow exec feature-auth -- cargo test
 
-# Record a checkpoint snapshot
+# Save a checkpoint (from inside the workspace)
+cd "$(shadow path feature-auth)"
 shadow commit -m "Implemented feature X"
 ```
 
@@ -101,13 +102,14 @@ shadow merge ws1 ws2 --out combined
 | `shadow touch <name>` | Refresh a workspace's heartbeat without entering it. |
 | `shadow exec <name> -- <cmd>` | Execute a non-interactive command inside the workspace sandbox. |
 | `shadow status` | Display workspaces, ages, lineages, and modified file deltas (statuses: `active`, `abandoned`, `merged`). |
-| `shadow diff <name>` | Perform a fast 3-way file comparison against root `main`. |
-| `shadow commit -m "<msg>"` | Record an internal checkpoint snapshot in the timeline. |
-| `shadow log` | View the internal commit timeline for the workspace. |
-| `shadow merge <source>` | Promotes squashed HEAD state atomically back to project root. The workspace directory is reclaimed and its record stays listed as `merged`. |
+| `shadow diff <name>` | Show what the workspace changed since it was created. |
+| `shadow commit -m "<msg>"` | Save the files of the workspace you are in as a checkpoint. |
+| `shadow log` | List checkpoints. |
+| `shadow restore <id>` | Put a workspace's files back to a checkpoint (id from `shadow log`). The current files are saved as a checkpoint first. Checkpoints are removed along with their workspace. |
+| `shadow merge <source>` | Promotes squashed HEAD state atomically back to project root. The workspace directory is removed and its record stays listed as `merged`. Exits with status 1 if there are conflicts. |
 | `shadow merge <s> <t> --out <o>` | Combines two workspaces into a new integration sandbox based on the current project root. Each side contributes what it changed since it was created. |
-| `shadow undo` | Roll back the last metadata transaction pointer. |
-| `shadow drop <name>` | Clean up and delete a workspace directory and its metadata. |
+| `shadow undo` | Roll back the latest `new`, `commit`, `restore`, `merge` or `drop` in the project, whoever ran it. Refuses to undo a merge if the merged files have been changed since. |
+| `shadow drop <name>` | Remove a workspace. Its files are kept for `shadow undo`, and their disk space is freed, only once the next operation is run. |
 
 ---
 
@@ -164,6 +166,13 @@ my-project/
 ├── .shadow-staging/     # Staging area for atomic root promotion swaps
 └── .shadow-artifacts/   # Per-workspace isolated build/dependency caches
 ```
+
+---
+
+## What Is Tracked
+
+File contents, the executable bit, and symlinks that point inside the project.
+Symlinks leading out of the project are copied into workspaces but never merged back.
 
 ---
 

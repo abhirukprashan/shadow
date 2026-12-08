@@ -5,7 +5,7 @@
 //! like a conflict marker. A marker in a clean merge is therefore a real bug.
 
 use shadow::engine::workspace::validate_workspace_name;
-use shadow::merger::diff3::{MergeOutcome, is_text, join_lines, merge_lines, split_lines};
+use shadow::merger::diff3::{MergeOutcome, as_text, join_lines, merge_lines, split_lines};
 use shadow::merger::merger::sanitize_rel;
 
 /// Tiny xorshift64* PRNG so we don't need a fuzz crate.
@@ -84,16 +84,19 @@ fn fuzz_split_join_roundtrips_content() {
 }
 
 #[test]
-fn fuzz_is_text_matches_utf8() {
+fn fuzz_as_text_matches_utf8() {
     let mut rng = Rng::new(0xFEED_5EED_AAAA_1111);
     for _ in 0..2_000 {
         let s = rng.string();
-        assert!(is_text(s.as_bytes()));
+        assert!(as_text(s.as_bytes()).is_some());
         let mut bytes = s.into_bytes();
         if rng.below(4) == 0 {
             bytes.push(0xFF);
         }
-        assert_eq!(is_text(&bytes), std::str::from_utf8(&bytes).is_ok());
+        assert_eq!(
+            as_text(&bytes).is_some(),
+            std::str::from_utf8(&bytes).is_ok()
+        );
     }
 }
 

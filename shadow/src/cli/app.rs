@@ -40,11 +40,19 @@ pub enum Commands {
         #[arg(last = true)]
         cmd: Vec<String>,
     },
+    /// Save the current files of the workspace you are in as a checkpoint.
     Commit {
         #[arg(short, long)]
         message: String,
     },
+    /// List checkpoints.
     Log,
+    /// Put a workspace's files back to a checkpoint (id from `shadow log`).
+    ///
+    /// The current files are saved as a checkpoint first.
+    Restore {
+        checkpoint: String,
+    },
     Merge {
         /// One workspace promotes into the root; two workspaces integrate into
         /// a new workspace (requires `--out`).
@@ -55,5 +63,6 @@ pub enum Commands {
     Drop {
         name: String,
     },
+    /// Roll back the latest new, commit, restore, merge or drop.
     Undo,
 }

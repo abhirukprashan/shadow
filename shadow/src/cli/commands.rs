@@ -3,7 +3,9 @@
 
 use crate::cli::app::Commands;
 use crate::engine::heartbeat::Heartbeat;
+use crate::engine::snapshot::{Blob, ChangeKind};
 use crate::engine::workspace::Engine;
+use crate::merger::diff3::as_text;
 use crate::storage::models::{Workspace, WorkspaceStatus};
 use anyhow::{Context, Result};
 use colored::*;
@@ -52,6 +54,7 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
         Commands::Exec { name, cmd } => cmd_exec(engine, &name, cmd),
         Commands::Commit { message } => cmd_commit(&engine, &cwd, &message),
         Commands::Log => cmd_log(&engine),
+        Commands::Restore { checkpoint } => cmd_restore(&engine, &checkpoint),
         Commands::Merge { workspaces, out } => cmd_merge(&engine, &workspaces, out.as_deref()),
         Commands::Drop { name } => cmd_drop(&engine, &name),
         Commands::Undo => cmd_undo(&engine),
@@ -225,23 +228,30 @@ fn cmd_diff(engine: &Engine, name: &str) -> Result<()> {
         return Ok(());
     }
 
-    let ws_path = Path::new(&ws.path);
-    let root = engine.root();
+    let base_dir = engine.baseline_dir(&ws);
     for change in &changes {
         let (label, marker) = match change.kind {
-            crate::engine::snapshot::ChangeKind::Added => ("added", "+".green()),
-            crate::engine::snapshot::ChangeKind::Modified => ("modified", "~".yellow()),
-            crate::engine::snapshot::ChangeKind::Deleted => ("deleted", "-".red()),
+            ChangeKind::Added => ("added", "+".green()),
+            ChangeKind::Modified => ("modified", "~".yellow()),
+            ChangeKind::Deleted => ("deleted", "-".red()),
         };
         println!("{} {} ({label})", marker, change.path.bold());
 
-        if change.kind == crate::engine::snapshot::ChangeKind::Modified {
-            // Surface read errors instead of silently rendering an empty file.
-            let old = std::fs::read_to_string(root.join(&change.path))
-                .with_context(|| format!("reading root copy of '{}'", change.path))?;
-            let new = std::fs::read_to_string(ws_path.join(&change.path))
-                .with_context(|| format!("reading workspace copy of '{}'", change.path))?;
-            print_line_diff(&old, &new);
+        if change.kind != ChangeKind::Modified {
+            continue;
+        }
+        let read = |dir: &Path| {
+            Blob::read(dir, &change.path)?
+                .with_context(|| format!("'{}' is missing in {}", change.path, dir.display()))
+        };
+        let (old, new) = (read(&base_dir)?, read(Path::new(&ws.path))?);
+        if old.kind != new.kind {
+            println!("  {:?} -> {:?}", old.kind, new.kind);
+        }
+        match (as_text(&old.bytes), as_text(&new.bytes)) {
+            (Some(old), Some(new)) => print_line_diff(old, new),
+            _ if old.bytes != new.bytes => println!("  binary content differs"),
+            _ => {}
         }
     }
     Ok(())
@@ -311,6 +321,17 @@ fn cmd_log(engine: &Engine) -> Result<()> {
     Ok(())
 }
 
+fn cmd_restore(engine: &Engine, checkpoint: &str) -> Result<()> {
+    let commit = engine.restore(checkpoint)?;
+    println!(
+        "{} restored checkpoint {} {}",
+        "✓".green(),
+        &commit.id.to_string()[..8],
+        commit.message
+    );
+    Ok(())
+}
+
 fn cmd_merge(engine: &Engine, workspaces: &[String], out: Option<&str>) -> Result<()> {
     let report = match (workspaces.len(), out) {
         (1, None) => crate::merger::conflicts::promote(engine, &workspaces[0])?,
@@ -340,12 +361,6 @@ fn cmd_merge(engine: &Engine, workspaces: &[String], out: Option<&str>) -> Resul
     }
 
     let headless = env::var_os("SHADOW_HEADLESS").is_some() || !std::io::stdout().is_terminal();
-    eprintln!(
-        "{} {verb} aborted: {} conflicted file(s); target left untouched",
-        "✗".red(),
-        report.conflicts.len(),
-    );
-
     if headless {
         if let Some(json) = &report.conflicts_json {
             eprintln!("  conflicts manifest: {}", json.display());
@@ -368,7 +383,11 @@ fn cmd_merge(engine: &Engine, workspaces: &[String], out: Option<&str>) -> Resul
             eprintln!("  conflicts manifest: {}", json.display());
         }
     }
-    Ok(())
+    // An error, so that scripts and agents see a non-zero exit status.
+    anyhow::bail!(
+        "{verb} aborted: {} conflicted file(s); target left untouched",
+        report.conflicts.len()
+    )
 }
 
 /// Build an editor invocation that jumps to the first conflicted hunk.
@@ -394,9 +413,9 @@ fn cmd_drop(engine: &Engine, name: &str) -> Result<()> {
 fn cmd_undo(engine: &Engine) -> Result<()> {
     let op = engine.undo()?;
     println!(
-        "{} rolled back last transaction ({})",
+        "{} undid: {}",
         "↶".yellow(),
-        &op.id.to_string()[..8]
+        op.details.unwrap_or(op.operation)
     );
     Ok(())
 }

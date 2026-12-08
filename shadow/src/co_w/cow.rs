@@ -10,16 +10,17 @@ use walkdir::WalkDir;
 
 /// Internal directories that must never be copied into a workspace. This
 /// includes engine state (which would recurse) and per-workspace build
-/// artifacts (`target/`, `node_modules/`, `.shadow-artifacts/`) which are
-/// isolated per workspace rather than shared.
+/// artifacts (`node_modules/`, `.shadow-artifacts/`) which are isolated per
+/// workspace rather than shared. `target/` needs a closer look: see
+/// [`is_build_target`].
 pub const RESERVED_DIRS: &[&str] = &[
     ".shadow",
     ".shadow-workspaces",
     ".shadow-staging",
     ".shadow-artifacts",
     ".shadow-baseline",
+    ".shadow-checkpoints",
     ".git",
-    "target",
     "node_modules",
 ];
 
@@ -29,13 +30,52 @@ pub const RESERVED_FILES: &[&str] = &[".shadow-lock", ".shadow-baseline.json"];
 
 /// Whether any component of `rel` names an engine-internal directory or file.
 ///
-/// Single source of truth for every walk in the engine; allocation-free
-/// (compares `OsStr` components directly).
 pub fn is_reserved(rel: &Path) -> bool {
     rel.components().any(|c| {
         RESERVED_DIRS.iter().any(|r| c.as_os_str() == *r)
             || RESERVED_FILES.iter().any(|r| c.as_os_str() == *r)
     })
+}
+
+/// Whether `dir` is build output rather than a source folder that happens to be
+/// called `target` (e.g. `src/target/`).
+fn is_build_target(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| n == "target")
+        && (dir.join("CACHEDIR.TAG").exists()
+            || ["Cargo.toml", "pom.xml", "build.sbt"]
+                .iter()
+                .any(|f| dir.with_file_name(f).exists()))
+}
+
+/// Walk everything below `root` that belongs to the project, directories before
+/// their contents. Single source of truth for what the engine copies and tracks.
+pub fn walk(root: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> + '_ {
+    WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(move |e| {
+            !is_reserved(e.path().strip_prefix(root).unwrap_or(e.path()))
+                && !(e.file_type().is_dir() && is_build_target(e.path()))
+        })
+}
+
+/// Copy one file (or the symlink itself), creating parent directories. Falls
+/// back to byte copies, for good, the first time a reflink fails.
+pub fn clone_entry(src: &Path, dst: &Path, strategy: &mut CowStrategy) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if src.symlink_metadata()?.is_symlink() {
+        return fs_utils::make_symlink(&std::fs::read_link(src)?, dst);
+    }
+    if *strategy == CowStrategy::Reflink {
+        if fs_utils::reflink(src, dst).is_ok() {
+            return Ok(());
+        }
+        *strategy = CowStrategy::Copy;
+    }
+    fs_utils::copy_file(src, dst)
 }
 
 /// Materialise `src` into `dst` using CoW reflinks where available, falling
@@ -64,42 +104,15 @@ where
     let mut files = 0usize;
     let mut used = strategy;
 
-    // WalkDir yields every directory before its children, so parent targets
-    // always exist by the time a file inside them is copied — no per-file
-    // `create_dir_all` needed.
-    for entry in WalkDir::new(src)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            // Always allow the root itself; prune reserved subtrees.
-            if e.depth() == 0 {
-                return true;
-            }
-            !is_reserved(e.path().strip_prefix(src).unwrap_or(e.path()))
-        })
-    {
+    for entry in walk(src) {
         let entry = entry?;
-        let rel = match entry.path().strip_prefix(src) {
-            Ok(r) if !r.as_os_str().is_empty() => r,
-            _ => continue,
-        };
+        let rel = entry.path().strip_prefix(src)?;
         let target = dst.join(rel);
 
         if entry.file_type().is_dir() {
             std::fs::create_dir_all(&target)?;
-        } else if entry.file_type().is_file() {
-            // Prefer the requested strategy, but degrade per-file if needed.
-            if used == CowStrategy::Reflink {
-                match fs_utils::reflink(entry.path(), &target) {
-                    Ok(()) => {}
-                    Err(_) => {
-                        fs_utils::copy_file(entry.path(), &target)?;
-                        used = CowStrategy::Copy;
-                    }
-                }
-            } else {
-                fs_utils::copy_file(entry.path(), &target)?;
-            }
+        } else if entry.file_type().is_file() || entry.file_type().is_symlink() {
+            clone_entry(entry.path(), &target, &mut used)?;
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             on_file(entry.path(), &rel_str)?;
             files += 1;
@@ -118,16 +131,7 @@ where
 pub fn tree_stats(src: &Path) -> Result<(u64, u64)> {
     let mut bytes = 0u64;
     let mut files = 0u64;
-    for entry in WalkDir::new(src)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            !is_reserved(e.path().strip_prefix(src).unwrap_or(e.path()))
-        })
-    {
+    for entry in walk(src) {
         let entry = entry?;
         if entry.file_type().is_file() {
             files += 1;
@@ -196,6 +200,7 @@ mod tests {
         std::fs::create_dir_all(src.join(".git")).unwrap();
         std::fs::write(src.join("a.txt"), b"12345").unwrap();
         std::fs::write(src.join("sub/b.txt"), b"abc").unwrap();
+        std::fs::write(src.join("target/CACHEDIR.TAG"), b"").unwrap();
         std::fs::write(src.join("target/big.o"), b"should be ignored").unwrap();
         std::fs::write(src.join(".git/config"), b"ignored").unwrap();
 
