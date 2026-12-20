@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Abhiruk Perera
+
+//! Staging and atomic application of workspace changes into the project root.
+
+use anyhow::{Context, Result};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+use crate::co_w::cow::is_reserved;
+use crate::co_w::fs_utils::retry_busy;
+
+/// Manifest keys come from a plain JSON file on disk, so treat them as
+/// hostile until they pass this check.
+pub fn sanitize_rel(rel: &str) -> Result<()> {
+    use std::path::Component;
+
+    let mut normals = 0usize;
+    for comp in Path::new(rel).components() {
+        match comp {
+            // Other spellings of a name on Windows, e.g. of `.git`.
+            Component::Normal(name)
+                if cfg!(windows)
+                    && (name.to_string_lossy().contains(':')
+                        || name.to_string_lossy().ends_with(['.', ' '])
+                        || name.eq_ignore_ascii_case("git~1")) =>
+            {
+                anyhow::bail!("refusing unsafe path '{rel}'")
+            }
+            Component::Normal(_) => normals += 1,
+            _ => anyhow::bail!(
+                "refusing unsafe path '{rel}': must be a clean relative path \
+                 (no '..', '.', leading '/', or Windows-style prefixes)"
+            ),
+        }
+    }
+    if normals == 0 {
+        anyhow::bail!("refusing unsafe path '{rel}': empty or non-relative");
+    }
+    if is_reserved(Path::new(rel)) {
+        anyhow::bail!("refusing reserved engine path '{rel}'");
+    }
+    Ok(())
+}
+
+/// The first parent of `rel` below `root` that exists but is no real directory.
+/// Going through a symlink could touch files outside the project.
+fn blocking_parent<'a>(root: &Path, rel: &'a str) -> Option<&'a Path> {
+    Path::new(rel)
+        .ancestors()
+        .skip(1)
+        .filter(|a| !a.as_os_str().is_empty())
+        .find(|a| root.join(a).symlink_metadata().is_ok_and(|md| !md.is_dir()))
+}
+
+/// On Windows, the name under which the file `rel` is really stored below
+/// `root` when that differs, usually in upper and lower case.
+fn other_spelling(root: &Path, rel: &str) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let found = root.join(rel).canonicalize().ok()?;
+    let found = found.strip_prefix(root.canonicalize().ok()?).ok()?;
+    (found != Path::new(rel)).then(|| found.to_path_buf())
+}
+
+/// Fail if another program keeps the file `path` from being replaced.
+fn check_not_in_use(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if path.symlink_metadata().is_ok_and(|md| md.is_file()) {
+        use std::os::windows::fs::OpenOptionsExt;
+        const DELETE: u32 = 0x0001_0000;
+        retry_busy(|| fs::File::options().access_mode(DELETE).open(path)).with_context(|| {
+            format!(
+                "'{}' is in use; close the program using it and try again",
+                path.display()
+            )
+        })?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// Whether `rel` exists below `root` as something other than a directory.
+pub fn occupied(root: &Path, rel: &str) -> bool {
+    blocking_parent(root, rel).is_none()
+        && other_spelling(root, rel).is_none()
+        && root
+            .join(rel)
+            .symlink_metadata()
+            .is_ok_and(|md| !md.is_dir())
+}
+
+/// Check that [`apply`] can go through, before anything is touched.
+pub fn check(root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
+    for rel in writes.iter().chain(deletes) {
+        sanitize_rel(rel)?;
+        check_not_in_use(&root.join(rel))?;
+    }
+    let deleted: BTreeSet<&Path> = deletes.iter().map(Path::new).collect();
+    for rel in writes {
+        if let Some(parent) = blocking_parent(root, rel)
+            && !deleted.contains(parent)
+        {
+            anyhow::bail!(
+                "cannot write '{rel}': '{}' is not a directory in {}",
+                parent.display(),
+                root.display()
+            );
+        }
+        if let Some(other) = other_spelling(root, rel)
+            && !deleted.contains(other.as_path())
+        {
+            anyhow::bail!(
+                "cannot write '{rel}': '{}' already exists, and Windows treats both as the same \
+                 name",
+                other.display()
+            );
+        }
+        let target = root.join(rel);
+        if !target.symlink_metadata().is_ok_and(|md| md.is_dir()) {
+            continue;
+        }
+        for entry in WalkDir::new(&target) {
+            let entry = entry?;
+            let inside = entry.path().strip_prefix(root)?;
+            if !entry.file_type().is_dir() && !deleted.contains(inside) {
+                anyhow::bail!(
+                    "cannot replace directory '{rel}' with a file: it still contains '{}'",
+                    inside.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete `deletes` from `root`, then move `writes` from `staging` into it, one
+/// atomic rename per file. `staging` must be on the same filesystem.
+pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
+    check(root, writes, deletes)?;
+    for rel in deletes {
+        if occupied(root, rel) {
+            retry_busy(|| fs::remove_file(root.join(rel)))
+                .with_context(|| format!("deleting '{rel}'"))?;
+        }
+    }
+    for rel in writes {
+        let target = root.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if target.symlink_metadata().is_ok_and(|md| md.is_dir()) {
+            // `check` made sure only empty directories are left in here.
+            for dir in WalkDir::new(&target).contents_first(true) {
+                fs::remove_dir(dir?.path())?;
+            }
+        }
+        // Unlike Unix, Windows does not replace a read-only file.
+        #[cfg(windows)]
+        if let Ok(md) = target.symlink_metadata()
+            && md.permissions().readonly()
+        {
+            let mut permissions = md.permissions();
+            #[allow(clippy::permissions_set_readonly_false)] // Windows only
+            permissions.set_readonly(false);
+            fs::set_permissions(&target, permissions)?;
+        }
+        retry_busy(|| fs::rename(staging.join(rel), &target))
+            .with_context(|| format!("moving '{rel}' into place"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn other_windows_spellings_of_reserved_names_are_refused() {
+        for rel in [
+            ".GIT/config",
+            ".Shadow/x",
+            ".git./config",
+            ".git /config",
+            "GIT~1/config",
+            ".git::$INDEX_ALLOCATION/config",
+            "C:x",
+        ] {
+            assert!(sanitize_rel(rel).is_err(), "{rel}");
+        }
+        assert!(sanitize_rel("src/a~1.txt").is_ok());
+    }
+
+    fn strings(paths: &[&str]) -> Vec<String> {
+        paths.iter().map(|p| p.to_string()).collect()
+    }
+
+    #[test]
+    fn apply_swaps_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staging, root) = (dir.path().join("staging"), dir.path().join("root"));
+        fs::create_dir_all(staging.join("b")).unwrap();
+        fs::create_dir_all(root.join("a/deep")).unwrap();
+        fs::write(root.join("a/deep/old"), b"old").unwrap();
+        fs::write(root.join("b"), b"old").unwrap();
+        fs::write(staging.join("a"), b"new").unwrap();
+        fs::write(staging.join("b/x"), b"new").unwrap();
+
+        let writes = strings(&["a", "b/x"]);
+        // A file the merge does not know about blocks it before any change.
+        fs::write(root.join("a/extra"), b"keep").unwrap();
+        assert!(apply(&staging, &root, &writes, &strings(&["a/deep/old", "b"])).is_err());
+        assert!(root.join("a/deep/old").exists() && root.join("b").is_file());
+
+        fs::remove_file(root.join("a/extra")).unwrap();
+        apply(&staging, &root, &writes, &strings(&["a/deep/old", "b"])).unwrap();
+        assert_eq!(fs::read(root.join("a")).unwrap(), b"new");
+        assert_eq!(fs::read(root.join("b/x")).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_never_goes_through_a_symlinked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staging, root) = (dir.path().join("staging"), dir.path().join("root"));
+        let outside = dir.path().join("outside");
+        for d in [&staging.join("d"), &root, &outside] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(outside.join("x"), b"precious").unwrap();
+        fs::write(staging.join("d/x"), b"new").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("d")).unwrap();
+
+        assert!(apply(&staging, &root, &strings(&["d/x"]), &[]).is_err());
+        apply(&staging, &root, &[], &strings(&["d/x"])).unwrap();
+        assert_eq!(fs::read(outside.join("x")).unwrap(), b"precious");
+    }
+
+    #[test]
+    fn sanitize_rel_accepts_clean_paths() {
+        assert!(sanitize_rel("a.txt").is_ok());
+        assert!(sanitize_rel("nested/deep/file.rs").is_ok());
+        assert!(sanitize_rel("weird name +1.md").is_ok());
+    }
+
+    #[test]
+    fn sanitize_rel_rejects_traversal_and_reserved() {
+        assert!(sanitize_rel("../escape.txt").is_err());
+        assert!(sanitize_rel("a/../../escape.txt").is_err());
+        assert!(sanitize_rel("/absolute.txt").is_err());
+        assert!(sanitize_rel(".").is_err());
+        assert!(sanitize_rel("..").is_err());
+        assert!(sanitize_rel("").is_err());
+        assert!(sanitize_rel(".shadow/evil").is_err());
+        assert!(sanitize_rel(".shadow-lock").is_err());
+        assert!(sanitize_rel("a/.shadow/x").is_err());
+    }
+}

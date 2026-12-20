@@ -1,0 +1,960 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Abhiruk Perera
+
+//! The central workspace engine.
+//!
+//! [`Engine`] ties together the CoW primitives, the `redb` metadata store, the
+//! heartbeat liveness tracker and the manifest-based snapshotting. It is the
+//! single entry point used by the CLI.
+
+use crate::co_w::cow;
+use crate::co_w::fs_utils::retry_busy;
+use crate::engine::heartbeat::Heartbeat;
+use crate::engine::snapshot::{self, FileEntry, Manifest};
+use crate::merger::merger;
+use crate::storage::db::Db;
+use crate::storage::models::{Commit, OperationLog, Undo, Workspace, WorkspaceStatus};
+use crate::utils::fs::canonicalize;
+use anyhow::{Context, Result};
+use chrono::Utc;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// Name of the sidecar file holding a workspace's baseline manifest.
+pub const BASELINE_FILE: &str = ".shadow-baseline.json";
+
+/// Directory inside a workspace holding a reflinked copy of the pristine base
+/// tree, used as the merge base for line-level three-way merging.
+pub const BASELINE_DIR: &str = ".shadow-baseline";
+
+/// Directory inside a workspace holding its checkpoints, so that they come and
+/// go with the workspace. Each has a `manifest.json` describing the whole tree,
+/// and under `files/` only what differs from the baseline.
+const CHECKPOINTS_DIR: &str = ".shadow-checkpoints";
+
+/// Marks the undo directory of a merge that has not finished.
+const UNFINISHED: &str = "unfinished";
+
+/// Root-relative locations owned by the engine.
+#[derive(Clone)]
+pub struct Engine {
+    root: PathBuf,
+    workspaces_dir: PathBuf,
+    staging_dir: PathBuf,
+    db_path: PathBuf,
+    fs_name: String,
+    db: Db,
+    recovered: Option<String>,
+}
+
+impl Engine {
+    /// Open the engine rooted at `root`, creating engine directories and the
+    /// metadata store if they do not yet exist.
+    pub fn open(root: &Path) -> Result<Self> {
+        let workspaces_dir = root.join(".shadow-workspaces");
+        let staging_dir = root.join(".shadow").join("staging");
+        let db_path = root.join(".shadow/metadata.redb");
+
+        // Creating the staging dir also creates its `.shadow` parent.
+        fs::create_dir_all(&workspaces_dir)?;
+        fs::create_dir_all(&staging_dir)?;
+        for dir in [&workspaces_dir, &root.join(".shadow")] {
+            let ignore = dir.join(".gitignore");
+            if !ignore.exists() {
+                fs::write(ignore, "*\n")?;
+            }
+        }
+
+        let fs_name = crate::utils::fs::detect_fs_name(root);
+        let db = Db::open(&db_path)?;
+
+        let mut engine = Self {
+            root: root.to_path_buf(),
+            workspaces_dir,
+            staging_dir,
+            db_path,
+            fs_name,
+            db,
+            recovered: None,
+        };
+        engine.recovered = engine.recover()?;
+        engine.clean_creating()?;
+        Ok(engine)
+    }
+
+    /// Roll back a merge that was killed half way. The open database proves
+    /// that no other merge is running.
+    fn recover(&self) -> Result<Option<String>> {
+        let Ok(kept) = fs::read_dir(self.root.join(".shadow/undo")) else {
+            return Ok(None);
+        };
+        for dir in kept {
+            let dir = dir?;
+            let marker = dir.path().join(UNFINISHED);
+            if !marker.exists() {
+                continue;
+            }
+            let id = dir.file_name().to_string_lossy().into_owned();
+            let ops = self.db.operations()?;
+            let Some(OperationLog {
+                undo: Some(undo), ..
+            }) = ops.into_iter().find(|op| op.id.to_string() == id)
+            else {
+                // Killed before anything was changed.
+                fs::remove_file(&marker)?;
+                continue;
+            };
+            let Undo::Promote {
+                workspace,
+                written,
+                deleted,
+            } = undo
+            else {
+                continue;
+            };
+            let op = Uuid::parse_str(&id)?;
+            let workspace = self.locate(workspace);
+            if let Err(e) = self.unpromote(op, &workspace, &written, &deleted) {
+                eprintln!(
+                    "warning: an interrupted merge of '{}' left the project partly merged and could \
+                     not be rolled back ({e:#}). The files it replaced are in {}. Delete {} once \
+                     the project is as you want it.",
+                    workspace.name,
+                    dir.path().join("root").display(),
+                    marker.display()
+                );
+                continue;
+            }
+            self.db.remove_operation(&id)?;
+            fs::remove_file(&marker)?;
+            return Ok(Some(workspace.name));
+        }
+        Ok(None)
+    }
+
+    /// Remove the folders of `new` runs killed before they were recorded. The
+    /// open database proves that no `new` is running.
+    fn clean_creating(&self) -> Result<()> {
+        let Ok(markers) = fs::read_dir(self.root.join(".shadow/creating")) else {
+            return Ok(());
+        };
+        let known: Vec<String> = self
+            .list()?
+            .iter()
+            .map(|ws| Self::dir_name(&ws.name, ws.id))
+            .collect();
+        for marker in markers.flatten() {
+            let dir = marker.file_name().to_string_lossy().into_owned();
+            let path = self.workspaces_dir.join(&dir);
+            if !known.contains(&dir) && path.exists() && fs::remove_dir_all(&path).is_err() {
+                // In use: keep the marker, so that the next command tries again.
+                continue;
+            }
+            let _ = fs::remove_file(marker.path());
+        }
+        Ok(())
+    }
+
+    /// The workspace whose interrupted merge was rolled back on opening.
+    pub fn recovered(&self) -> Option<&str> {
+        self.recovered.as_deref()
+    }
+
+    /// Find the project root for `start` by walking up its ancestors looking
+    /// for an existing engine layout (`.shadow/metadata.redb`).
+    ///
+    /// This lets commands such as `shadow commit` work from inside a workspace
+    /// directory, where the current directory is not itself the project root.
+    pub fn discover(start: &Path) -> Option<PathBuf> {
+        let start = canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+        for ancestor in start.ancestors() {
+            if ancestor.join(".shadow/metadata.redb").exists() || ancestor.join(".shadow").is_dir()
+            {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+        None
+    }
+
+    /// Open the engine for `start`, using [`Engine::discover`] to locate the
+    /// project root, or `start` itself when no existing engine is found.
+    pub fn open_discovered(start: &Path) -> Result<Self> {
+        let root = Self::discover(start).unwrap_or_else(|| start.to_path_buf());
+        Self::open(&root)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Where the merge of the workspaces called `key` stages its files.
+    pub fn staging_dir(&self, key: &str) -> PathBuf {
+        self.staging_dir.join(key)
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    /// Path to the machine-readable conflict manifest.
+    pub fn conflicts_json_path(&self, key: &str) -> PathBuf {
+        self.root
+            .join(".shadow")
+            .join("conflicts")
+            .join(format!("{key}.json"))
+    }
+
+    /// Directory holding the user's saved edits to conflicted files.
+    pub fn resolutions_dir(&self) -> PathBuf {
+        self.root.join(".shadow/resolved")
+    }
+
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// Canonical directory name for a workspace (`<name>_<uuid>`).
+    pub(crate) fn dir_name(name: &str, id: Uuid) -> String {
+        format!("{name}_{id}")
+    }
+
+    /// Point a record at its directory as it is now: the project may have moved.
+    fn locate(&self, mut ws: Workspace) -> Workspace {
+        ws.path = self
+            .workspaces_dir
+            .join(Self::dir_name(&ws.name, ws.id))
+            .to_string_lossy()
+            .into_owned();
+        ws
+    }
+
+    /// Create a new CoW workspace, optionally stacked on `parent`.
+    ///
+    /// The base tree (the parent workspace, or the project root when `parent`
+    /// is `None`) is materialised via reflinks *and hashed in the same walk*,
+    /// so the baseline manifest costs no extra tree traversal.
+    pub fn create(&self, name: &str, parent: Option<&str>) -> Result<Workspace> {
+        validate_workspace_name(name)?;
+        let taken = |w: &Workspace| match cfg!(windows) {
+            true => w.name.eq_ignore_ascii_case(name),
+            false => w.name == name,
+        };
+        if let Some(ws) = self
+            .list()?
+            .iter()
+            .find(|w| w.status == WorkspaceStatus::Active && taken(w))
+        {
+            anyhow::bail!("workspace '{}' already exists", ws.name);
+        }
+
+        let (base_dir, parent_id) = match parent {
+            Some(p) => {
+                let parent_ws = self.find(p)?;
+                (PathBuf::from(&parent_ws.path), Some(parent_ws.id))
+            }
+            None => (self.root.clone(), None),
+        };
+
+        let id = Uuid::new_v4();
+        let dir = Self::dir_name(name, id);
+        let ws_path = self.workspaces_dir.join(&dir);
+        // Lets the next open remove the folder if this `new` is killed.
+        let creating = self.root.join(".shadow/creating");
+        fs::create_dir_all(&creating)?;
+        let marker = creating.join(&dir);
+        fs::write(&marker, "")?;
+        fs::create_dir_all(&ws_path)?;
+        if let Err(e) = self.fill(name, &base_dir, &ws_path) {
+            let _ = fs::remove_dir_all(&ws_path);
+            let _ = fs::remove_file(&marker);
+            return Err(e);
+        }
+        let ws = Workspace {
+            id,
+            name: name.to_string(),
+            parent_id,
+            path: ws_path.to_string_lossy().to_string(),
+            created_at: Utc::now(),
+            status: WorkspaceStatus::Active,
+        };
+        self.db.put_workspace(&ws)?;
+        let _ = fs::remove_file(&marker);
+
+        let undo = Undo::Create {
+            name: name.to_string(),
+            merged: None,
+        };
+        self.record(
+            Uuid::new_v4(),
+            "new",
+            format!("created workspace '{name}'"),
+            Some(undo),
+        )?;
+
+        Ok(ws)
+    }
+
+    /// Fill a new workspace directory from `base_dir`.
+    fn fill(&self, name: &str, base_dir: &Path, ws_path: &Path) -> Result<()> {
+        let baseline = ws_path.join(BASELINE_DIR);
+        let manifest = cow::materialize(base_dir, &baseline, ws_path)
+            .with_context(|| format!("copying '{name}' from base"))?;
+
+        // Always the project's packages, even for a stacked workspace: links to
+        // a parent's would break once the parent is merged or dropped.
+        cow::link_packages(&self.root, ws_path)
+            .with_context(|| format!("linking installed packages into '{name}'"))?;
+
+        // Git run in here finds no repository instead of acting on the project.
+        fs::write(
+            ws_path.join(".git"),
+            "gitdir: shadow-workspace-has-no-repository\n",
+        )?;
+        fs::write(ws_path.join(BASELINE_FILE), serde_json::to_vec(&manifest)?)?;
+        Heartbeat::new(ws_path).write()
+    }
+
+    /// All known workspaces, oldest first.
+    pub fn list(&self) -> Result<Vec<Workspace>> {
+        Ok(self
+            .db
+            .workspaces()?
+            .into_iter()
+            .map(|ws| self.locate(ws))
+            .collect())
+    }
+
+    pub fn find(&self, name: &str) -> Result<Workspace> {
+        // Every name-based command lands here, so checking up front covers
+        // them all in one place.
+        validate_workspace_name(name)?;
+        let all = self.list()?;
+        all.into_iter()
+            .filter(|w| w.name == name && w.status == WorkspaceStatus::Active)
+            .max_by_key(|w| w.created_at)
+            .ok_or_else(|| anyhow::anyhow!("workspace '{name}' not found"))
+    }
+
+    pub fn touch(&self, name: &str) -> Result<()> {
+        let ws = self.find(name)?;
+        self.touch_workspace(&ws)
+    }
+
+    /// Refresh a workspace's heartbeat (avoids a second DB lookup when the
+    /// caller already resolved the record).
+    pub fn touch_workspace(&self, ws: &Workspace) -> Result<()> {
+        Heartbeat::new(Path::new(&ws.path)).write()
+    }
+
+    /// Mark `ws` as in use until the returned file is closed. The system closes
+    /// it even if shadow is killed, so a crash never blocks a workspace.
+    pub fn hold(&self, ws: &Workspace) -> Result<fs::File> {
+        let path = self.busy_path(ws);
+        fs::create_dir_all(path.parent().unwrap_or(&self.root))?;
+        let file = fs::File::create(path)?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+
+    fn busy_path(&self, ws: &Workspace) -> PathBuf {
+        self.root.join(".shadow/busy").join(ws.id.to_string())
+    }
+
+    /// Fail if a `shadow exec` or `shadow checkout` is running in `ws`.
+    pub fn check_idle(&self, ws: &Workspace) -> Result<()> {
+        let path = self.busy_path(ws);
+        let Ok(file) = fs::File::open(&path) else {
+            return Ok(());
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "workspace '{}' is in use by a running `shadow exec` or `shadow checkout`; \
+                 try again when it has finished",
+                ws.name
+            ),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    pub fn is_alive(&self, ws: &Workspace) -> bool {
+        Heartbeat::new(Path::new(&ws.path)).is_alive()
+    }
+
+    pub fn baseline(&self, ws: &Workspace) -> Result<Manifest> {
+        snapshot::baseline(Path::new(&ws.path))
+    }
+
+    /// Directory holding the workspace's pristine base tree (merge base).
+    pub fn baseline_dir(&self, ws: &Workspace) -> PathBuf {
+        Path::new(&ws.path).join(BASELINE_DIR)
+    }
+
+    /// Empty and recreate the staging directory, returning its path.
+    pub fn reset_staging(&self, key: &str) -> Result<PathBuf> {
+        let dir = self.staging_dir(key);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    /// Load the current (live) manifest of a workspace's tracked files.
+    pub fn workspace_manifest(&self, ws: &Workspace) -> Result<Manifest> {
+        snapshot::compute(Path::new(&ws.path))
+    }
+
+    /// Save a checkpoint of the workspace whose directory contains `cwd`.
+    pub fn commit(&self, cwd: &Path, message: &str) -> Result<Commit> {
+        let (commit, _) = self.checkpoint(&self.find_by_path(cwd)?, message)?;
+        self.record(
+            Uuid::new_v4(),
+            "commit",
+            format!("saved checkpoint '{message}'"),
+            Some(Undo::Commit(commit.clone())),
+        )?;
+        Ok(commit)
+    }
+
+    fn checkpoint_dir(ws: &Workspace, id: Uuid) -> PathBuf {
+        Path::new(&ws.path)
+            .join(CHECKPOINTS_DIR)
+            .join(id.to_string())
+    }
+
+    /// Save the workspace's current files, returning them as a manifest too.
+    fn checkpoint(&self, ws: &Workspace, message: &str) -> Result<(Commit, Manifest)> {
+        let commit = Commit {
+            id: Uuid::new_v4(),
+            workspace_id: ws.id,
+            message: message.to_string(),
+            timestamp: Utc::now(),
+        };
+        let dir = Self::checkpoint_dir(ws, commit.id);
+        fs::create_dir_all(&dir)?;
+
+        let base = self.baseline(ws)?;
+        let mut manifest = self.workspace_manifest(ws)?;
+        for (rel, entry) in &mut manifest {
+            if base.get(rel) == Some(entry) {
+                continue;
+            }
+            let saved = dir.join("files").join(rel);
+            cow::clone_entry(&Path::new(&ws.path).join(rel), &saved)
+                .with_context(|| format!("saving '{rel}'"))?;
+            // Describe the copy: the original may have changed since the walk.
+            *entry = snapshot::entry(&saved, rel)?
+                .with_context(|| format!("'{rel}' changed while it was being saved"))?;
+        }
+        fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+        self.db.put_commit(&commit)?;
+        Ok((commit, manifest))
+    }
+
+    /// Put a workspace's files back to the checkpoint whose id starts with
+    /// `prefix`. The current files are checkpointed first, so nothing is lost.
+    pub fn restore(&self, prefix: &str) -> Result<Commit> {
+        let mut found = self.db.commits()?;
+        found.retain(|c| c.id.to_string().starts_with(prefix));
+        let commit = match found.as_slice() {
+            [one] => one.clone(),
+            [] => anyhow::bail!("no checkpoint '{prefix}'; see `shadow log`"),
+            _ => anyhow::bail!("checkpoint '{prefix}' is ambiguous; use more characters"),
+        };
+        let short = &commit.id.to_string()[..8];
+        let ws = self
+            .list()?
+            .into_iter()
+            .find(|w| w.id == commit.workspace_id && w.status == WorkspaceStatus::Active)
+            .with_context(|| format!("the workspace of checkpoint {short} no longer exists"))?;
+        let dir = Self::checkpoint_dir(&ws, commit.id);
+        let raw = fs::read(dir.join("manifest.json")).with_context(|| {
+            format!("checkpoint {short} has no saved files (made by an older version?)")
+        })?;
+        let wanted: Manifest = serde_json::from_slice(&raw)?;
+
+        let (before, current) = self.checkpoint(&ws, &format!("before restoring {short}"))?;
+        let (mut writes, mut deletes) = (Vec::new(), Vec::new());
+        for change in snapshot::diff(&current, &wanted) {
+            match change.kind {
+                snapshot::ChangeKind::Deleted => deletes.push(change.path),
+                _ => writes.push(change.path),
+            }
+        }
+
+        let ws_path = Path::new(&ws.path);
+        merger::check(ws_path, &writes, &deletes)?;
+        let base = self.baseline(&ws)?;
+        let op = Uuid::new_v4();
+        let staged = self.undo_dir(op).join("restore");
+        for rel in &writes {
+            let source = if base.get(rel) == wanted.get(rel) {
+                self.baseline_dir(&ws)
+            } else {
+                dir.join("files")
+            };
+            cow::clone_entry(&source.join(rel), &staged.join(rel))
+                .with_context(|| format!("restoring '{rel}'"))?;
+        }
+        merger::apply(&staged, ws_path, &writes, &deletes)?;
+        self.record(
+            op,
+            "restore",
+            format!("restored '{}' to checkpoint {short}", ws.name),
+            Some(Undo::Restore(before)),
+        )?;
+        Ok(commit)
+    }
+
+    /// Internal checkpoints across all workspaces, oldest first.
+    pub fn commits(&self) -> Result<Vec<Commit>> {
+        self.db.commits()
+    }
+
+    /// Resolve the workspace that contains `path`, if any.
+    pub fn find_by_path(&self, path: &Path) -> Result<Workspace> {
+        let canonical = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let all = self.list()?;
+        all.into_iter()
+            .filter(|w| {
+                let ws_path =
+                    canonicalize(Path::new(&w.path)).unwrap_or_else(|_| PathBuf::from(&w.path));
+                canonical.starts_with(&ws_path)
+            })
+            .max_by_key(|w| Path::new(&w.path).components().count())
+            .ok_or_else(|| anyhow::anyhow!("not inside a tracked workspace"))
+    }
+
+    /// Drop a workspace: detach any children, set the directory aside and remove
+    /// the metadata.
+    ///
+    /// Reflink-based children hold independent references to their data, so
+    /// deleting a parent never corrupts a child; children are simply detached
+    /// from the dropped parent. All metadata mutations happen in one atomic
+    /// transaction.
+    pub fn drop(&self, name: &str) -> Result<()> {
+        let ws = self.find(name)?;
+        self.check_idle(&ws)?;
+
+        // Detach children (CoW refcounts stay valid; lineage just changes).
+        let detached: Vec<Workspace> = self
+            .list()?
+            .into_iter()
+            .filter(|w| w.parent_id == Some(ws.id))
+            .map(|mut child| {
+                child.parent_id = None;
+                child
+            })
+            .collect();
+
+        let op = Uuid::new_v4();
+        self.set_aside(op, &ws)?;
+        self.set_aside_staged(op, name);
+        self.db
+            .apply_workspace_changes(&[ws.id.to_string()], &detached)?;
+        let undo = Undo::Drop {
+            workspace: ws,
+            children: detached.iter().map(|c| c.id).collect(),
+        };
+        self.record(
+            op,
+            "drop",
+            format!("dropped workspace '{name}'"),
+            Some(undo),
+        )
+    }
+
+    /// Where operation `op` keeps the files needed to undo it.
+    fn undo_dir(&self, op: Uuid) -> PathBuf {
+        self.root.join(".shadow/undo").join(op.to_string())
+    }
+
+    /// Move a workspace's directory out of the way instead of deleting it.
+    fn set_aside(&self, op: Uuid, ws: &Workspace) -> Result<()> {
+        let dir = self.undo_dir(op);
+        fs::create_dir_all(&dir)?;
+        if Path::new(&ws.path).exists() {
+            retry_busy(|| fs::rename(&ws.path, dir.join("workspace"))).with_context(|| {
+                let hint = if cfg!(windows) {
+                    "; it is in use: close the programs working in it, or move them to another \
+                     folder, and try again"
+                } else {
+                    ""
+                };
+                format!("removing workspace directory {}{hint}", ws.path)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Move the staged merge files of the workspace `name` (also `<a>+<b>`
+    /// keys) into drop `op`'s undo folder. Best effort.
+    fn set_aside_staged(&self, op: Uuid, name: &str) {
+        let dir = self.undo_dir(op);
+        let conflicts = self.root.join(".shadow/conflicts");
+        let mine = |key: &str| key.split('+').any(|part| part == name);
+        let from = [
+            (&self.staging_dir, dir.join("staging"), ""),
+            (&conflicts, dir.join("conflicts"), ".json"),
+        ];
+        for (src, to, suffix) in from {
+            let Ok(entries) = fs::read_dir(src) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let file = entry.file_name().to_string_lossy().into_owned();
+                if mine(file.strip_suffix(suffix).unwrap_or(&file)) {
+                    let _ = fs::create_dir_all(&to);
+                    let _ = fs::rename(entry.path(), to.join(&file));
+                }
+            }
+        }
+    }
+
+    /// Put back the staged merge files that drop `op` set aside. Best effort.
+    fn bring_back_staged(&self, op: Uuid) {
+        let dir = self.undo_dir(op);
+        move_entries(&dir.join("staging"), &self.staging_dir);
+        move_entries(&dir.join("conflicts"), &self.root.join(".shadow/conflicts"));
+    }
+
+    fn bring_back(&self, op: Uuid, ws: &Workspace) -> Result<()> {
+        retry_busy(|| fs::rename(self.undo_dir(op).join("workspace"), &ws.path))
+            .with_context(|| format!("bringing back workspace '{}'", ws.name))
+    }
+
+    /// Log an operation. Only the latest one can be undone, so the files kept
+    /// for earlier ones are deleted here.
+    pub fn record(
+        &self,
+        id: Uuid,
+        operation: &str,
+        details: String,
+        undo: Option<Undo>,
+    ) -> Result<()> {
+        self.db.put_operation(&OperationLog {
+            id,
+            operation: operation.to_string(),
+            timestamp: Utc::now(),
+            details: Some(details),
+            undo,
+        })?;
+        // Best effort: the operation is done, and the next command tries again.
+        let _ = self.forget_old(id);
+        Ok(())
+    }
+
+    /// Give up the undo data of every operation but the latest one that can be
+    /// undone, and delete the folders kept for them.
+    fn forget_old(&self, id: Uuid) -> Result<()> {
+        let latest = self
+            .db
+            .operations()?
+            .iter()
+            .rev()
+            .find(|op| !op.operation.ends_with("-conflict"))
+            .map(|op| op.id);
+        self.db.forget_undo(|op| {
+            Some(op.id) == latest || self.undo_dir(op.id).join(UNFINISHED).exists()
+        })?;
+        let Ok(kept) = fs::read_dir(self.root.join(".shadow/undo")) else {
+            return Ok(());
+        };
+        let live: Vec<PathBuf> = [Some(id), latest]
+            .into_iter()
+            .flatten()
+            .map(|op| self.undo_dir(op))
+            .collect();
+        for old in kept.flatten().map(|entry| entry.path()) {
+            if !live.contains(&old) && !old.join(UNFINISHED).exists() {
+                let _ = fs::remove_dir_all(&old);
+            }
+        }
+        Ok(())
+    }
+
+    /// Roll back the latest operation and return it.
+    pub fn undo(&self) -> Result<OperationLog> {
+        let last = self
+            .db
+            .operations()?
+            .into_iter()
+            // An aborted merge changed nothing.
+            .rfind(|op| !op.operation.ends_with("-conflict"));
+        let Some((op, undo)) = last.and_then(|op| op.undo.clone().map(|undo| (op, undo))) else {
+            anyhow::bail!("nothing to undo");
+        };
+        match undo {
+            // These are ordinary operations, which makes the undo undoable too.
+            Undo::Create { name, merged } => {
+                let ws = self.find(&name)?;
+                let base = match merged {
+                    Some(m) => m,
+                    None => self.baseline(&ws)?,
+                };
+                let changes = snapshot::diff(&base, &self.workspace_manifest(&ws)?);
+                if !changes.is_empty() {
+                    anyhow::bail!(
+                        "workspace '{name}' has work in it ({} changed); use `shadow drop {name}` to discard them",
+                        changes.len()
+                    );
+                }
+                self.drop(&name)?;
+                return Ok(op);
+            }
+            Undo::Restore(before) => {
+                self.restore(&before.id.to_string())?;
+                return Ok(op);
+            }
+            Undo::Drop {
+                workspace,
+                children,
+            } => {
+                let workspace = self.locate(workspace);
+                self.bring_back(op.id, &workspace)?;
+                self.bring_back_staged(op.id);
+                let mut records = self.list()?;
+                records.retain(|w| children.contains(&w.id));
+                for child in &mut records {
+                    child.parent_id = Some(workspace.id);
+                }
+                records.push(workspace);
+                self.db.apply_workspace_changes(&[], &records)?;
+            }
+            Undo::Promote {
+                workspace,
+                written,
+                deleted,
+            } => self.unpromote(op.id, &self.locate(workspace), &written, &deleted)?,
+            Undo::Commit(commit) => {
+                self.db.remove_commit(&commit.id.to_string())?;
+                let all = self.list()?;
+                if let Some(ws) = all.iter().find(|w| w.id == commit.workspace_id) {
+                    let _ = fs::remove_dir_all(Self::checkpoint_dir(ws, commit.id));
+                }
+            }
+        }
+        let details = format!("undid: {}", op.details.as_deref().unwrap_or_default());
+        self.record(Uuid::new_v4(), "undo", details, None)?;
+        Ok(op)
+    }
+
+    /// Reconcile metadata against the physical workspace directory.
+    pub fn reconcile(&self) -> Result<crate::engine::reconciler::ReconcileReport> {
+        crate::engine::reconciler::reconcile(&self.db, &self.workspaces_dir)
+    }
+
+    /// Apply staged merge results to the project root and retire the workspace.
+    ///
+    /// The directory is set aside but the metadata record stays, flagged
+    /// `Merged`, so `shadow status` can keep reporting the workspace as a
+    /// consumed member of the project history. The record survives
+    /// reconciliation and `find` no longer resolves it, so a merged name is
+    /// inert for checkout/exec/merge while still being visible as history.
+    pub fn promote_staged(
+        &self,
+        op: Uuid,
+        ws: &Workspace,
+        writes: &[String],
+        deletes: &[String],
+        staging: &Path,
+        root_seen: &BTreeMap<String, Option<FileEntry>>,
+    ) -> Result<Undo> {
+        self.check_idle(ws)?;
+        let backup = self.undo_dir(op).join("root");
+        for rel in writes.iter().chain(deletes) {
+            if merger::occupied(&self.root, rel) {
+                cow::clone_entry(&self.root.join(rel), &backup.join(rel))
+                    .with_context(|| format!("backing up '{rel}'"))?;
+            }
+        }
+        // Something saved since the merge read the project would be lost.
+        for rel in writes.iter().chain(deletes) {
+            let now = match merger::occupied(&self.root, rel) {
+                true => snapshot::entry(&self.root.join(rel), rel)?,
+                false => None,
+            };
+            if root_seen.get(rel).is_some_and(|seen| *seen != now) {
+                anyhow::bail!(
+                    "'{rel}' changed in the project during the merge; nothing was merged, \
+                     try again"
+                );
+            }
+        }
+        let mut written = Manifest::new();
+        for rel in writes {
+            if let Some(entry) = snapshot::entry(&staging.join(rel), rel)? {
+                written.insert(rel.clone(), entry);
+            }
+        }
+        // Stored before the first file changes, so that a killed merge can be undone.
+        let undo = Undo::Promote {
+            workspace: ws.clone(),
+            written: written.clone(),
+            deleted: deletes.to_vec(),
+        };
+        let marker = self.undo_dir(op).join(UNFINISHED);
+        fs::create_dir_all(self.undo_dir(op))?;
+        fs::write(&marker, "")?;
+        self.db.put_operation(&OperationLog {
+            id: op,
+            operation: "promotion-merge".into(),
+            timestamp: Utc::now(),
+            details: Some(format!("merging '{}'", ws.name)),
+            undo: Some(undo.clone()),
+        })?;
+
+        let applied = (|| {
+            // Windows does not move a directory that a program works in. Find out
+            // before the project is touched.
+            if cfg!(windows) {
+                self.set_aside(op, ws)?;
+                self.bring_back(op, ws)?;
+            }
+            merger::apply(staging, &self.root, writes, deletes)?;
+            self.set_aside(op, ws)?;
+            let mut merged = ws.clone();
+            merged.status = WorkspaceStatus::Merged;
+            self.db.put_workspace(&merged)?;
+            Ok(fs::remove_file(&marker)?)
+        })();
+        if let Err(err) = applied {
+            return match self.unpromote(op, ws, &written, deletes) {
+                Ok(()) => {
+                    self.db.remove_operation(&op.to_string())?;
+                    let _ = fs::remove_file(&marker);
+                    Err(err)
+                }
+                Err(e) => Err(err.context(format!(
+                    "the project is partly merged; the next shadow command tries again to \
+                     roll it back ({e:#})"
+                ))),
+            };
+        }
+        Ok(undo)
+    }
+
+    /// Put the project root and the workspace back as they were before merge `op`.
+    ///
+    /// Also copes with a merge that stopped half way: each file may be either
+    /// as merged or as it was before.
+    fn unpromote(
+        &self,
+        op: Uuid,
+        ws: &Workspace,
+        written: &Manifest,
+        deleted: &[String],
+    ) -> Result<()> {
+        let backup = self.undo_dir(op).join("root");
+        let current = |dir: &Path, rel: &str| match merger::occupied(dir, rel) {
+            true => snapshot::entry(&dir.join(rel), rel),
+            false => Ok(None),
+        };
+        for rel in written.keys().chain(deleted) {
+            let now = current(&self.root, rel)?;
+            if now.as_ref() != written.get(rel) && now != current(&backup, rel)? {
+                anyhow::bail!("cannot undo the merge: '{rel}' has been changed since");
+            }
+        }
+        let (restore, remove): (Vec<String>, Vec<String>) = written
+            .keys()
+            .chain(deleted)
+            .cloned()
+            .partition(|rel| merger::occupied(&backup, rel));
+        // `apply` moves files, so work from a copy: the backup must survive an interruption.
+        let spare = self.undo_dir(op).join("restore");
+        let _ = fs::remove_dir_all(&spare);
+        for rel in &restore {
+            cow::clone_entry(&backup.join(rel), &spare.join(rel))
+                .with_context(|| format!("copying the backup of '{rel}'"))?;
+        }
+        merger::apply(&spare, &self.root, &restore, &remove)?;
+        if self.undo_dir(op).join("workspace").exists() {
+            self.bring_back(op, ws)?;
+        }
+        self.db.put_workspace(ws)
+    }
+
+    /// The filesystem name for this project's root (cached at open).
+    pub fn fs_name(&self) -> &str {
+        &self.fs_name
+    }
+}
+
+/// Move every entry of `from` into `to`. Best effort: a missing folder is fine.
+fn move_entries(from: &Path, to: &Path) {
+    let Ok(entries) = fs::read_dir(from) else {
+        return;
+    };
+    let _ = fs::create_dir_all(to);
+    for entry in entries.flatten() {
+        let _ = fs::rename(entry.path(), to.join(entry.file_name()));
+    }
+}
+
+/// Workspace names become directory names and DB keys, so a name like
+/// `../x` or `/abs` has to be rejected before it reaches the filesystem.
+pub fn validate_workspace_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !ok {
+        anyhow::bail!(
+            "invalid workspace name '{name}': use 1-64 characters \
+             [A-Za-z0-9._-] starting with a letter or digit (no path \
+             separators, '..', or leading dots)"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_workspace_name;
+
+    #[test]
+    fn accepts_reasonable_names() {
+        for name in ["dev", "feature-auth", "a", "A1", "x_y.z-1", "0ab"] {
+            assert!(
+                validate_workspace_name(name).is_ok(),
+                "should accept {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_traversal_and_separators() {
+        for name in [
+            "",
+            "..",
+            ".",
+            "../evil",
+            "../../../../tmp/evil",
+            "a/b",
+            "/abs",
+            ".hidden",
+            "-flag",
+            "_x",
+            "a..b/..",
+            &"x".repeat(65),
+            "with space",
+            "with\nnewline",
+        ] {
+            assert!(
+                validate_workspace_name(name).is_err(),
+                "should reject {name:?}"
+            );
+        }
+    }
+}

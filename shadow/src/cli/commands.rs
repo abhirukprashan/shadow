@@ -1,0 +1,727 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (c) 2026 Abhiruk Perera
+
+use crate::cli::app::Commands;
+use crate::cli::process::{checkout_command, find_program, ignore_ctrl_c, shell_path};
+use crate::co_w::cargo::reuse_dependencies;
+use crate::engine::heartbeat::Heartbeat;
+use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes};
+use crate::engine::workspace::{BASELINE_DIR, Engine};
+use crate::merger::diff3::{as_text, compare};
+use crate::storage::models::{Commit, Workspace, WorkspaceStatus};
+use crate::utils::fs::canonicalize;
+use anyhow::{Context, Result};
+use colored::*;
+use rayon::prelude::*;
+use serde_json::json;
+use similar::DiffTag;
+use std::env;
+use std::io::IsTerminal;
+use std::path::Path;
+
+// A reader may close stdout early (`shadow diff x | head -1`); std's println! would panic.
+macro_rules! println {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        match writeln!(std::io::stdout(), $($arg)*) {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("writing output: {e}"),
+            _ => {}
+        }
+    }};
+}
+
+/// Warn when creating a workspace would clone more than this many bytes.
+/// Reflink filesystems share blocks (cheap), but copy-fallback filesystems
+/// pay the full cost — plus a pristine baseline copy — per workspace.
+const WARN_TREE_BYTES: u64 = 1 << 30; // 1 GiB
+
+/// Warn when creating a workspace would clone more than this many files.
+/// Tiny-file trees (e.g. huge `src/` checkouts) are slow to walk and copy
+/// even when their byte size looks modest.
+const WARN_TREE_FILES: u64 = 50_000;
+
+pub fn handle_command(cmd: Commands) -> Result<()> {
+    let cwd = env::current_dir()?;
+    // Only `init`/`new` may bootstrap an engine layout in the current
+    // directory; every other command must find an existing project, so a
+    // stray invocation from e.g. `/tmp` can no longer litter a fresh
+    // `.shadow/` tree into an unrelated directory.
+    let engine = match &cmd {
+        Commands::Init { .. } | Commands::New { .. } => Engine::open_discovered(&cwd)?,
+        _ => {
+            let root = Engine::discover(&cwd).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "not inside a shadow project (no .shadow metadata found in this or any \
+                     parent directory); run `shadow init` first"
+                )
+            })?;
+            Engine::open(&root)?
+        }
+    };
+    // Windows does not move a directory that is some program's current one, and
+    // a merge or drop may be run from inside the workspace.
+    env::set_current_dir(engine.root())?;
+    if let Some(name) = engine.recovered() {
+        eprintln!(
+            "{} an interrupted merge of '{name}' was rolled back; the project and the workspace \
+             are as they were before it",
+            "!".yellow()
+        );
+        if matches!(cmd, Commands::Undo) {
+            return Ok(());
+        }
+    }
+
+    match cmd {
+        Commands::Init { agents } => cmd_init(&engine, agents),
+        Commands::New { name, parent, json } => cmd_new(&engine, &name, parent.as_deref(), json),
+        Commands::Checkout { name } => cmd_checkout(engine, &name),
+        Commands::Path { name } => cmd_path(&engine, &name),
+        Commands::Touch { name } => cmd_touch(&engine, &name),
+        Commands::Status { json } => cmd_status(engine, json),
+        Commands::Diff { name, json } => cmd_diff(engine, &name, json),
+        Commands::Exec { name, cmd } => cmd_exec(engine, &name, cmd),
+        Commands::Commit { message } => cmd_commit(&engine, &cwd, &message),
+        Commands::Log { json } => cmd_log(&engine, json),
+        Commands::Restore { checkpoint } => cmd_restore(&engine, &checkpoint),
+        Commands::Merge {
+            workspaces,
+            out,
+            json,
+        } => cmd_merge(&engine, &workspaces, out.as_deref(), json),
+        Commands::Drop { name } => cmd_drop(&engine, &name),
+        Commands::Undo => cmd_undo(&engine),
+    }
+}
+
+/// The section about shadow in a project's AGENTS.md.
+const AGENTS: &str = include_str!("agents.md");
+
+fn write_agents_md(root: &Path) -> Result<()> {
+    let path = root.join("AGENTS.md");
+    let mut text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    // Replace an earlier section, or add one at the end.
+    let (start, end) = ("<!-- shadow:start -->", "<!-- shadow:end -->");
+    let old = text
+        .find(start)
+        .and_then(|from| Some(from..from + text[from..].find(end)? + end.len()));
+    match old {
+        Some(range) => text.replace_range(range, AGENTS.trim_end()),
+        None => {
+            if !text.is_empty() {
+                text = format!("{}\n\n", text.trim_end());
+            }
+            text.push_str(AGENTS);
+        }
+    }
+    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    println!("{} explained shadow in {}", "✓".green(), path.display());
+    Ok(())
+}
+
+fn cmd_init(engine: &Engine, agents: bool) -> Result<()> {
+    if agents {
+        write_agents_md(engine.root())?;
+    }
+    let fs_name = engine.fs_name();
+    println!("{} initialized shadow metadata", "✓".green());
+    println!("  root:       {}", engine.root().display());
+    println!("  metadata:   {}", engine.db_path().display());
+    println!("  filesystem: {fs_name}");
+
+    if crate::co_w::fs_utils::is_problematic_fs(fs_name) {
+        println!(
+            "  {} filesystem '{}' does not support native CoW reflinks; \
+             workspaces will be full copies",
+            "!".yellow(),
+            fs_name
+        );
+    } else {
+        println!("  {} native reflink CoW available", "✓".green());
+    }
+    if let Some(one_drive) = env::var_os("OneDrive")
+        && let Ok(one_drive) = canonicalize(Path::new(&one_drive))
+        && canonicalize(engine.root())?.starts_with(one_drive)
+    {
+        println!(
+            "  {} this project is inside OneDrive, which may upload every workspace and \
+             lock files while doing so; a folder outside OneDrive works better",
+            "!".yellow()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_new(engine: &Engine, name: &str, parent: Option<&str>, json: bool) -> Result<()> {
+    warn_if_large(engine);
+    let ws = engine.create(name, parent)?;
+    if json {
+        println!(
+            "{}",
+            json!({"name": ws.name, "path": ws.path, "parent": parent})
+        );
+        return Ok(());
+    }
+    let lineage = describe_lineage(&engine.list().unwrap_or_default(), &ws);
+    println!("{} created workspace '{}' ({})", "✓".green(), name, lineage);
+    println!("  path: {}", ws.path);
+    Ok(())
+}
+
+fn cmd_checkout(engine: Engine, name: &str) -> Result<()> {
+    let ws = engine.find(name)?;
+    let ws_path = Path::new(&ws.path);
+
+    // Non-interactive contexts (scripts, CI, AI agents) cannot use an
+    // interactive subshell: print the path so callers can `cd` themselves,
+    // and keep the workspace heartbeat alive while they work.
+    if !std::io::stdin().is_terminal() {
+        engine.touch_workspace(&ws)?;
+        println!("{}", ws.path);
+        eprintln!(
+            "{} non-interactive checkout: workspace path printed; \
+             heartbeats refresh while you work via `shadow touch '{name}'`",
+            "!".yellow(),
+        );
+        return Ok(());
+    }
+
+    // The open database locks out every other shadow process, so release it
+    // before handing over to the shell.
+    let _busy = engine.hold(&ws)?;
+    drop(engine);
+
+    let shell = shell_path();
+    println!(
+        "{} entering workspace '{}' ({}) — type 'exit' to return to the project root",
+        "➜".cyan(),
+        name,
+        ws_path.display()
+    );
+    // Keep the heartbeat fresh for the whole subshell session so long-lived
+    // checkouts never look idle.
+    let _guard = Heartbeat::new(ws_path).start_refresher();
+    ignore_ctrl_c();
+    let status = checkout_command(&shell, ws_path)
+        .status()
+        .with_context(|| format!("failed to spawn shell '{shell}'"))?;
+    if !status.success() {
+        eprintln!("{} shell exited with status {status}", "!".yellow());
+    }
+    Ok(())
+}
+
+fn cmd_path(engine: &Engine, name: &str) -> Result<()> {
+    let ws = engine.find(name)?;
+    // Acting as a keep-alive: every path resolution refreshes the heartbeat,
+    // so scripts/agents that poll `shadow path` keep the workspace active.
+    engine.touch_workspace(&ws)?;
+    println!("{}", ws.path);
+    Ok(())
+}
+
+fn cmd_touch(engine: &Engine, name: &str) -> Result<()> {
+    engine.touch(name)?;
+    Ok(())
+}
+
+/// How many merged workspaces `status` lists.
+const MERGED_SHOWN: usize = 5;
+
+fn cmd_status(engine: Engine, json: bool) -> Result<()> {
+    let report = engine.reconcile()?;
+    if report.pruned > 0 {
+        eprintln!(
+            "{} pruned {} ghost workspace record(s) with missing directories",
+            "!".yellow(),
+            report.pruned
+        );
+    }
+
+    let workspaces = engine.list()?;
+    // The rest only reads files, and an open database would lock out other commands.
+    drop(engine);
+    if json {
+        let rows: Vec<_> = workspaces
+            .par_iter()
+            .map(|ws| {
+                json!({
+                    "name": ws.name,
+                    "status": status_of(ws),
+                    "changed_files": changed_files(ws),
+                    "path": ws.path,
+                    "parent": workspaces.iter().find(|w| Some(w.id) == ws.parent_id).map(|w| &w.name),
+                    "created_at": ws.created_at,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if workspaces.is_empty() {
+        println!("No workspaces. Create one with `shadow new <name>`.");
+        return Ok(());
+    }
+
+    let merged = |ws: &&Workspace| ws.status == WorkspaceStatus::Merged;
+    let hidden = workspaces
+        .iter()
+        .filter(merged)
+        .count()
+        .saturating_sub(MERGED_SHOWN);
+    let mut to_hide = hidden;
+    let shown: Vec<&Workspace> = workspaces
+        .iter()
+        .filter(|ws| {
+            let hide = merged(ws) && to_hide > 0;
+            to_hide -= hide as usize;
+            !hide
+        })
+        .collect();
+    // Counting reads every workspace, so do it in parallel.
+    let counts: Vec<Option<usize>> = shown.par_iter().map(|ws| changed_files(ws)).collect();
+
+    println!(
+        "{:<16} {:<12} {:<10} {:<10} {}",
+        "NAME".bold(),
+        "STATUS".bold(),
+        "AGE".bold(),
+        "DELTA".bold(),
+        "LINEAGE".bold()
+    );
+    for (ws, count) in shown.into_iter().zip(counts) {
+        let status = match status_of(ws) {
+            "merged" => "merged".blue(),
+            "active" => "active".green(),
+            other => other.yellow(),
+        };
+        let delta = match count {
+            Some(n) => format!("{n} files"),
+            None if gone(ws) => "-".to_string(),
+            None => "unreadable".to_string(),
+        };
+        println!(
+            "{:<16} {:<12} {:<10} {:<10} {}",
+            ws.name,
+            status,
+            humanize_age(ws.created_at),
+            delta,
+            describe_lineage(&workspaces, ws)
+        );
+    }
+    if hidden > 0 {
+        println!("{hidden} older merged workspaces not shown");
+    }
+    Ok(())
+}
+
+fn status_of(ws: &Workspace) -> &'static str {
+    match ws.status {
+        WorkspaceStatus::Merged => "merged",
+        _ if Heartbeat::new(Path::new(&ws.path)).is_alive() => "active",
+        _ => "idle",
+    }
+}
+
+/// Merged, or its folder was removed since the database was read.
+fn gone(ws: &Workspace) -> bool {
+    ws.status == WorkspaceStatus::Merged || !Path::new(&ws.path).exists()
+}
+
+/// `None` when the workspace is merged or cannot be read.
+fn changed_files(ws: &Workspace) -> Option<usize> {
+    if gone(ws) {
+        return None;
+    }
+    Some(workspace_changes(Path::new(&ws.path)).ok()?.len())
+}
+
+fn cmd_diff(engine: Engine, name: &str, json: bool) -> Result<()> {
+    let ws = engine.find(name)?;
+    // Only files are read from here on, so release the database for other commands.
+    drop(engine);
+    let ws_path = Path::new(&ws.path);
+
+    let changes = workspace_changes(ws_path)?;
+    if json {
+        let rows: Vec<_> = changes
+            .iter()
+            .map(|c| json!({"path": c.path, "change": format!("{:?}", c.kind).to_lowercase()}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if changes.is_empty() {
+        println!("No changes in '{}' relative to base.", name);
+        return Ok(());
+    }
+
+    let base_dir = ws_path.join(BASELINE_DIR);
+    for change in &changes {
+        let (label, marker) = match change.kind {
+            ChangeKind::Added => ("added", "+".green()),
+            ChangeKind::Modified => ("modified", "~".yellow()),
+            ChangeKind::Deleted => ("deleted", "-".red()),
+        };
+        println!("{} {} ({label})", marker, change.path.bold());
+
+        if change.kind != ChangeKind::Modified {
+            continue;
+        }
+        let read = |dir: &Path| {
+            Blob::read(dir, &change.path)?
+                .with_context(|| format!("'{}' is missing in {}", change.path, dir.display()))
+        };
+        let (old, new) = (read(&base_dir)?, read(ws_path)?);
+        if old.kind != new.kind {
+            println!("  {:?} -> {:?}", old.kind, new.kind);
+        }
+        match (as_text(&old.bytes), as_text(&new.bytes)) {
+            (Some(old), Some(new)) => print_line_diff(old, new),
+            _ if old.bytes != new.bytes => println!("  binary content differs"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn cmd_exec(engine: Engine, name: &str, cmd: Vec<String>) -> Result<()> {
+    if cmd.is_empty() {
+        anyhow::bail!("no command specified; usage: shadow exec <name> -- <cmd...>");
+    }
+    let ws = engine.find(name)?;
+    let ws_path = Path::new(&ws.path);
+    let root = engine.root().to_path_buf();
+    // The open database locks out every other shadow process, so release it
+    // before running a command of unknown length.
+    let _busy = engine.hold(&ws)?;
+    drop(engine);
+
+    // Local artifact isolation: keep build output inside the workspace. npm's
+    // download cache is safe to share, and saves downloading everything again.
+    let artifacts = ws_path.join(".shadow-artifacts");
+    std::fs::create_dir_all(&artifacts)?;
+
+    let target = artifacts.join("target");
+    if Path::new(&cmd[0]).file_stem() == Some("cargo".as_ref()) {
+        match reuse_dependencies(&root, ws_path, &target, &cmd[1..]) {
+            Ok(true) => eprintln!("reusing the dependencies compiled in the project"),
+            Ok(false) => {}
+            Err(e) => eprintln!(
+                "{} could not reuse the project's compiled dependencies: {e:#}",
+                "!".yellow()
+            ),
+        }
+    }
+
+    let program = if cfg!(windows) {
+        find_program(&cmd[0], ws_path)
+    } else {
+        None
+    };
+    let mut command = std::process::Command::new(program.unwrap_or_else(|| (&cmd[0]).into()));
+    command.args(&cmd[1..]);
+    command.current_dir(ws_path);
+    command.env("CARGO_TARGET_DIR", target);
+    command.env("NODE_PATH", ws_path.join("node_modules"));
+    command.env("SHADOW_WORKSPACE", &ws.name);
+    command.env("SHADOW_WORKSPACE_PATH", ws_path);
+
+    // Refresh the heartbeat for the entire command runtime, however long it
+    // runs, so the workspace never looks idle mid-build.
+    let _guard = Heartbeat::new(ws_path).start_refresher();
+
+    ignore_ctrl_c();
+    let status = command
+        .status()
+        .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn cmd_commit(engine: &Engine, cwd: &std::path::Path, message: &str) -> Result<()> {
+    let commit = engine.commit(cwd, message)?;
+    println!(
+        "{} checkpoint {} {}",
+        "✓".green(),
+        &commit.id.to_string()[..8],
+        message
+    );
+    Ok(())
+}
+
+fn cmd_log(engine: &Engine, json: bool) -> Result<()> {
+    let commits = engine.commits()?;
+    let workspaces = engine.list()?;
+    let owner = |c: &Commit| {
+        let ws = workspaces.iter().find(|w| w.id == c.workspace_id);
+        ws.map(|w| w.name.as_str())
+    };
+    if json {
+        let rows: Vec<_> = commits
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "workspace": owner(c),
+                    "message": c.message,
+                    "timestamp": c.timestamp,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if commits.is_empty() {
+        println!("No checkpoints yet. Use `shadow commit -m \"...\"`.");
+        return Ok(());
+    }
+    for c in commits {
+        println!(
+            "{} {} {}: {}",
+            c.timestamp.format("%Y-%m-%d %H:%M:%S"),
+            c.id.to_string()[..8].yellow(),
+            owner(&c).unwrap_or("(removed)"),
+            c.message
+        );
+    }
+    Ok(())
+}
+
+fn cmd_restore(engine: &Engine, checkpoint: &str) -> Result<()> {
+    let commit = engine.restore(checkpoint)?;
+    println!(
+        "{} restored checkpoint {} {}",
+        "✓".green(),
+        &commit.id.to_string()[..8],
+        commit.message
+    );
+    Ok(())
+}
+
+fn cmd_merge(engine: &Engine, workspaces: &[String], out: Option<&str>, json: bool) -> Result<()> {
+    let report = match (workspaces.len(), out) {
+        (1, None) => crate::merger::conflicts::promote(engine, &workspaces[0])?,
+        (2, Some(out)) => {
+            warn_if_large(engine);
+            crate::merger::conflicts::integrate(engine, &workspaces[0], &workspaces[1], out)?
+        }
+        (1, Some(_)) => anyhow::bail!("--out requires two source workspaces"),
+        (2, None) => anyhow::bail!("integration merge requires --out <new-workspace>"),
+        _ => anyhow::bail!("usage: shadow merge <ws> | shadow merge <ws1> <ws2> --out <new>"),
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    let verb = report.kind.as_str();
+    if report.clean {
+        if json {
+            return Ok(());
+        }
+        let dest = report
+            .output_workspace
+            .as_deref()
+            .map(|w| format!(" into new workspace '{w}'"))
+            .unwrap_or_else(|| " into the project root".to_string());
+        println!(
+            "{} {verb}: applied {} file(s), {} deletion(s){dest}",
+            "✓".green(),
+            report.written.len(),
+            report.deleted.len(),
+        );
+        return Ok(());
+    }
+
+    let headless =
+        json || env::var_os("SHADOW_HEADLESS").is_some() || !std::io::stdout().is_terminal();
+    if headless {
+        if let Some(json) = &report.conflicts_json {
+            eprintln!("  conflicts manifest: {}", json.display());
+        }
+    } else {
+        for c in &report.conflicts {
+            eprintln!("  {} {}", "!".yellow(), c.path.bold());
+            for h in &c.hunks {
+                eprintln!(
+                    "      conflict at ours lines {}-{} vs theirs lines {}-{}",
+                    h.ours_start, h.ours_end, h.theirs_start, h.theirs_end
+                );
+            }
+            eprintln!("      staged with markers: {}", c.staged_path.display());
+            if let Some(cmd) = editor_suggestion(c) {
+                eprintln!("      resolve with: {cmd}");
+            }
+        }
+        if let Some(json) = &report.conflicts_json {
+            eprintln!("  conflicts manifest: {}", json.display());
+        }
+    }
+    // An error, so that scripts and agents see a non-zero exit status.
+    anyhow::bail!(
+        "{verb} aborted: {} conflicted file(s); target left untouched",
+        report.conflicts.len()
+    )
+}
+
+/// Build an editor invocation that jumps to the first conflicted hunk.
+fn editor_suggestion(conflict: &crate::merger::conflicts::FileConflict) -> Option<String> {
+    let editor = env::var("SHADOW_EDITOR")
+        .or_else(|_| env::var("EDITOR"))
+        .ok()?;
+    let line = conflict.hunks.first().map(|h| h.ours_start).unwrap_or(1);
+    let path = conflict.staged_path.display().to_string();
+    if editor.contains("code") || editor.contains("cursor") {
+        Some(format!("{editor} --goto {path}:{line}"))
+    } else {
+        Some(format!("{editor} {path}"))
+    }
+}
+
+fn cmd_drop(engine: &Engine, name: &str) -> Result<()> {
+    engine.drop(name)?;
+    println!("{} dropped '{}'", "✓".green(), name);
+    Ok(())
+}
+
+fn cmd_undo(engine: &Engine) -> Result<()> {
+    let op = engine.undo()?;
+    println!(
+        "{} undid: {}",
+        "↶".yellow(),
+        op.details.unwrap_or(op.operation)
+    );
+    Ok(())
+}
+
+/// Render a workspace's ancestry as `main -> parent -> ... -> name`.
+///
+/// Takes the pre-loaded workspace list so callers looping over many workspaces
+/// don't trigger a full metadata scan per row.
+fn describe_lineage(all: &[Workspace], ws: &Workspace) -> String {
+    let mut chain = vec![ws.name.clone()];
+    let mut cursor = ws.parent_id;
+    while let Some(pid) = cursor {
+        match all.iter().find(|w| w.id == pid) {
+            Some(parent) => {
+                chain.push(parent.name.clone());
+                cursor = parent.parent_id;
+            }
+            None => break,
+        }
+    }
+    chain.push("main".to_string());
+    chain.reverse();
+    chain.join(" -> ")
+}
+
+/// Warn (non-blocking) when the project tree is large enough that cloning it
+/// into a workspace deserves a heads-up.
+///
+/// Uses the exact copy set (`tree_stats` skips everything `materialize`
+/// skips), so the numbers describe the real clone cost. Runs on stderr and
+/// never prompts: script/agent flows stay unattended.
+fn warn_if_large(engine: &Engine) {
+    let Ok((bytes, files)) = crate::co_w::cow::tree_stats(engine.root()) else {
+        return;
+    };
+    if bytes > WARN_TREE_BYTES || files > WARN_TREE_FILES {
+        let cost = if crate::co_w::fs_utils::is_problematic_fs(engine.fs_name()) {
+            "full copies plus a pristine baseline copy per workspace"
+        } else {
+            "cheap CoW reflinks (only edited files cost space)"
+        };
+        eprintln!(
+            "{} large project tree: {} across {files} files — each workspace clones all \
+             of it ({cost}); .git, dependencies, caches and build output are excluded",
+            "!".yellow(),
+            humanize_bytes(bytes),
+        );
+    }
+}
+
+fn humanize_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn humanize_age(created: chrono::DateTime<chrono::Utc>) -> String {
+    let secs = (chrono::Utc::now() - created).num_seconds().max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
+}
+
+/// Print a colorized, git-style line diff with 3 lines of context.
+///
+/// Unchanged runs longer than the context window collapse into a `...`
+/// marker instead of flooding the terminal.
+fn print_line_diff(old: &str, new: &str) {
+    const CONTEXT: usize = 3;
+    let old: Vec<&str> = old.lines().collect();
+    let new: Vec<&str> = new.lines().collect();
+    let ops = compare(&old, &new);
+    for (i, op) in ops.iter().enumerate() {
+        let (left, right) = (&old[op.old_range()], &new[op.new_range()]);
+        if op.tag() != DiffTag::Equal {
+            left.iter()
+                .for_each(|l| println!("{}", format!("- {l}").red()));
+            right
+                .iter()
+                .for_each(|r| println!("{}", format!("+ {r}").green()));
+            continue;
+        }
+        // Context after the change before and before the change after.
+        let head = if i == 0 { 0 } else { CONTEXT.min(left.len()) };
+        let last = i + 1 == ops.len();
+        let tail = if last {
+            0
+        } else {
+            CONTEXT.min(left.len() - head)
+        };
+        left[..head].iter().for_each(|l| println!("  {l}"));
+        if !last && i > 0 && head + tail < left.len() {
+            println!("  {}", "...".dimmed());
+        }
+        left[left.len() - tail..]
+            .iter()
+            .for_each(|l| println!("  {l}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::humanize_bytes;
+
+    #[test]
+    fn humanize_bytes_scales() {
+        assert_eq!(humanize_bytes(0), "0 B");
+        assert_eq!(humanize_bytes(1023), "1023 B");
+        assert_eq!(humanize_bytes(1024), "1.0 KiB");
+        assert_eq!(humanize_bytes(1536), "1.5 KiB");
+        assert_eq!(humanize_bytes(3 * 1024 * 1024), "3.0 MiB");
+        assert_eq!(humanize_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
+    }
+}
