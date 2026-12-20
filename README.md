@@ -295,6 +295,7 @@ Files that differ only in line endings (CRLF and LF) are not treated as content 
 - Return exit status 1 for all CLI parse errors.
 - Make the latest-five merged-workspace limit consistent between human and `--json` status output.
 - Handle the remaining edge cases: busy workspaces during `restore`, stray ancestor `.shadow` directories, conservative symlink target rejection, and cleanup of orphaned saved conflict resolutions.
+- Add MCP support so agents can create, inspect and merge workspaces through a Model Context Protocol server.
 
 ## Contributing and Developing
 
