@@ -21,5 +21,5 @@ fn run() -> anyhow::Result<()> {
         let _ = e.print();
         std::process::exit(code);
     });
-    shadow::cli::commands::handle_command(app.command)
+    shadow::cli::commands::handle_command(app.command, app.agent)
 }

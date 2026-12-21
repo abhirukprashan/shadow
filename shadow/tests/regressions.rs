@@ -1868,7 +1868,7 @@ fn task_states_round_trip_through_status_json() {
     assert!(state(proj.path())["state_at"].is_string());
 
     assert!(
-        shadow(proj.path(), &["done", "dev", "-m", "wrote the fix"])
+        shadow(proj.path(), &["promote", "dev", "-m", "wrote the fix"])
             .status()
             .unwrap()
             .success()
@@ -1876,31 +1876,22 @@ fn task_states_round_trip_through_status_json() {
     let row = state(proj.path());
     assert_eq!(
         (row["state"].as_str(), row["summary"].as_str()),
-        (Some("done"), Some("wrote the fix"))
+        (Some("review"), Some("wrote the fix"))
     );
-
     assert!(
-        shadow(
-            proj.path(),
-            &["done", "dev", "-m", "tests broke", "--failed"]
-        )
-        .status()
-        .unwrap()
-        .success()
-    );
-    assert_eq!(state(proj.path())["state"], "failed");
-
-    assert!(
-        shadow(proj.path(), &["done", "dev", "--working"])
+        shadow(proj.path(), &["demote", "dev", "-m", "needs work"])
             .status()
             .unwrap()
             .success()
     );
-    let row = state(proj.path());
-    assert_eq!(
-        (row["state"].as_str(), row["summary"].is_null()),
-        (Some("working"), true)
+
+    assert!(
+        shadow(proj.path(), &["fail", "dev", "-m", "tests broke"])
+            .status()
+            .unwrap()
+            .success()
     );
+    assert_eq!(state(proj.path())["state"], "failed");
 
     // Without --task a workspace has no state at all.
     assert!(
@@ -1934,7 +1925,7 @@ fn done_without_a_name_uses_the_workspace_you_are_in() {
 
     let out = Command::new(BIN)
         .current_dir(&path)
-        .args(["done", "-m", "from inside"])
+        .args(["promote", "-m", "from inside"])
         .output()
         .unwrap();
     assert!(
@@ -1944,12 +1935,12 @@ fn done_without_a_name_uses_the_workspace_you_are_in() {
     );
     let out = shadow(proj.path(), &["status", "--json"]).output().unwrap();
     let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(rows[0]["state"], "done");
+    assert_eq!(rows[0]["state"], "review");
     assert_eq!(rows[0]["summary"], "from inside");
 }
 
 #[test]
-fn merge_refuses_a_working_task_until_done_or_forced() {
+fn merge_refuses_a_working_task_until_approved_or_forced() {
     let proj = project(&[("a.txt", "a\n")]);
     assert!(
         shadow(proj.path(), &["new", "dev", "--task"])
@@ -1981,7 +1972,7 @@ fn merge_refuses_a_working_task_until_done_or_forced() {
 }
 
 #[test]
-fn wait_returns_when_another_process_marks_done() {
+fn wait_returns_when_another_process_promotes_a_task() {
     let proj = project(&[("a.txt", "a\n")]);
     for name in ["a", "b"] {
         assert!(
@@ -2000,7 +1991,7 @@ fn wait_returns_when_another_process_marks_done() {
     .unwrap();
     std::thread::sleep(std::time::Duration::from_secs(2));
     assert!(
-        shadow(proj.path(), &["done", "b", "-m", "x"])
+        shadow(proj.path(), &["promote", "b", "-m", "x"])
             .status()
             .unwrap()
             .success()
@@ -2022,7 +2013,7 @@ fn wait_returns_when_another_process_marks_done() {
     std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut text).unwrap();
     let rows: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(rows[0]["name"], "b");
-    assert_eq!(rows[0]["state"], "done");
+    assert_eq!(rows[0]["state"], "review");
 }
 
 #[test]
@@ -2089,12 +2080,333 @@ fn wait_does_not_block_other_commands() {
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
 
     assert!(
-        shadow(proj.path(), &["done", "a", "-m", "x"])
+        shadow(proj.path(), &["promote", "a", "-m", "x"])
             .status()
             .unwrap()
             .success()
     );
     assert!(child.wait().unwrap().success());
+}
+
+/// Run shadow as `agent`, which every command takes as `--agent` first.
+fn as_agent(root: &Path, agent: &str, args: &[&str]) -> std::process::Output {
+    let mut full = vec!["--agent", agent];
+    full.extend_from_slice(args);
+    shadow(root, &full).output().unwrap()
+}
+
+/// The `status --json --full` row of workspace `name`.
+fn task_row(root: &Path, name: &str) -> serde_json::Value {
+    let out = shadow(root, &["status", "--json", "--full"])
+        .output()
+        .unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == name)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn a_task_goes_from_working_through_review_and_approval_to_merge() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let made = shadow(
+        p,
+        &[
+            "new",
+            "dev",
+            "--task",
+            "--owner",
+            "alice",
+            "--brief",
+            "fix the login",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(made.status.success());
+    fs::write(file(&dev_of(p), "login.txt"), "fixed\n").unwrap();
+
+    assert!(
+        as_agent(p, "alice", &["promote", "dev", "-m", "login fixed"])
+            .status
+            .success()
+    );
+    assert_eq!(task_row(p, "dev")["state"], "review");
+    // An owner cannot approve its own work.
+    assert!(
+        !as_agent(p, "alice", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "bob", &["approve", "dev", "-m", "looks good"])
+            .status
+            .success()
+    );
+    let row = task_row(p, "dev");
+    assert_eq!(row["state"], "approved");
+    assert_eq!(row["approvals"][0], "bob");
+    assert_eq!(row["brief"], "fix the login");
+
+    assert!(shadow(p, &["merge", "dev"]).status().unwrap().success());
+    assert_eq!(read(p.join("login.txt")), "fixed\n");
+    let row = task_row(p, "dev");
+    assert_eq!(row["status"], "merged");
+    assert_eq!(
+        row["notes"].as_array().unwrap().last().unwrap()["action"],
+        "merge"
+    );
+}
+
+#[test]
+fn two_reviews_need_two_different_agents() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(
+            p,
+            &["new", "dev", "--task", "--owner", "alice", "--reviews", "2"]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert!(
+        as_agent(p, "alice", &["promote", "dev", "-m", "done"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "bob", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+    let row = task_row(p, "dev");
+    assert_eq!(
+        (row["state"].as_str(), row["reviews"].as_u64()),
+        (Some("review"), Some(2))
+    );
+    let text = shadow(p, &["status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&text.stdout).contains("approvals 1/2"));
+
+    assert!(
+        !as_agent(p, "bob", &["approve", "dev", "-m", "again"])
+            .status
+            .success()
+    );
+    // The name can come from SHADOW_AGENT instead of --agent.
+    let carol = shadow(p, &["approve", "dev", "-m", "ok"])
+        .env("SHADOW_AGENT", "carol")
+        .output()
+        .unwrap();
+    assert!(carol.status.success());
+    assert_eq!(task_row(p, "dev")["state"], "approved");
+}
+
+#[test]
+fn demote_sends_a_task_back_to_working_with_the_findings() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(
+            p,
+            &["new", "dev", "--task", "--owner", "alice", "--reviews", "2"]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert!(
+        as_agent(p, "alice", &["promote", "dev", "-m", "done"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "bob", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+
+    // The owner cannot demote its own work.
+    assert!(
+        !as_agent(p, "alice", &["demote", "dev", "-m", "no"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "carol", &["demote", "dev", "-m", "tests fail"])
+            .status
+            .success()
+    );
+    let row = task_row(p, "dev");
+    assert_eq!(row["state"], "working");
+    assert_eq!(row["approvals"], serde_json::json!([]));
+    let last = row["notes"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (
+            last["action"].as_str(),
+            last["by"].as_str(),
+            last["text"].as_str()
+        ),
+        (Some("demote"), Some("carol"), Some("tests fail"))
+    );
+    assert!(!shadow(p, &["merge", "dev"]).status().unwrap().success());
+}
+
+#[test]
+fn only_the_owner_promotes_its_task() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--owner", "alice"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(p, &["new", "plain", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        !as_agent(p, "bob", &["promote", "dev", "-m", "x"])
+            .status
+            .success()
+    );
+    assert!(
+        !shadow(p, &["promote", "dev", "-m", "x"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "alice", &["promote", "dev", "-m", "x"])
+            .status
+            .success()
+    );
+    // A task without an owner can be promoted by anyone.
+    assert!(
+        shadow(p, &["promote", "plain", "-m", "x"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn a_task_in_review_is_frozen_until_it_is_approved_or_demoted() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws = dev_of(p);
+    let ws_dir = Path::new(&ws.path);
+    assert!(
+        shadow(ws_dir, &["commit", "-m", "before review"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let log = shadow(p, &["log", "--json"]).output().unwrap();
+    let commits: serde_json::Value = serde_json::from_slice(&log.stdout).unwrap();
+    let checkpoint = commits[0]["id"].as_str().unwrap().to_string();
+
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "ready"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let refused = |out: std::process::Output| {
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("in review"));
+    };
+    refused(
+        shadow(p, &["exec", "dev", "--", BIN, "status"])
+            .output()
+            .unwrap(),
+    );
+    refused(shadow(p, &["sync", "dev"]).output().unwrap());
+    refused(shadow(p, &["checkout", "dev"]).output().unwrap());
+    refused(
+        shadow(p, &["restore", checkpoint.as_str()])
+            .output()
+            .unwrap(),
+    );
+    refused(shadow(ws_dir, &["commit", "-m", "late"]).output().unwrap());
+    assert!(!shadow(p, &["merge", "dev"]).status().unwrap().success());
+
+    assert!(
+        shadow(p, &["demote", "dev", "-m", "more work"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(ws_dir, &["commit", "-m", "after demote"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn a_done_record_from_before_promotion_loads_as_review() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let engine = Engine::open(p).unwrap();
+    let mut old = serde_json::to_value(engine.find("dev").unwrap()).unwrap();
+    old["state"] = serde_json::json!("done");
+    engine
+        .db()
+        .put_workspace(&serde_json::from_value::<Workspace>(old).unwrap())
+        .unwrap();
+    drop(engine);
+    assert_eq!(task_row(p, "dev")["state"], "review");
+}
+
+#[test]
+fn a_brief_can_come_from_a_file_and_reviews_must_be_positive() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let dir = tempfile::tempdir().unwrap();
+    let brief = dir.path().join("brief.md");
+    fs::write(&brief, "line one\nline two\n").unwrap();
+    let brief = brief.to_str().unwrap();
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--brief-file", brief])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(task_row(p, "dev")["brief"], "line one\nline two\n");
+    assert!(
+        !shadow(p, &["new", "x", "--task", "--reviews", "0"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        !shadow(p, &["new", "y", "--brief", "no task"])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[test]
@@ -2431,4 +2743,99 @@ fn restore_of_a_checkpoint_from_before_a_sync_is_refused() {
         err.to_string().contains("taken before the last sync"),
         "{err:#}"
     );
+}
+
+#[test]
+fn fail_needs_a_working_task() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "ready"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(p, &["fail", "dev", "-m", "too late"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a working task"));
+}
+
+#[test]
+fn undo_cannot_change_a_task_in_review() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(p.join("a.txt"), "b\n").unwrap();
+    assert!(shadow(p, &["sync", "dev"]).status().unwrap().success());
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "ready"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let out = shadow(p, &["undo"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("in review"));
+    assert_eq!(read(file(&dev_of(p), "a.txt")), "b\n");
+}
+
+#[test]
+fn promote_is_refused_while_an_exec_runs() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // The inner promote runs while the exec still holds the workspace.
+    let _ = shadow(p, &["exec", "dev", "--", BIN, "promote", "dev", "-m", "hi"]).status();
+    assert_eq!(task_row(p, "dev")["state"], "working");
+}
+
+#[test]
+fn wait_for_review_is_met_by_an_approval() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "ready"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "rev", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+    let out = shadow(p, &["wait", "dev", "--state", "review", "--timeout", "5s"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("approved"));
 }

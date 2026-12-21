@@ -39,6 +39,9 @@ const CHECKPOINTS_DIR: &str = ".shadow-checkpoints";
 /// Marks the undo directory of a merge that has not finished.
 const UNFINISHED: &str = "unfinished";
 
+/// Largest brief a task can be given.
+pub const MAX_BRIEF: usize = 64 * 1024;
+
 /// Root-relative locations owned by the engine.
 #[derive(Clone)]
 pub struct Engine {
@@ -276,6 +279,9 @@ impl Engine {
         ] {
             text.as_deref().map_or(Ok(()), |t| check_line(what, t))?;
         }
+        if details.brief.as_ref().is_some_and(|b| b.len() > MAX_BRIEF) {
+            anyhow::bail!("the brief is larger than 64 KiB");
+        }
         self.check_new_name(name)?;
 
         let (base_dir, parent_id) = match parent {
@@ -316,6 +322,11 @@ impl Engine {
             summary: None,
             state_at: details.state.map(|_| Utc::now()),
             synced_at: None,
+            brief: details.brief.clone(),
+            notes: Vec::new(),
+            reviews: details.reviews.max(1),
+            approvals: Vec::new(),
+            reviewer: None,
         };
         self.db.put_workspace(&ws)?;
         let _ = fs::remove_file(&marker);
@@ -375,22 +386,137 @@ impl Engine {
             .ok_or_else(|| anyhow::anyhow!("workspace '{name}' not found"))
     }
 
-    /// Record what the agent in `ws` reports. `None` clears the state.
-    pub fn set_state(
+    /// Apply `change` to the record of `ws` and save it.
+    fn edit(
         &self,
         ws: &Workspace,
-        state: Option<TaskState>,
-        summary: Option<String>,
+        change: impl FnOnce(&mut Workspace) -> Result<()>,
     ) -> Result<Workspace> {
-        if let Some(text) = &summary {
-            check_line("summary", text)?;
-        }
         let mut ws = self.locate(ws.clone());
-        ws.state = state;
-        ws.summary = summary;
-        ws.state_at = Some(Utc::now());
+        change(&mut ws)?;
         self.db.put_workspace(&ws)?;
         Ok(ws)
+    }
+
+    /// Hand a working task to review. Only its owner may, when it has one.
+    pub fn promote(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
+        check_line("summary", text)?;
+        check_owner(ws, agent)?;
+        anyhow::ensure!(
+            ws.state == Some(TaskState::Working),
+            "'{}' is not a working task; only one can be promoted",
+            ws.name
+        );
+        self.check_idle(ws)?;
+        self.edit(ws, |w| {
+            w.approvals.clear();
+            w.move_to(TaskState::Review, agent, "promote", text);
+            Ok(())
+        })
+    }
+
+    /// Approve a promoted task as `agent`, who is not its owner. Enough approvals approve it.
+    pub fn approve(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
+        check_line("summary", text)?;
+        let agent = agent.context("approve needs --agent <name>")?;
+        anyhow::ensure!(
+            ws.owner.as_deref() != Some(agent),
+            "'{}' is owned by '{agent}'; an owner cannot approve its own work",
+            ws.name
+        );
+        anyhow::ensure!(
+            ws.state == Some(TaskState::Review),
+            "'{}' is not in review; only a promoted task can be approved",
+            ws.name
+        );
+        anyhow::ensure!(
+            !ws.approvals.iter().any(|a| a == agent),
+            "'{agent}' has already approved '{}'",
+            ws.name
+        );
+        anyhow::ensure!(
+            ws.reviewer.as_deref().is_none_or(|r| r == agent),
+            "'{}' is reserved for reviewer '{}'",
+            ws.name,
+            ws.reviewer.as_deref().unwrap_or_default()
+        );
+        self.check_idle(ws)?;
+        self.drop_review_copy(ws)?;
+        self.edit(ws, |w| {
+            w.approvals.push(agent.to_string());
+            w.reviewer = None;
+            w.log(Some(agent), "approve", text);
+            if w.approvals.len() as u32 >= w.reviews_needed() {
+                w.state = Some(TaskState::Approved);
+                w.state_at = Some(Utc::now());
+            }
+            Ok(())
+        })
+    }
+
+    /// Send a promoted task back to work with the reviewer's findings.
+    pub fn demote(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
+        check_line("summary", text)?;
+        anyhow::ensure!(
+            matches!(ws.state, Some(TaskState::Review | TaskState::Approved)),
+            "'{}' is not in review; only a promoted task can be demoted",
+            ws.name
+        );
+        anyhow::ensure!(
+            agent.is_none() || ws.owner.as_deref() != agent,
+            "'{}' is owned by '{}'; an owner cannot demote its own work",
+            ws.name,
+            agent.unwrap_or_default()
+        );
+        self.drop_review_copy(ws)?;
+        self.edit(ws, |w| {
+            w.approvals.clear();
+            w.reviewer = None;
+            w.move_to(TaskState::Working, agent, "demote", text);
+            Ok(())
+        })
+    }
+
+    /// Mark the task as failed. Only its owner may, when it has one.
+    pub fn fail(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
+        check_line("summary", text)?;
+        check_owner(ws, agent)?;
+        anyhow::ensure!(
+            ws.state == Some(TaskState::Working),
+            "'{}' is not a working task",
+            ws.name
+        );
+        self.edit(ws, |w| {
+            w.move_to(TaskState::Failed, agent, "fail", text);
+            Ok(())
+        })
+    }
+
+    /// Record the final note of a promotion, on the merged record of `name`.
+    pub fn note_merged(&self, name: &str, agent: Option<&str>, text: &str) -> Result<()> {
+        let merged = self
+            .list()?
+            .into_iter()
+            .filter(|w| w.name == name && w.status == WorkspaceStatus::Merged)
+            .max_by_key(|w| w.created_at);
+        if let Some(ws) = merged {
+            self.edit(&ws, |w| {
+                w.log(agent, "merge", text);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Remove the review copy of `ws` made for its reserved reviewer, if any.
+    pub fn drop_review_copy(&self, ws: &Workspace) -> Result<()> {
+        if let Some(reviewer) = &ws.reviewer {
+            let copy = review_copy_name(&ws.name, reviewer);
+            if self.find(&copy).is_ok() {
+                self.drop(&copy)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn touch(&self, name: &str) -> Result<()> {
@@ -467,7 +593,9 @@ impl Engine {
 
     /// Save a checkpoint of the workspace whose directory contains `cwd`.
     pub fn commit(&self, cwd: &Path, message: &str) -> Result<Commit> {
-        let (commit, _) = self.checkpoint(&self.find_by_path(cwd)?, message)?;
+        let ws = self.find_by_path(cwd)?;
+        check_unfrozen(&ws)?;
+        let (commit, _) = self.checkpoint(&ws, message)?;
         self.record(
             Uuid::new_v4(),
             "commit",
@@ -528,6 +656,7 @@ impl Engine {
             .into_iter()
             .find(|w| w.id == commit.workspace_id && w.status == WorkspaceStatus::Active)
             .with_context(|| format!("the workspace of checkpoint {short} no longer exists"))?;
+        check_unfrozen(&ws)?;
         self.check_idle(&ws)?;
         if ws.synced_at.is_some_and(|at| commit.timestamp < at) {
             anyhow::bail!(
@@ -867,6 +996,19 @@ impl Engine {
         let Some((op, undo)) = last.and_then(|op| op.undo.clone().map(|undo| (op, undo))) else {
             anyhow::bail!("nothing to undo");
         };
+        // Undo would change the files of a task that is in review.
+        let current = match &undo {
+            Undo::Create { name, .. } => self.find(name).ok(),
+            Undo::Drop { workspace: w, .. }
+            | Undo::Promote { workspace: w, .. }
+            | Undo::Sync { workspace: w, .. } => self.list()?.into_iter().find(|x| x.id == w.id),
+            Undo::Commit(c) | Undo::Restore(c) => {
+                self.list()?.into_iter().find(|x| x.id == c.workspace_id)
+            }
+        };
+        if let Some(ws) = current.filter(|w| w.status == WorkspaceStatus::Active) {
+            check_unfrozen(&ws)?;
+        }
         match undo {
             // These are ordinary operations, which makes the undo undoable too.
             Undo::Create { name, merged } => {
@@ -1157,6 +1299,34 @@ pub fn check_line(what: &str, text: &str) -> Result<()> {
         anyhow::bail!("{what} must be one line of at most 200 visible characters");
     }
     Ok(())
+}
+
+/// Only the owner of a task may act on it, when it has one.
+fn check_owner(ws: &Workspace, agent: Option<&str>) -> Result<()> {
+    match &ws.owner {
+        Some(owner) if agent != Some(owner.as_str()) => {
+            anyhow::bail!(
+                "'{}' is owned by '{owner}'; act as it with --agent {owner}",
+                ws.name
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A task under review is frozen: its files are what the reviewers look at.
+pub fn check_unfrozen(ws: &Workspace) -> Result<()> {
+    anyhow::ensure!(
+        !matches!(ws.state, Some(TaskState::Review | TaskState::Approved)),
+        "'{}' is in review; it was promoted, wait for approve or demote",
+        ws.name
+    );
+    Ok(())
+}
+
+/// The workspace a reviewer `agent` works in on the task `ws`.
+pub fn review_copy_name(ws: &str, agent: &str) -> String {
+    format!("{ws}.review-{agent}")
 }
 
 /// Workspace names become directory names and DB keys, so a name like

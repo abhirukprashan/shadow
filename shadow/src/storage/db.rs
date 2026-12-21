@@ -293,6 +293,11 @@ mod tests {
             summary: None,
             state_at: None,
             synced_at: None,
+            brief: None,
+            notes: Vec::new(),
+            reviews: 1,
+            approvals: Vec::new(),
+            reviewer: None,
         }
     }
 

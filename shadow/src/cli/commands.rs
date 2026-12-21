@@ -6,7 +6,7 @@ use crate::cli::process::{checkout_command, find_program, ignore_ctrl_c, shell_p
 use crate::co_w::cargo::reuse_dependencies;
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes};
-use crate::engine::workspace::{BASELINE_DIR, Engine};
+use crate::engine::workspace::{BASELINE_DIR, Engine, check_line, check_unfrozen};
 use crate::merger::diff3::{as_text, compare};
 use crate::storage::models::{Commit, Details, TaskState, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
@@ -42,7 +42,14 @@ const WARN_TREE_BYTES: u64 = 1 << 30; // 1 GiB
 /// even when their byte size looks modest.
 const WARN_TREE_FILES: u64 = 50_000;
 
-pub fn handle_command(cmd: Commands) -> Result<()> {
+pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
+    let agent = agent
+        .or_else(|| env::var("SHADOW_AGENT").ok())
+        .filter(|a| !a.is_empty());
+    if let Some(a) = &agent {
+        check_line("agent", a)?;
+    }
+    let agent = agent.as_deref();
     let cwd = env::current_dir()?;
     // Only `init`/`new` may bootstrap an engine layout in the current
     // directory; every other command must find an existing project, so a
@@ -82,31 +89,68 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
             owner,
             description,
             task,
+            brief,
+            brief_file,
+            reviews,
             json,
         } => {
-            let state = task.then_some(TaskState::Working);
+            let brief = match brief_file {
+                Some(path) => Some(
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?,
+                ),
+                None => brief,
+            };
             let details = Details {
                 owner,
                 description,
-                state,
+                state: task.then_some(TaskState::Working),
+                brief,
+                reviews,
             };
             cmd_new(&engine, &name, parent.as_deref(), &details, json)
         }
-        Commands::Done {
-            name,
-            message,
-            failed,
-            working,
-        } => cmd_done(&engine, &cwd, name.as_deref(), message, failed, working),
+        Commands::Promote { name, message } => {
+            let ws = named_or_here(&engine, &cwd, name.as_deref())?;
+            let ws = engine.promote(&ws, agent, &message)?;
+            print_step(&ws, &message);
+            Ok(())
+        }
+        Commands::Approve { name, message } => {
+            let ws = engine.find(&name)?;
+            let ws = engine.approve(&ws, agent, &message)?;
+            print_step(&ws, &message);
+            Ok(())
+        }
+        Commands::Demote { name, message } => {
+            let ws = engine.find(&name)?;
+            let ws = engine.demote(&ws, agent, &message)?;
+            print_step(&ws, &message);
+            Ok(())
+        }
+        Commands::Fail { name, message } => {
+            let ws = named_or_here(&engine, &cwd, name.as_deref())?;
+            let ws = engine.fail(&ws, agent, &message)?;
+            print_step(&ws, &message);
+            Ok(())
+        }
         Commands::Wait {
             names,
             timeout,
+            state,
             json,
-        } => cmd_wait(engine, &names, timeout, json),
+        } => {
+            let only = state.and_then(|s| {
+                [TaskState::Review, TaskState::Approved, TaskState::Failed]
+                    .into_iter()
+                    .find(|t| t.as_str() == s)
+            });
+            cmd_wait(engine, &names, timeout, only, json)
+        }
         Commands::Checkout { name } => cmd_checkout(engine, &name),
         Commands::Path { name } => cmd_path(&engine, &name),
         Commands::Touch { name } => cmd_touch(&engine, &name),
-        Commands::Status { json } => cmd_status(engine, json),
+        Commands::Status { json, full } => cmd_status(engine, json, full),
         Commands::Diff { name, json } => cmd_diff(engine, &name, json),
         Commands::Exec { name, timeout, cmd } => cmd_exec(engine, &name, timeout, cmd),
         Commands::Commit { message } => cmd_commit(&engine, &cwd, &message),
@@ -127,6 +171,7 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
             force,
             abort,
             json,
+            agent,
         ),
         Commands::Conflicts { name, json } => cmd_conflicts(&engine, name.as_deref(), json),
         Commands::Sync { name, json } => cmd_sync(&engine, &name, json),
@@ -224,42 +269,35 @@ fn cmd_new(
     Ok(())
 }
 
-fn cmd_done(
-    engine: &Engine,
-    cwd: &Path,
-    name: Option<&str>,
-    message: Option<String>,
-    failed: bool,
-    working: bool,
-) -> Result<()> {
-    let ws = match name {
-        Some(name) => engine.find(name)?,
-        None => engine.find_by_path(cwd)?,
-    };
-    let (state, summary) = match (working, message) {
-        (true, _) => (TaskState::Working, None),
-        (false, Some(text)) if failed => (TaskState::Failed, Some(text)),
-        (false, Some(text)) => (TaskState::Done, Some(text)),
-        (false, None) => anyhow::bail!("say what was done with -m <summary>"),
-    };
-    let ws = engine.set_state(&ws, Some(state), summary.clone())?;
-    match summary {
-        _ if working => println!("{} '{}' is working again", "✓".green(), ws.name),
-        Some(text) => println!(
-            "{} '{}' is {}: {text}",
-            "✓".green(),
-            ws.name,
-            state.as_str()
-        ),
-        None => {}
+/// The workspace `name`, or the one the current folder is in.
+fn named_or_here(engine: &Engine, cwd: &Path, name: Option<&str>) -> Result<Workspace> {
+    match name {
+        Some(name) => engine.find(name),
+        None => engine.find_by_path(cwd),
     }
-    Ok(())
 }
 
-/// Wait until the watched workspaces are done, failed, merged or gone.
+/// Say what a step on a task left it as.
+fn print_step(ws: &Workspace, text: &str) {
+    let state = ws.state.map_or("", TaskState::as_str);
+    println!("{} '{}' is {state}: {text}", "✓".green(), ws.name);
+}
+
+/// Whether a task in `state` has got as far as `want`; approval also meets review.
+fn reached(state: TaskState, want: TaskState) -> bool {
+    state == want || (want == TaskState::Review && state == TaskState::Approved)
+}
+
+/// Wait until the watched workspaces are in review, approved, failed, merged or gone.
 ///
 /// Holds no database between polls, so other commands run meanwhile.
-fn cmd_wait(engine: Engine, names: &[String], timeout: Option<Duration>, json: bool) -> Result<()> {
+fn cmd_wait(
+    engine: Engine,
+    names: &[String],
+    timeout: Option<Duration>,
+    only: Option<TaskState>,
+    json: bool,
+) -> Result<()> {
     let root = engine.root().to_path_buf();
     let watched: Vec<(Uuid, String)> = if names.is_empty() {
         let found: Vec<_> = engine
@@ -305,8 +343,9 @@ fn cmd_wait(engine: Engine, names: &[String], timeout: Option<Duration>, json: b
                 Some(ws) if ws.status == WorkspaceStatus::Merged => Some(("merged", None)),
                 Some(ws) if !Path::new(&ws.path).exists() => Some(("gone", None)),
                 Some(ws) => match ws.state {
-                    Some(TaskState::Done) => Some(("done", ws.summary.clone())),
-                    Some(TaskState::Failed) => Some(("failed", ws.summary.clone())),
+                    Some(s) if s != TaskState::Working && only.is_none_or(|o| reached(s, o)) => {
+                        Some((s.as_str(), ws.summary.clone()))
+                    }
                     _ => None,
                 },
             };
@@ -346,15 +385,28 @@ fn cmd_wait(engine: Engine, names: &[String], timeout: Option<Duration>, json: b
 
 /// Names a workspace's task state after the name in `status`, e.g. ` done: summary`.
 fn state_note(ws: &Workspace) -> String {
-    match (ws.state, &ws.summary) {
-        (None, _) => String::new(),
-        (Some(s), Some(text)) => format!(" {}: {}", s.as_str(), shorten(text, 60)),
-        (Some(s), None) => format!(" {}", s.as_str()),
-    }
+    let Some(state) = ws.state else {
+        return String::new();
+    };
+    let approvals = match state {
+        TaskState::Review | TaskState::Approved => {
+            format!(" approvals {}/{}", ws.approvals.len(), ws.reviews_needed())
+        }
+        _ => String::new(),
+    };
+    let age = ws
+        .state_at
+        .map_or(String::new(), |t| format!(" {}", humanize_age(t)));
+    let text = ws
+        .summary
+        .as_ref()
+        .map_or(String::new(), |s| format!(": {}", shorten(s, 60)));
+    format!(" {}{approvals}{age}{text}", state.as_str())
 }
 
 fn cmd_checkout(engine: Engine, name: &str) -> Result<()> {
     let ws = engine.find(name)?;
+    check_unfrozen(&ws)?;
     let ws_path = Path::new(&ws.path);
 
     // Non-interactive contexts (scripts, CI, AI agents) cannot use an
@@ -432,7 +484,7 @@ fn shown_workspaces(workspaces: &[Workspace]) -> Vec<&Workspace> {
         .collect()
 }
 
-fn cmd_status(engine: Engine, json: bool) -> Result<()> {
+fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
     let report = engine.reconcile()?;
     if report.pruned > 0 {
         eprintln!(
@@ -450,7 +502,7 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
         let rows: Vec<_> = shown_workspaces(&workspaces)
             .par_iter()
             .map(|ws| {
-                json!({
+                let mut row = json!({
                     "name": ws.name,
                     "status": status_of(ws),
                     "changed_files": changed_files(ws),
@@ -462,7 +514,14 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
                     "state": ws.state.map(TaskState::as_str),
                     "summary": ws.summary,
                     "state_at": ws.state_at,
-                })
+                    "approvals": ws.approvals,
+                    "reviews": ws.reviews_needed(),
+                });
+                if full {
+                    row["brief"] = json!(ws.brief);
+                    row["notes"] = json!(ws.notes);
+                }
+                row
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -616,6 +675,7 @@ fn cmd_exec(
         anyhow::bail!("no command specified; usage: shadow exec <name> -- <cmd...>");
     }
     let ws = engine.find(name)?;
+    check_unfrozen(&ws)?;
     let ws_path = Path::new(&ws.path);
     let root = engine.root().to_path_buf();
     // The open database locks out every other shadow process, so release it
@@ -805,6 +865,7 @@ fn cmd_conflicts(engine: &Engine, name: Option<&str>, json: bool) -> Result<()> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // one flag per merge option; a struct would only rename them
 fn cmd_merge(
     engine: &Engine,
     workspaces: &[String],
@@ -813,6 +874,7 @@ fn cmd_merge(
     force: bool,
     abort: bool,
     json: bool,
+    agent: Option<&str>,
 ) -> Result<()> {
     if abort {
         let key = match (workspaces, out) {
@@ -834,8 +896,17 @@ fn cmd_merge(
     }
     if !dry_run && !force {
         for name in workspaces {
-            if engine.find(name)?.state == Some(TaskState::Working) {
-                anyhow::bail!("'{name}' is still working; wait for `shadow done`, or use --force");
+            match engine.find(name)?.state {
+                Some(TaskState::Working) => anyhow::bail!(
+                    "'{name}' is still working; wait for `shadow promote`, or use --force"
+                ),
+                Some(TaskState::Review) => anyhow::bail!(
+                    "'{name}' is in review; wait for `shadow approve`, or use --force"
+                ),
+                Some(TaskState::Failed) => {
+                    anyhow::bail!("'{name}' failed; merge it only with --force")
+                }
+                Some(TaskState::Approved) | None => {}
             }
         }
     }
@@ -855,6 +926,9 @@ fn cmd_merge(
         (2, None) => anyhow::bail!("integration merge requires --out <new-workspace>"),
         _ => anyhow::bail!("usage: shadow merge <ws> | shadow merge <ws1> <ws2> --out <new>"),
     };
+    if !dry_run && report.clean && out.is_none() {
+        engine.note_merged(&workspaces[0], agent, "merged into the project")?;
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);

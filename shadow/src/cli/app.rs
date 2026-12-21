@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Abhiruk Perera
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -29,6 +30,9 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
     after_help = "Typical use:\n  shadow new fix-login\n  shadow exec fix-login -- npm test\n  shadow diff fix-login\n  shadow merge fix-login\n\nExit status: 0 on success, 1 on errors and merge conflicts, or that of the command run by `exec`."
 )]
 pub struct App {
+    /// Who is acting: the owner, a reviewer or the leader (no name). Also `SHADOW_AGENT`.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub agent: Option<String>,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -53,26 +57,50 @@ pub enum Commands {
         /// What the workspace is for.
         #[arg(short, long)]
         description: Option<String>,
-        /// Mark it as an agent's task: it starts as `working` until `shadow done`.
+        /// Mark it as an agent's task: it starts as `working` until `shadow promote`.
         #[arg(long)]
         task: bool,
+        /// What the task is for: the brief its agents work from.
+        #[arg(long, requires = "task", conflicts_with = "brief_file")]
+        brief: Option<String>,
+        /// Read the brief from a file (up to 64 KiB).
+        #[arg(long, requires = "task", value_name = "PATH")]
+        brief_file: Option<PathBuf>,
+        /// Approvals needed before the task can merge.
+        #[arg(long, requires = "task", value_parser = clap::value_parser!(u32).range(1..), default_value = "1")]
+        reviews: u32,
         #[arg(long)]
         json: bool,
     },
-    /// Report that the task in a workspace is done or failed (`--working` resumes it).
+    /// Hand a working task to review, with a one-line summary. Only its owner may.
     ///
     /// Without a name, the workspace containing the current folder is used.
-    Done {
+    Promote {
         name: Option<String>,
-        /// One line saying what was done, or why it failed.
         #[arg(short, long)]
-        message: Option<String>,
-        #[arg(long)]
-        failed: bool,
-        #[arg(long, conflicts_with_all = ["message", "failed"])]
-        working: bool,
+        message: String,
     },
-    /// Wait until workspaces are done, failed, merged or gone.
+    /// Approve a task in review as a reviewer who is not its owner.
+    ///
+    /// Once enough reviewers approve, the task is approved and can merge.
+    Approve {
+        name: String,
+        #[arg(short, long)]
+        message: String,
+    },
+    /// Send a task in review back to working, with the reviewer's findings.
+    Demote {
+        name: String,
+        #[arg(short, long)]
+        message: String,
+    },
+    /// Mark a task as failed. Only its owner may. Without a name, uses the current folder.
+    Fail {
+        name: Option<String>,
+        #[arg(short, long)]
+        message: String,
+    },
+    /// Wait until workspaces are in review, approved, failed, merged or gone.
     ///
     /// Without names, waits for every active workspace that has a task state.
     /// Exit 124 when the timeout passes first.
@@ -81,6 +109,9 @@ pub enum Commands {
         /// Stop waiting after this long: a number with s, m or h (e.g. 90, 5m).
         #[arg(long, value_parser = parse_duration)]
         timeout: Option<Duration>,
+        /// Wait only for this state (merged and gone still end the wait).
+        #[arg(long, value_parser = ["review", "approved", "failed"])]
+        state: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -96,6 +127,9 @@ pub enum Commands {
     Status {
         #[arg(long)]
         json: bool,
+        /// With `--json`: also the brief and the notes of each task.
+        #[arg(long, requires = "json")]
+        full: bool,
     },
     /// Show what a workspace changed since it was created.
     Diff {

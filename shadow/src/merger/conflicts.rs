@@ -1105,6 +1105,7 @@ fn remove_entry(dir: &Path, rel: &str) -> Result<()> {
 /// the project's state, so a later merge carries only the workspace's own work.
 pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
     let ws = engine.find(name)?;
+    crate::engine::workspace::check_unfrozen(&ws)?;
     engine.check_idle(&ws)?;
     // Its baseline is its parent's work, which the project does not have yet.
     if ws.parent_id.is_some() {

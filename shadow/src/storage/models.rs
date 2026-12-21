@@ -23,7 +23,11 @@ pub enum WorkspaceStatus {
 #[serde(rename_all = "lowercase")]
 pub enum TaskState {
     Working,
-    Done,
+    /// Promoted: waiting for the approvals of other agents. Records from before
+    /// promotion existed said `done`.
+    #[serde(alias = "done")]
+    Review,
+    Approved,
     Failed,
 }
 
@@ -31,10 +35,20 @@ impl TaskState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Working => "working",
-            Self::Done => "done",
+            Self::Review => "review",
+            Self::Approved => "approved",
             Self::Failed => "failed",
         }
     }
+}
+
+/// One step in a task's history: who did it, what it was and why.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Note {
+    pub by: Option<String>,
+    pub action: String,
+    pub text: String,
+    pub at: DateTime<Utc>,
 }
 
 /// A CoW workspace tracked by the engine.
@@ -60,6 +74,45 @@ pub struct Workspace {
     pub state_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub synced_at: Option<DateTime<Utc>>,
+    /// What the task is for, given when it is created.
+    #[serde(default)]
+    pub brief: Option<String>,
+    #[serde(default)]
+    pub notes: Vec<Note>,
+    /// Approvals needed before merge; see [`Workspace::reviews_needed`].
+    #[serde(default)]
+    pub reviews: u32,
+    /// The agents that approved this round of review.
+    #[serde(default)]
+    pub approvals: Vec<String>,
+    /// The agent that claimed this task for review, while it has not approved.
+    #[serde(default)]
+    pub reviewer: Option<String>,
+}
+
+impl Workspace {
+    /// Approvals needed before merge; records from before `reviews` count as one.
+    pub fn reviews_needed(&self) -> u32 {
+        self.reviews.max(1)
+    }
+
+    /// Append a note about a step taken by `by` (`None` for the leader).
+    pub fn log(&mut self, by: Option<&str>, action: &str, text: &str) {
+        self.notes.push(Note {
+            by: by.map(str::to_string),
+            action: action.to_string(),
+            text: text.to_string(),
+            at: Utc::now(),
+        });
+    }
+
+    /// Move the task to `state`, keep `text` as its summary and note the step.
+    pub fn move_to(&mut self, state: TaskState, by: Option<&str>, action: &str, text: &str) {
+        self.state = Some(state);
+        self.summary = Some(text.to_string());
+        self.state_at = Some(Utc::now());
+        self.log(by, action, text);
+    }
 }
 
 /// Who a workspace is for and what it is for, given when it is created.
@@ -68,6 +121,9 @@ pub struct Details {
     pub owner: Option<String>,
     pub description: Option<String>,
     pub state: Option<TaskState>,
+    pub brief: Option<String>,
+    /// Approvals needed before merge; 0 means the default of 1.
+    pub reviews: u32,
 }
 
 /// A lightweight internal checkpoint within a workspace timeline.
@@ -140,5 +196,13 @@ mod tests {
             "path":"/p","created_at":"2026-01-01T00:00:00Z","status":"Active"}"#;
         let ws: Workspace = serde_json::from_str(old).unwrap();
         assert_eq!((ws.state, ws.summary, ws.state_at), (None, None, None));
+    }
+
+    #[test]
+    fn done_is_read_as_review() {
+        let old = r#"{"id":"00000000-0000-0000-0000-000000000001","name":"dev","parent_id":null,
+            "path":"/p","created_at":"2026-01-01T00:00:00Z","status":"Active","state":"done"}"#;
+        let ws: Workspace = serde_json::from_str(old).unwrap();
+        assert_eq!(ws.state, Some(TaskState::Review));
     }
 }
