@@ -1305,6 +1305,18 @@ fn drop_waits_for_a_status_that_is_still_reading() {
 }
 
 #[test]
+fn drop_does_not_wait_forever_for_a_reader() {
+    let proj = project(&[]);
+    let engine = Engine::open(proj.path()).unwrap();
+    engine.create("work", None).unwrap();
+    // As if `shadow diff work | less` were left open.
+    let _reading = engine.reading_lock().unwrap();
+    let start = std::time::Instant::now();
+    engine.drop("work").unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(60));
+}
+
+#[test]
 fn checkpoints_leave_the_log_with_their_workspace_and_come_back_on_undo() {
     let proj = project(&[("f.txt", "v1")]);
     let engine = Engine::open(proj.path()).unwrap();

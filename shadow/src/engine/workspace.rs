@@ -604,7 +604,6 @@ impl Engine {
         self.root.join(".shadow/undo").join(op.to_string())
     }
 
-    /// Move a workspace's directory out of the way instead of deleting it.
     fn reading_file(&self) -> Result<fs::File> {
         Ok(fs::OpenOptions::new()
             .create(true)
@@ -620,13 +619,25 @@ impl Engine {
         Ok(file)
     }
 
+    /// Move a workspace's directory out of the way instead of deleting it.
     fn set_aside(&self, op: Uuid, ws: &Workspace) -> Result<()> {
         let dir = self.undo_dir(op);
         fs::create_dir_all(&dir)?;
         if Path::new(&ws.path).exists() {
-            // Waits for `status` and `diff` that are still reading the files.
+            // Waits for `status` and `diff` that are still reading the files, but not
+            // forever: one writing into a paused pager would hold everyone up.
             let exclusive = self.reading_file()?;
-            exclusive.lock()?;
+            for i in 0..300 {
+                match exclusive.try_lock() {
+                    Err(fs::TryLockError::WouldBlock) => {
+                        if i == 20 {
+                            eprintln!("waiting for a `shadow status` or `shadow diff` to finish");
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    _ => break,
+                }
+            }
             retry_busy(|| fs::rename(&ws.path, dir.join("workspace"))).with_context(|| {
                 let hint = if cfg!(windows) {
                     "; it is in use: close the programs working in it, or move them to another \
