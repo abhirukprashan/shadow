@@ -327,6 +327,7 @@ impl Engine {
             reviews: details.reviews.max(1),
             approvals: Vec::new(),
             reviewer: None,
+            review_of: details.review_of,
         };
         self.db.put_workspace(&ws)?;
         let _ = fs::remove_file(&marker);
@@ -401,6 +402,7 @@ impl Engine {
     /// Hand a working task to review. Only its owner may, when it has one.
     pub fn promote(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
         check_line("summary", text)?;
+        check_not_copy(ws)?;
         check_owner(ws, agent)?;
         anyhow::ensure!(
             ws.state == Some(TaskState::Working),
@@ -440,9 +442,9 @@ impl Engine {
             ws.name,
             ws.reviewer.as_deref().unwrap_or_default()
         );
+        check_not_copy(ws)?;
         self.check_idle(ws)?;
-        self.drop_review_copy(ws)?;
-        self.edit(ws, |w| {
+        let done = self.edit(ws, |w| {
             w.approvals.push(agent.to_string());
             w.reviewer = None;
             w.log(Some(agent), "approve", text);
@@ -451,7 +453,9 @@ impl Engine {
                 w.state_at = Some(Utc::now());
             }
             Ok(())
-        })
+        })?;
+        self.drop_review_copy(&ws.name, ws.reviewer.as_deref());
+        Ok(done)
     }
 
     /// Send a promoted task back to work with the reviewer's findings.
@@ -468,28 +472,34 @@ impl Engine {
             ws.name,
             agent.unwrap_or_default()
         );
-        self.drop_review_copy(ws)?;
-        self.edit(ws, |w| {
+        check_not_copy(ws)?;
+        let done = self.edit(ws, |w| {
             w.approvals.clear();
             w.reviewer = None;
             w.move_to(TaskState::Working, agent, "demote", text);
             Ok(())
-        })
+        })?;
+        self.drop_review_copy(&ws.name, ws.reviewer.as_deref());
+        Ok(done)
     }
 
     /// Mark the task as failed. Only its owner may, when it has one.
     pub fn fail(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
         check_line("summary", text)?;
+        check_not_copy(ws)?;
         check_owner(ws, agent)?;
         anyhow::ensure!(
             ws.state == Some(TaskState::Working),
             "'{}' is not a working task",
             ws.name
         );
-        self.edit(ws, |w| {
+        let done = self.edit(ws, |w| {
+            w.reviewer = None;
             w.move_to(TaskState::Failed, agent, "fail", text);
             Ok(())
-        })
+        })?;
+        self.drop_review_copy(&ws.name, ws.reviewer.as_deref());
+        Ok(done)
     }
 
     /// Record the final note of a promotion, on the merged record of `name`.
@@ -508,14 +518,138 @@ impl Engine {
         Ok(())
     }
 
-    /// Remove the review copy of `ws` made for its reserved reviewer, if any.
-    pub fn drop_review_copy(&self, ws: &Workspace) -> Result<()> {
-        if let Some(reviewer) = &ws.reviewer {
-            let copy = review_copy_name(&ws.name, reviewer);
-            if self.find(&copy).is_ok() {
-                self.drop(&copy)?;
+    /// Hand the oldest task that needs an owner (or, as `reviewer`, a review) to `agent`.
+    /// A reviewer also gets a copy of the task to test in.
+    pub fn claim(&self, agent: &str, reviewer: bool) -> Result<Option<Workspace>> {
+        if reviewer {
+            // Fails before the task is claimed if the name cannot make a copy.
+            validate_workspace_name(&review_copy_name("x", agent))?;
+        }
+        let claimed = self.db.claim_workspace(|w| {
+            let active = w.status == WorkspaceStatus::Active && w.review_of.is_none();
+            let eligible = if reviewer {
+                active
+                    && w.state == Some(TaskState::Review)
+                    && w.owner.as_deref() != Some(agent)
+                    && w.reviewer.is_none()
+                    && !w.approvals.iter().any(|a| a == agent)
+            } else {
+                active && w.state == Some(TaskState::Working) && w.owner.is_none()
+            };
+            eligible.then(|| {
+                let mut w = w.clone();
+                if reviewer {
+                    w.reviewer = Some(agent.to_string());
+                } else {
+                    w.owner = Some(agent.to_string());
+                }
+                w.log(
+                    Some(agent),
+                    "claim",
+                    if reviewer { "reviewer" } else { "worker" },
+                );
+                w
+            })
+        })?;
+        let Some(ws) = claimed else {
+            return Ok(None);
+        };
+        if reviewer {
+            let copy = review_copy_name(&ws.name, agent);
+            let details = Details {
+                review_of: Some(ws.id),
+                ..Details::default()
+            };
+            if let Err(e) = self.create_with(&copy, Some(&ws.name), &details, |_| Ok(())) {
+                self.edit(&ws, |w| {
+                    w.reviewer = None;
+                    Ok(())
+                })?;
+                return Err(e);
             }
         }
+        Ok(Some(self.locate(ws)))
+    }
+
+    /// Give back a task `agent` owns, or the review it is reserved for, to the queue.
+    pub fn release(&self, ws: &Workspace, agent: &str, text: &str) -> Result<Workspace> {
+        check_line("note", text)?;
+        let is_reviewer = ws.reviewer.as_deref() == Some(agent);
+        anyhow::ensure!(
+            is_reviewer || ws.owner.as_deref() == Some(agent),
+            "'{}' is not held by '{agent}'",
+            ws.name
+        );
+        check_not_copy(ws)?;
+        anyhow::ensure!(
+            is_reviewer || ws.state == Some(TaskState::Working),
+            "'{}' is under review; only its reviewer can release it",
+            ws.name
+        );
+        let done = self.edit(ws, |w| {
+            if is_reviewer {
+                w.reviewer = None;
+            } else {
+                w.owner = None;
+            }
+            w.log(Some(agent), "release", text);
+            Ok(())
+        })?;
+        if is_reviewer {
+            self.drop_review_copy(&ws.name, Some(agent));
+        }
+        Ok(done)
+    }
+
+    /// Give the task to `agent`, which takes over as its owner.
+    pub fn reassign(&self, ws: &Workspace, agent: &str) -> Result<Workspace> {
+        check_line("agent", agent)?;
+        check_not_copy(ws)?;
+        anyhow::ensure!(ws.state.is_some(), "'{}' is not a task", ws.name);
+        self.edit(ws, |w| {
+            w.owner = Some(agent.to_string());
+            w.log(None, "reassign", &format!("owner is now {agent}"));
+            Ok(())
+        })
+    }
+
+    /// Remove the review copy `reviewer` made of task `name`, if any. Only warns on
+    /// failure: the task record already changed, and the copy can be dropped later.
+    pub fn drop_review_copy(&self, name: &str, reviewer: Option<&str>) {
+        let Some(reviewer) = reviewer else { return };
+        let Ok(copy) = self.find(&review_copy_name(name, reviewer)) else {
+            return;
+        };
+        if let Err(e) = self.discard(&copy) {
+            eprintln!(
+                "warning: could not remove review copy '{}': {e:#}",
+                copy.name
+            );
+        }
+    }
+
+    /// Remove a review copy with its checkpoints, outside the undo log: it is not work to undo.
+    fn discard(&self, copy: &Workspace) -> Result<()> {
+        self.check_idle(copy)?;
+        for c in self.commits_of(copy)? {
+            self.db.remove_commit(&c.id.to_string())?;
+        }
+        self.db
+            .apply_workspace_changes(&[copy.id.to_string()], &[])?;
+        retry_busy(|| fs::remove_dir_all(&copy.path))
+            .with_context(|| format!("removing review copy '{}'", copy.name))
+    }
+
+    /// A merged task has no reviewer any more: clear it and remove its review copy.
+    pub fn end_review(&self, ws: &Workspace) -> Result<()> {
+        let Some(reviewer) = &ws.reviewer else {
+            return Ok(());
+        };
+        if let Some(mut current) = self.list()?.into_iter().find(|w| w.id == ws.id) {
+            current.reviewer = None;
+            self.db.put_workspace(&current)?;
+        }
+        self.drop_review_copy(&ws.name, Some(reviewer));
         Ok(())
     }
 
@@ -734,6 +868,7 @@ impl Engine {
     pub fn drop(&self, name: &str) -> Result<()> {
         let ws = self.find(name)?;
         self.check_idle(&ws)?;
+        let reviewer = ws.reviewer.clone();
 
         // Detach children (CoW refcounts stay valid; lineage just changes).
         let detached: Vec<Workspace> = self
@@ -753,7 +888,11 @@ impl Engine {
             .apply_workspace_changes(&[ws.id.to_string()], &detached)?;
         let commits = self.commits_of(&ws)?;
         let undo = Undo::Drop {
-            workspace: ws,
+            // Its review copy is gone for good, so undo must not bring back the reservation.
+            workspace: Workspace {
+                reviewer: None,
+                ..ws
+            },
             children: detached.iter().map(|c| c.id).collect(),
             commits: commits.clone(),
         };
@@ -767,6 +906,7 @@ impl Engine {
         for c in &commits {
             self.db.remove_commit(&c.id.to_string())?;
         }
+        self.drop_review_copy(name, reviewer.as_deref());
         Ok(())
     }
 
@@ -1321,6 +1461,18 @@ pub fn check_unfrozen(ws: &Workspace) -> Result<()> {
         "'{}' is in review; it was promoted, wait for approve or demote",
         ws.name
     );
+    Ok(())
+}
+
+/// A review copy is for testing a task; it is not a task itself.
+pub fn check_not_copy(ws: &Workspace) -> Result<()> {
+    if ws.review_of.is_some() {
+        let task = ws
+            .name
+            .rsplit_once(".review-")
+            .map_or(ws.name.as_str(), |(t, _)| t);
+        anyhow::bail!("'{}' is a review copy of '{task}'", ws.name);
+    }
     Ok(())
 }
 

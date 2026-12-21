@@ -2409,6 +2409,235 @@ fn a_brief_can_come_from_a_file_and_reviews_must_be_positive() {
     );
 }
 
+/// The names of all workspaces `status --json` lists.
+fn workspace_names(root: &Path) -> Vec<String> {
+    let out = shadow(root, &["status", "--json"]).output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn two_concurrent_claims_never_get_the_same_task() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    for name in ["a", "b"] {
+        assert!(
+            shadow(p, &["new", name, "--task"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let claim = |agent: &str| {
+        shadow(p, &["--agent", agent, "claim", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (first, second) = (claim("x1"), claim("x2"));
+    let names: Vec<String> = [first, second]
+        .into_iter()
+        .map(|child| {
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            row["name"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+}
+
+#[test]
+fn claim_on_an_empty_queue_exits_3() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["init"]).status().unwrap().success());
+    let out = shadow(p, &["--agent", "alice", "claim"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing to claim"));
+
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--owner", "bob"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(p, &["--agent", "alice", "claim"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn a_reviewer_claim_makes_a_copy_that_approve_drops() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--owner", "alice"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_of(p), "fix.txt"), "fixed\n").unwrap();
+    assert!(
+        as_agent(p, "alice", &["promote", "dev", "-m", "ready"])
+            .status
+            .success()
+    );
+
+    let claimed = as_agent(p, "bob", &["claim", "--role", "reviewer", "--json"]);
+    assert!(
+        claimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+    let row: serde_json::Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    assert_eq!(row["name"], "dev");
+    let copy = Path::new(row["path"].as_str().unwrap());
+    assert_eq!(read(copy.join("fix.txt")), "fixed\n");
+    assert!(workspace_names(p).contains(&"dev.review-bob".to_string()));
+
+    assert!(
+        as_agent(p, "bob", &["approve", "dev", "-m", "tested"])
+            .status
+            .success()
+    );
+    assert!(!workspace_names(p).contains(&"dev.review-bob".to_string()));
+    assert_eq!(task_row(p, "dev")["state"], "approved");
+}
+
+#[test]
+fn a_reviewer_release_drops_its_copy_and_frees_the_review() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--owner", "alice"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "alice", &["promote", "dev", "-m", "ready"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "bob", &["claim", "--role", "reviewer"])
+            .status
+            .success()
+    );
+    // While reserved, nobody else can claim the review.
+    assert_eq!(
+        as_agent(p, "carol", &["claim", "--role", "reviewer"])
+            .status
+            .code(),
+        Some(3)
+    );
+
+    assert!(
+        as_agent(p, "bob", &["release", "dev", "-m", "no time"])
+            .status
+            .success()
+    );
+    assert!(!workspace_names(p).contains(&"dev.review-bob".to_string()));
+    assert!(
+        as_agent(p, "carol", &["claim", "--role", "reviewer"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn release_puts_the_task_back_in_the_queue() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--brief", "fix the login"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = as_agent(p, "alice", &["claim", "--json"]);
+    assert!(out.status.success());
+    let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (row["name"].as_str(), row["brief"].as_str()),
+        (Some("dev"), Some("fix the login"))
+    );
+    assert_eq!(as_agent(p, "bob", &["claim"]).status.code(), Some(3));
+
+    // Only the owner can release it.
+    assert!(
+        !as_agent(p, "bob", &["release", "dev", "-m", "mine now"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "alice", &["release", "dev", "-m", "back to the queue"])
+            .status
+            .success()
+    );
+    assert!(as_agent(p, "bob", &["claim"]).status.success());
+    assert_eq!(task_row(p, "dev")["owner"], "bob");
+}
+
+#[test]
+fn reassign_changes_the_owner_and_task_shows_brief_and_notes() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(
+            p,
+            &[
+                "new",
+                "dev",
+                "--task",
+                "--owner",
+                "alice",
+                "--brief",
+                "fix the login"
+            ]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert!(
+        shadow(p, &["reassign", "dev", "bob"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(p, &["task", "dev", "--json"]).output().unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (row["owner"].as_str(), row["brief"].as_str()),
+        (Some("bob"), Some("fix the login"))
+    );
+    let last = row["notes"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (last["action"].as_str(), last["text"].as_str()),
+        (Some("reassign"), Some("owner is now bob"))
+    );
+
+    let out = shadow(p, &["task", "--agent", "bob"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("dev: owner, working"));
+    let out = shadow(p, &["task", "--agent", "alice", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!([])
+    );
+}
+
 #[test]
 fn conflicts_are_listed_and_resolved_by_taking_a_side() {
     let (proj, engine, _) = conflicted();
@@ -2838,4 +3067,156 @@ fn wait_for_review_is_met_by_an_approval() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("approved"));
+}
+
+#[test]
+fn reassign_needs_a_task() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "plain"]).status().unwrap().success());
+    let out = shadow(p, &["reassign", "plain", "bob"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not a task"));
+}
+
+#[test]
+fn a_review_copy_is_not_a_task() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "ready"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "rev", &["claim", "--role", "reviewer"])
+            .status
+            .success()
+    );
+
+    let copy = "dev.review-rev";
+    let out = shadow(p, &["promote", copy, "-m", "x"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is a review copy of 'dev'"));
+    assert!(!shadow(p, &["merge", copy]).status().unwrap().success());
+    let out = shadow(p, &["reassign", copy, "bob"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("review copy"));
+}
+
+#[test]
+fn approving_drops_the_review_copy_outside_the_undo_log() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "ready"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "rev", &["claim", "--role", "reviewer"])
+            .status
+            .success()
+    );
+    assert!(workspace_names(p).contains(&"dev.review-rev".to_string()));
+
+    assert!(
+        as_agent(p, "rev", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+    assert!(!workspace_names(p).contains(&"dev.review-rev".to_string()));
+    let _ = shadow(p, &["undo"]).status();
+    assert!(!workspace_names(p).contains(&"dev.review-rev".to_string()));
+}
+
+#[test]
+fn merging_a_reviewed_task_drops_its_review_copy() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "ready"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "rev", &["claim", "--role", "reviewer"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "rev", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+    assert!(shadow(p, &["merge", "dev"]).status().unwrap().success());
+    assert!(!workspace_names(p).contains(&"dev.review-rev".to_string()));
+}
+
+#[test]
+fn only_the_owner_releases_a_task_while_it_is_working() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "w", &["claim", "--role", "worker"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "w", &["promote", "dev", "-m", "ready"])
+            .status
+            .success()
+    );
+    let out = as_agent(p, "w", &["release", "dev", "-m", "stop"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("under review"));
+}
+
+#[test]
+fn a_bad_agent_name_fails_before_a_task_is_claimed() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "ready"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = as_agent(p, "bad name", &["claim", "--role", "reviewer"]);
+    assert!(!out.status.success());
+    let out = shadow(p, &["task", "dev", "--json"]).output().unwrap();
+    let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(row["reviewer"].is_null());
 }

@@ -6,7 +6,9 @@ use crate::cli::process::{checkout_command, find_program, ignore_ctrl_c, shell_p
 use crate::co_w::cargo::reuse_dependencies;
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes};
-use crate::engine::workspace::{BASELINE_DIR, Engine, check_line, check_unfrozen};
+use crate::engine::workspace::{
+    BASELINE_DIR, Engine, check_line, check_unfrozen, review_copy_name,
+};
 use crate::merger::diff3::{as_text, compare};
 use crate::storage::models::{Commit, Details, TaskState, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
@@ -107,6 +109,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
                 state: task.then_some(TaskState::Working),
                 brief,
                 reviews,
+                review_of: None,
             };
             cmd_new(&engine, &name, parent.as_deref(), &details, json)
         }
@@ -134,6 +137,21 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             print_step(&ws, &message);
             Ok(())
         }
+        Commands::Claim { role, json } => cmd_claim(&engine, agent, &role, json),
+        Commands::Release { name, message } => {
+            let agent = agent.context("release needs --agent <name>")?;
+            let ws = engine.find(&name)?;
+            let ws = engine.release(&ws, agent, &message)?;
+            println!("{} released '{}': {message}", "✓".green(), ws.name);
+            Ok(())
+        }
+        Commands::Reassign { name, to } => {
+            let ws = engine.find(&name)?;
+            let ws = engine.reassign(&ws, &to)?;
+            println!("{} '{}' is now owned by '{to}'", "✓".green(), ws.name);
+            Ok(())
+        }
+        Commands::Task { name, json } => cmd_task(&engine, name.as_deref(), agent, json),
         Commands::Wait {
             names,
             timeout,
@@ -281,6 +299,102 @@ fn named_or_here(engine: &Engine, cwd: &Path, name: Option<&str>) -> Result<Work
 fn print_step(ws: &Workspace, text: &str) {
     let state = ws.state.map_or("", TaskState::as_str);
     println!("{} '{}' is {state}: {text}", "✓".green(), ws.name);
+}
+
+fn cmd_claim(engine: &Engine, agent: Option<&str>, role: &str, json: bool) -> Result<()> {
+    let agent = agent.context("claim needs --agent <name> (or SHADOW_AGENT)")?;
+    let reviewer = role == "reviewer";
+    let Some(ws) = engine.claim(agent, reviewer)? else {
+        eprintln!("nothing to claim");
+        std::process::exit(3);
+    };
+    let path = if reviewer {
+        engine.find(&review_copy_name(&ws.name, agent))?.path
+    } else {
+        ws.path.clone()
+    };
+    if json {
+        println!(
+            "{}",
+            json!({"name": ws.name, "role": role, "path": path, "brief": ws.brief})
+        );
+        return Ok(());
+    }
+    println!("{} claimed '{}' as {role}", "✓".green(), ws.name);
+    println!("  path: {path}");
+    if let Some(brief) = &ws.brief {
+        println!("  brief: {brief}");
+    }
+    Ok(())
+}
+
+/// The role `agent` plays in `ws`, if it owns or reviews it.
+fn role_of(ws: &Workspace, agent: &str) -> Option<&'static str> {
+    if ws.owner.as_deref() == Some(agent) {
+        Some("owner")
+    } else if ws.reviewer.as_deref() == Some(agent) {
+        Some("reviewer")
+    } else {
+        None
+    }
+}
+
+fn cmd_task(engine: &Engine, name: Option<&str>, agent: Option<&str>, json: bool) -> Result<()> {
+    let Some(name) = name else {
+        let agent = agent.context("name a task, or give --agent <name> to list its tasks")?;
+        let mine: Vec<(Workspace, &str)> = engine
+            .list()?
+            .into_iter()
+            .filter(|w| w.status == WorkspaceStatus::Active)
+            .filter_map(|w| role_of(&w, agent).map(|role| (w, role)))
+            .collect();
+        if json {
+            let rows: Vec<_> = mine
+                .iter()
+                .map(|(w, role)| json!({"name": w.name, "state": w.state.map(TaskState::as_str), "role": role}))
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else {
+            for (w, role) in &mine {
+                let state = w.state.map_or("no task", TaskState::as_str);
+                println!("{}: {role}, {state}", w.name);
+            }
+        }
+        return Ok(());
+    };
+    let ws = engine.find(name)?;
+    let role = agent.and_then(|a| role_of(&ws, a));
+    let state = ws.state.map(TaskState::as_str);
+    if json {
+        let row = json!({
+            "name": ws.name,
+            "state": state,
+            "owner": ws.owner,
+            "reviewer": ws.reviewer,
+            "approvals": ws.approvals,
+            "reviews": ws.reviews_needed(),
+            "brief": ws.brief,
+            "notes": ws.notes,
+            "role": role,
+        });
+        println!("{}", serde_json::to_string_pretty(&row)?);
+        return Ok(());
+    }
+    println!("{} [{}]", ws.name.bold(), state.unwrap_or("no task"));
+    if let Some(owner) = &ws.owner {
+        println!("  owner: {owner}");
+    }
+    if let Some(reviewer) = &ws.reviewer {
+        println!("  reviewer: {reviewer}");
+    }
+    if let Some(brief) = &ws.brief {
+        println!("  brief: {brief}");
+    }
+    for note in &ws.notes {
+        let by = note.by.as_deref().unwrap_or("leader");
+        println!("  {by}: {} {}", note.action, note.text);
+    }
+    Ok(())
 }
 
 /// Whether a task in `state` has got as far as `want`; approval also meets review.

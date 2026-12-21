@@ -88,6 +88,9 @@ pub struct Workspace {
     /// The agent that claimed this task for review, while it has not approved.
     #[serde(default)]
     pub reviewer: Option<String>,
+    /// Set on a reviewer's copy of a task: the id of that task.
+    #[serde(default)]
+    pub review_of: Option<Uuid>,
 }
 
 impl Workspace {
@@ -124,6 +127,7 @@ pub struct Details {
     pub brief: Option<String>,
     /// Approvals needed before merge; 0 means the default of 1.
     pub reviews: u32,
+    pub review_of: Option<Uuid>,
 }
 
 /// A lightweight internal checkpoint within a workspace timeline.

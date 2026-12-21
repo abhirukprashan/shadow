@@ -100,6 +100,33 @@ pub enum Commands {
         #[arg(short, long)]
         message: String,
     },
+    /// Claim the oldest task that needs an owner (`worker`) or a review (`reviewer`).
+    ///
+    /// Exit 3 when there is nothing to claim. A reviewer gets a copy to test in.
+    Claim {
+        #[arg(long, value_parser = ["worker", "reviewer"], default_value = "worker")]
+        role: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Give a claimed task back to the queue (its owner, or the reviewer it is reserved for).
+    Release {
+        name: String,
+        #[arg(short, long)]
+        message: String,
+    },
+    /// Give a task to another agent, who becomes its owner. The leader only.
+    Reassign {
+        name: String,
+        /// The agent that takes the task over.
+        to: String,
+    },
+    /// Show a task's brief, state and notes; with `--agent` and no name, that agent's tasks.
+    Task {
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Wait until workspaces are in review, approved, failed, merged or gone.
     ///
     /// Without names, waits for every active workspace that has a task state.

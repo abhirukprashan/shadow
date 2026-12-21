@@ -158,6 +158,35 @@ impl Db {
         self.put(WORKSPACES, ws.id, ws)
     }
 
+    /// Replace the oldest workspace that `pick` changes, and return the change.
+    /// Reading and writing happen in one transaction, so two callers never get the same one.
+    pub fn claim_workspace(
+        &self,
+        pick: impl Fn(&Workspace) -> Option<Workspace>,
+    ) -> Result<Option<Workspace>> {
+        let guard = self.lock()?;
+        let txn = guard.begin_write()?;
+        let mut all: Vec<Workspace> = Vec::new();
+        {
+            let table = txn.open_table(WORKSPACES)?;
+            for row in table.iter()? {
+                let row = row?;
+                all.push(
+                    serde_json::from_slice(row.1.value()).context("unreadable workspace record")?,
+                );
+            }
+        }
+        all.sort_by_key(|w| w.created_at);
+        let Some(changed) = all.iter().find_map(&pick) else {
+            return Ok(None);
+        };
+        let value = serde_json::to_vec(&changed)?;
+        txn.open_table(WORKSPACES)?
+            .insert(changed.id.to_string().as_str(), value.as_slice())?;
+        txn.commit()?;
+        Ok(Some(changed))
+    }
+
     /// Apply several workspace insertions and removals in a single atomic
     /// transaction (one fsync instead of one per record).
     pub fn apply_workspace_changes(&self, removes: &[String], puts: &[Workspace]) -> Result<()> {
@@ -298,6 +327,7 @@ mod tests {
             reviews: 1,
             approvals: Vec::new(),
             reviewer: None,
+            review_of: None,
         }
     }
 

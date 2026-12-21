@@ -593,6 +593,7 @@ fn apply_saved_edit(
 /// Promotion merge: squash a workspace's HEAD into the project root.
 pub fn promote(engine: &Engine, name: &str, dry_run: bool) -> Result<MergeReport> {
     let ws = engine.find(name)?;
+    crate::engine::workspace::check_not_copy(&ws)?;
     engine.check_idle(&ws)?;
     if !dry_run {
         sync_guard(&ws)?;
@@ -602,7 +603,7 @@ pub fn promote(engine: &Engine, name: &str, dry_run: bool) -> Result<MergeReport
     let mut used = Used::default();
     let decisions = merge_onto(engine, &ws, BTreeMap::new(), "root", &mut used)?;
 
-    finalize(
+    let report = finalize(
         engine,
         MergeKind::Promotion,
         &decisions,
@@ -611,7 +612,11 @@ pub fn promote(engine: &Engine, name: &str, dry_run: bool) -> Result<MergeReport
         None,
         &used,
         dry_run,
-    )
+    )?;
+    if report.clean && !dry_run {
+        engine.end_review(&ws)?;
+    }
+    Ok(report)
 }
 
 /// Shared finalisation: either abort with markers + JSON, or apply atomically.
@@ -891,6 +896,8 @@ pub fn integrate(
 ) -> Result<MergeReport> {
     let ws1 = engine.find(first)?;
     let ws2 = engine.find(second)?;
+    crate::engine::workspace::check_not_copy(&ws1)?;
+    crate::engine::workspace::check_not_copy(&ws2)?;
     engine.check_idle(&ws1)?;
     engine.check_idle(&ws2)?;
 
@@ -907,7 +914,7 @@ pub fn integrate(
     let decisions = merge_onto(engine, &ws2, BTreeMap::new(), "root", &mut used)?;
     let decisions = merge_onto(engine, &ws1, decisions, second, &mut used)?;
 
-    finalize(
+    let report = finalize(
         engine,
         MergeKind::Integration,
         &decisions,
@@ -916,7 +923,12 @@ pub fn integrate(
         Some(out),
         &used,
         dry_run,
-    )
+    )?;
+    if report.clean && !dry_run {
+        engine.end_review(&ws1)?;
+        engine.end_review(&ws2)?;
+    }
+    Ok(report)
 }
 
 /// A conflict of a merge that has not been completed yet.
@@ -992,6 +1004,11 @@ pub fn pending(engine: &Engine, key: Option<&str>) -> Result<Vec<PendingConflict
 /// Make the staged file of a conflict the whole file of one side: `project` or a source workspace.
 pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<()> {
     check_key(key)?;
+    for part in key.split('+') {
+        if let Ok(ws) = engine.find(part) {
+            crate::engine::workspace::check_not_copy(&ws)?;
+        }
+    }
     merger::sanitize_rel(path)?;
     let manifest = read_manifest(engine, key)?
         .with_context(|| format!("no conflicts are pending for '{key}'"))?;
@@ -1105,6 +1122,7 @@ fn remove_entry(dir: &Path, rel: &str) -> Result<()> {
 /// the project's state, so a later merge carries only the workspace's own work.
 pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
     let ws = engine.find(name)?;
+    crate::engine::workspace::check_not_copy(&ws)?;
     crate::engine::workspace::check_unfrozen(&ws)?;
     engine.check_idle(&ws)?;
     // Its baseline is its parent's work, which the project does not have yet.
