@@ -396,7 +396,8 @@ pub fn baseline(ws_dir: &Path) -> Result<Manifest> {
     let raw = fs::read(ws_dir.join(BASELINE_FILE))
         .with_context(|| format!("missing baseline manifest in {}", ws_dir.display()))?;
     let mut manifest: Manifest = serde_json::from_slice(&raw)?;
-    manifest.retain(|rel, _| !cow::in_generated(ws_dir, rel));
+    let rules = cow::ignore_rules(ws_dir);
+    manifest.retain(|rel, _| !cow::in_generated(ws_dir, &rules, rel));
     Ok(manifest)
 }
 

@@ -349,7 +349,7 @@ fn label(ws: &Workspace) -> String {
     let about: Vec<String> = ws
         .owner
         .iter()
-        .map(|o| format!("owner: {o}"))
+        .map(|o| format!("owner: {}", shorten(o, 30)))
         .chain(ws.description.iter().map(|d| shorten(d, 60)))
         .collect();
     if about.is_empty() {

@@ -1739,6 +1739,18 @@ fn workspace_owner_and_description_must_be_one_line_of_text() {
         .output()
         .unwrap();
     assert!(!empty.status.success());
+    for odd in [
+        "a\u{202E}b",
+        "a\u{2028}b",
+        "a\u{200B}b",
+        "\u{FEFF}a",
+        &"x".repeat(201),
+    ] {
+        let out = shadow(proj.path(), &["new", "dev", "--owner", odd])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{odd:?}");
+    }
 }
 
 #[test]
@@ -1753,4 +1765,87 @@ fn workspace_record_without_owner_or_description_still_loads() {
     });
     let ws: Workspace = serde_json::from_value(old).unwrap();
     assert!(ws.owner.is_none() && ws.description.is_none());
+}
+
+#[test]
+fn shadowignore_keeps_listed_paths_out_of_new_workspaces() {
+    let proj = project(&[
+        (".shadowignore", "data/\n*.log\nsub/keep.txt\n"),
+        ("datafile", "d"),
+    ]);
+    for dir in ["data", "a", "sub"] {
+        fs::create_dir_all(proj.path().join(dir)).unwrap();
+    }
+    for rel in [
+        "data/big.bin",
+        "x.log",
+        "a/b.log",
+        "sub/keep.txt",
+        "sub/other.txt",
+    ] {
+        fs::write(proj.path().join(rel), "x").unwrap();
+    }
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws = Engine::open(proj.path()).unwrap().find("dev").unwrap();
+    let ws_dir = Path::new(&ws.path);
+    for gone in ["data", "x.log", "a/b.log", "sub/keep.txt"] {
+        assert!(!ws_dir.join(gone).exists(), "{gone}");
+    }
+    for kept in ["sub/other.txt", "datafile"] {
+        assert!(ws_dir.join(kept).exists(), "{kept}");
+    }
+}
+
+#[test]
+fn a_merge_refuses_changes_the_project_now_ignores() {
+    let proj = project(&[("a.rs", "a\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(file(&ws, "a.rs"), "edited\n").unwrap();
+    fs::write(proj.path().join(".shadowignore"), "*.rs\n").unwrap();
+    let err = format!(
+        "{:#}",
+        conflicts::promote(&engine, "dev", false).unwrap_err()
+    );
+    assert!(
+        err.contains("a.rs") && err.contains(".shadowignore"),
+        "{err}"
+    );
+    assert_eq!(read(file(&ws, "a.rs")), "edited\n");
+    assert!(engine.find("dev").is_ok());
+}
+
+#[test]
+fn shadowignore_keeps_ignored_files_out_of_diff_and_merge() {
+    let proj = project(&[(".shadowignore", "*.log\n"), ("x.log", "project log\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws = Engine::open(proj.path()).unwrap().find("dev").unwrap();
+    fs::write(file(&ws, "y.log"), "ignored\n").unwrap();
+    fs::write(file(&ws, "z.txt"), "kept\n").unwrap();
+
+    let diff = shadow(proj.path(), &["diff", "dev", "--json"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&diff.stdout);
+    assert!(text.contains("z.txt") && !text.contains("y.log"), "{text}");
+
+    assert!(
+        shadow(proj.path(), &["merge", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(proj.path().join("z.txt").exists());
+    assert_eq!(read(proj.path().join("x.log")), "project log\n");
+    assert!(!proj.path().join("y.log").exists());
 }

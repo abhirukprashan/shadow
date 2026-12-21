@@ -403,11 +403,24 @@ fn merge_onto(
     let ours_dir = Path::new(&ws.path);
     let base = engine.baseline(ws)?;
     let ours = engine.workspace_manifest(ws)?;
-    let paths: Vec<String> = snapshot::diff(&base, &ours)
+    let rules = cow::ignore_rules(engine.root());
+    let (left_out, paths): (Vec<String>, Vec<String>) = snapshot::diff(&base, &ours)
         .into_iter()
         .map(|c| c.path)
-        // The project may have stopped tracking a folder since.
-        .filter(|path| !cow::in_generated(engine.root(), path))
+        .partition(|path| cow::ignored(&rules, path, false));
+    // Dropping them quietly would lose the work when the workspace is removed.
+    if !left_out.is_empty() {
+        anyhow::bail!(
+            "the project's .shadowignore leaves out {}, changed in '{}'; nothing was merged. \
+             Change .shadowignore or undo those changes in the workspace",
+            left_out.join(", "),
+            ws.name
+        );
+    }
+    // The project may have stopped tracking a folder since.
+    let paths: Vec<String> = paths
+        .into_iter()
+        .filter(|path| !cow::in_generated(engine.root(), &rules, path))
         .collect();
 
     // Baseline manifests are plain files, so treat every key as hostile
