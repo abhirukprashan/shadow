@@ -475,6 +475,23 @@ fn both_sides_adding_a_text_file_get_conflict_markers() {
 }
 
 #[test]
+fn a_file_and_a_folder_with_one_name_are_a_clean_conflict() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let alpha = engine.create("alpha", None).unwrap();
+    let beta = engine.create("beta", None).unwrap();
+    fs::write(Path::new(&alpha.path).join("x"), "file\n").unwrap();
+    fs::create_dir_all(Path::new(&beta.path).join("x")).unwrap();
+    fs::write(Path::new(&beta.path).join("x/y"), "inside\n").unwrap();
+
+    let report = conflicts::integrate(&engine, "alpha", "beta", "out").unwrap();
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].path, "x");
+    assert!(engine.find("out").is_err());
+    assert!(!proj.path().join("x").exists());
+}
+
+#[test]
 fn an_lf_edit_of_a_crlf_project_file_keeps_crlf() {
     let proj = project(&[("doc.txt", "one\r\ntwo\r\nthree\r\n")]);
     let engine = Engine::open(proj.path()).unwrap();

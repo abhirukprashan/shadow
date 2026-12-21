@@ -606,8 +606,37 @@ fn finalize(
     let op = uuid::Uuid::new_v4();
     let names: Vec<String> = sources.iter().map(|w| w.name.clone()).collect();
 
+    // A file written where another write needs a folder of the same name.
+    let writes: Vec<&str> = decisions
+        .iter()
+        .filter(|(_, d)| matches!(d, Decision::Write(..)))
+        .map(|(p, _)| p.as_str())
+        .collect();
+    let clashes: Vec<&str> = writes
+        .iter()
+        .copied()
+        .filter(|p| {
+            writes
+                .iter()
+                .any(|q| q.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
+        })
+        .collect();
+
     let mut conflicts: Vec<FileConflict> = Vec::new();
     for d in decisions.values() {
+        if let Decision::Write(path, _) = d
+            && clashes.contains(&path.as_str())
+        {
+            let mut hunks = binary_hunks();
+            hunks[0].ours_snippet = "<a file and a folder have the same name>".into();
+            conflicts.push(FileConflict {
+                path: path.clone(),
+                staged_path: staging.join(path),
+                hunks,
+                fingerprint: fingerprint(path, None, None, None),
+                staged_hash: None,
+            });
+        }
         if let Decision::Conflict(path, hunks, staged, fingerprint) = d {
             let staged_path = staging.join(path);
             if let Some(blob) = staged {
