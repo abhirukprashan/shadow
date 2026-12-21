@@ -589,10 +589,28 @@ impl Engine {
     }
 
     /// Move a workspace's directory out of the way instead of deleting it.
+    fn reading_file(&self) -> Result<fs::File> {
+        Ok(fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.root.join(".shadow/reading"))?)
+    }
+
+    /// Shared lock held while reading workspace files without the database.
+    pub fn reading_lock(&self) -> Result<fs::File> {
+        let file = self.reading_file()?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+
     fn set_aside(&self, op: Uuid, ws: &Workspace) -> Result<()> {
         let dir = self.undo_dir(op);
         fs::create_dir_all(&dir)?;
         if Path::new(&ws.path).exists() {
+            // Waits for `status` and `diff` that are still reading the files.
+            let exclusive = self.reading_file()?;
+            exclusive.lock()?;
             retry_busy(|| fs::rename(&ws.path, dir.join("workspace"))).with_context(|| {
                 let hint = if cfg!(windows) {
                     "; it is in use: close the programs working in it, or move them to another \

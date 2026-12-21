@@ -1288,3 +1288,18 @@ fn undo_finds_the_newest_work_even_after_the_clock_went_back() {
     engine.undo().unwrap();
     assert!(engine.find("work").is_ok());
 }
+
+#[test]
+fn drop_waits_for_a_status_that_is_still_reading() {
+    let proj = project(&[]);
+    let engine = Engine::open(proj.path()).unwrap();
+    engine.create("work", None).unwrap();
+    let reading = engine.reading_lock().unwrap();
+
+    let (other, start) = (engine.clone(), std::time::Instant::now());
+    let dropping = std::thread::spawn(move || other.drop("work"));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(reading);
+    dropping.join().unwrap().unwrap();
+    assert!(start.elapsed() >= std::time::Duration::from_millis(280));
+}

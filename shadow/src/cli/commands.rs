@@ -244,6 +244,7 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
 
     let workspaces = engine.list()?;
     // The rest only reads files, and an open database would lock out other commands.
+    let _reading = engine.reading_lock()?;
     drop(engine);
     if json {
         let rows: Vec<_> = workspaces
@@ -343,6 +344,7 @@ fn changed_files(ws: &Workspace) -> Option<usize> {
 fn cmd_diff(engine: Engine, name: &str, json: bool) -> Result<()> {
     let ws = engine.find(name)?;
     // Only files are read from here on, so release the database for other commands.
+    let _reading = engine.reading_lock()?;
     drop(engine);
     let ws_path = Path::new(&ws.path);
 
