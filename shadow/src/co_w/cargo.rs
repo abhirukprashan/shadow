@@ -13,6 +13,7 @@ use walkdir::WalkDir;
 
 /// The directory below `target/` that `cargo <args>` builds in.
 fn profile_dir(args: &[String]) -> &str {
+    let bench = args.first().is_some_and(|a| a == "bench");
     let mut args = args.iter().take_while(|a| *a != "--");
     while let Some(arg) = args.next() {
         let profile = match arg.as_str() {
@@ -29,7 +30,29 @@ fn profile_dir(args: &[String]) -> &str {
             other => other,
         };
     }
-    "debug"
+    // `cargo bench` builds with the release profile unless told otherwise.
+    if bench { "release" } else { "debug" }
+}
+
+/// The `Cargo.toml` that `args` name, `Cargo.toml` by default.
+fn manifest_arg(args: &[String]) -> &str {
+    args.iter()
+        .enumerate()
+        .find_map(|(i, a)| {
+            a.strip_prefix("--manifest-path=").or_else(|| {
+                (a == "--manifest-path")
+                    .then_some(i + 1)
+                    .and_then(|j| args.get(j))
+                    .map(String::as_str)
+            })
+        })
+        .unwrap_or("Cargo.toml")
+}
+
+/// Whether `args` build for another target, whose output is not in `target/<profile>`.
+fn targets_other(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--target" || a.starts_with("--target="))
 }
 
 /// The packages in a `Cargo.lock` whose source is in the project or otherwise
@@ -81,18 +104,15 @@ fn check_reuse_size(total: u64) -> Result<()> {
 /// The project's own packages are left out, so Cargo always compiles those.
 /// Returns whether anything was copied.
 pub fn reuse_dependencies(root: &Path, ws: &Path, target: &Path, args: &[String]) -> Result<bool> {
-    let manifest = args
-        .iter()
-        .position(|a| a == "--manifest-path")
-        .and_then(|i| args.get(i + 1))
-        .map_or(Path::new("Cargo.toml"), Path::new);
-    let package = manifest.parent().unwrap_or(Path::new(""));
+    let package = Path::new(manifest_arg(args))
+        .parent()
+        .unwrap_or(Path::new(""));
     let profile = profile_dir(args);
     let (from, to) = (
         root.join(package).join("target").join(profile),
         target.join(profile),
     );
-    if package.is_absolute() || to.exists() || !from.is_dir() {
+    if targets_other(args) || package.is_absolute() || to.exists() || !from.is_dir() {
         return Ok(false);
     }
     let mut local = Vec::new();
@@ -241,5 +261,38 @@ mod tests {
         );
         // The workspace has its own now.
         assert!(!reuse_dependencies(&root, &ws, &target, &args).unwrap());
+    }
+
+    fn argv(args: &str) -> Vec<String> {
+        args.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn bare_bench_uses_the_release_profile() {
+        assert_eq!(profile_dir(&argv("bench")), "release");
+        assert_eq!(profile_dir(&argv("build")), "debug");
+        assert_eq!(profile_dir(&argv("bench --profile dev")), "debug");
+    }
+
+    #[test]
+    fn manifest_path_accepts_both_spellings() {
+        assert_eq!(
+            manifest_arg(&argv("build --manifest-path=sub/Cargo.toml")),
+            "sub/Cargo.toml"
+        );
+        assert_eq!(
+            manifest_arg(&argv("build --manifest-path sub/Cargo.toml")),
+            "sub/Cargo.toml"
+        );
+        assert_eq!(manifest_arg(&argv("build")), "Cargo.toml");
+    }
+
+    #[test]
+    fn explicit_targets_are_not_reused() {
+        assert!(targets_other(&argv(
+            "build --target x86_64-unknown-linux-gnu"
+        )));
+        assert!(targets_other(&argv("build --target=wasm32-wasip1")));
+        assert!(!targets_other(&argv("build --release")));
     }
 }
