@@ -1444,6 +1444,54 @@ fn non_utf8_file_names_are_tracked_and_merged() {
 
 #[cfg(unix)]
 #[test]
+fn links_through_a_real_folder_are_tracked_and_merged() {
+    let proj = project(&[("x", "x\n")]);
+    fs::create_dir_all(proj.path().join("sub")).unwrap();
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    std::os::unix::fs::symlink("sub/../x", file(&ws, "l")).unwrap();
+
+    conflicts::promote(&engine, "dev").unwrap();
+    let link = proj.path().join("l");
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("sub/../x"));
+}
+
+#[cfg(unix)]
+#[test]
+fn link_through_a_folder_that_is_a_link_outside_is_refused_at_merge() {
+    let outside = tempfile::tempdir().unwrap();
+    let proj = project(&[("x", "x\n")]);
+    std::os::unix::fs::symlink(outside.path(), proj.path().join("a")).unwrap();
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    // The workspace has a real folder where the project has the link.
+    fs::remove_file(file(&ws, "a")).unwrap();
+    fs::create_dir(file(&ws, "a")).unwrap();
+    std::os::unix::fs::symlink("a/../x", file(&ws, "l")).unwrap();
+
+    let err = format!("{:#}", conflicts::promote(&engine, "dev").unwrap_err());
+    assert!(err.contains("would lead out of"), "{err}");
+    assert!(proj.path().join("l").symlink_metadata().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn link_through_a_linked_folder_outside_is_not_tracked() {
+    let outside = tempfile::tempdir().unwrap();
+    let proj = project(&[("x", "x\n")]);
+    std::os::unix::fs::symlink(outside.path(), proj.path().join("a")).unwrap();
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    std::os::unix::fs::symlink("a/secret", file(&ws, "l")).unwrap();
+
+    let changes = shadow::engine::snapshot::workspace_changes(Path::new(&ws.path)).unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
+    let _ = conflicts::promote(&engine, "dev");
+    assert!(proj.path().join("l").symlink_metadata().is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_hand_made_key_cannot_hide_a_slash_dots_or_nul() {
     use shadow::merger::merger::sanitize_rel;
     for key in [

@@ -50,6 +50,23 @@ pub fn sanitize_rel(rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse staged links that would lead out of `root` once written there.
+pub fn check_links(staging: &Path, root: &Path, writes: &[String]) -> Result<()> {
+    for rel in writes {
+        let staged = staging.join(rel_path(rel));
+        if staged.symlink_metadata().is_ok_and(|md| md.is_symlink()) {
+            let target = fs::read_link(&staged)?;
+            if !snapshot::link_stays_inside(root, &rel_path(rel), &target) {
+                anyhow::bail!(
+                    "'{rel}' is a link that would lead out of {} through a link there; nothing was changed",
+                    root.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The first parent of `rel` below `root` that exists but is no real directory.
 /// Going through a symlink could touch files outside the project.
 fn blocking_parent(root: &Path, rel: &str) -> Option<PathBuf> {

@@ -843,6 +843,7 @@ impl Engine {
         root_seen: &BTreeMap<String, Option<FileEntry>>,
     ) -> Result<Undo> {
         self.check_idle(ws)?;
+        merger::check_links(staging, &self.root, writes)?;
         let backup = self.undo_dir(op).join("root");
         for rel in writes.iter().chain(deletes) {
             if merger::occupied(&self.root, rel) {

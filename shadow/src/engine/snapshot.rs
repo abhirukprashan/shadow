@@ -74,23 +74,54 @@ fn mode_of(_: &Metadata) -> u32 {
     0o644
 }
 
-/// Whether the link at `rel` points inside the project.
+/// Whether the link at `rel` below `root` pointing at `target` stays inside `root`.
 ///
 /// Links leading out are never tracked: promoting one could expose or overwrite
-/// files elsewhere. `..` is only allowed up front, because after a directory
-/// that is itself a link it could climb further than it appears to.
-fn link_stays_inside(rel: &Path, target: &Path) -> bool {
-    let mut ups = 0;
-    let mut descended = false;
-    for c in target.components() {
+/// files elsewhere. A folder on the way that is itself a link could lead
+/// elsewhere, so none but the last component may be one.
+pub fn link_stays_inside(root: &Path, rel: &Path, target: &Path) -> bool {
+    stays_inside(root, rel, target, 8)
+}
+
+fn stays_inside(root: &Path, rel: &Path, target: &Path, depth: u32) -> bool {
+    // `a/` and `a/.` go through `a`, though components() drops the end.
+    let raw = target.as_os_str().as_encoded_bytes();
+    let through = raw.ends_with(b"/") || raw.ends_with(b"/.");
+    let mut cur = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut parts = target.components().peekable();
+    while let Some(c) = parts.next() {
         match c {
             Component::CurDir => {}
-            Component::ParentDir if !descended => ups += 1,
-            Component::Normal(_) => descended = true,
+            Component::ParentDir => {
+                if !cur.pop() {
+                    return false;
+                }
+            }
+            Component::Normal(n) => {
+                cur.push(n);
+                let here = root.join(&cur);
+                if here.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                    if depth == 0 || parts.peek().is_some() || through {
+                        return false;
+                    }
+                    // A link to a link: that one must stay inside too.
+                    match fs::read_link(&here) {
+                        Ok(next) if stays_inside(root, &cur, &next, depth - 1) => {}
+                        _ => return false,
+                    }
+                }
+            }
             _ => return false,
         }
     }
-    ups < rel.components().count()
+    true
+}
+
+/// The tree that `rel` is in, where `path` is `rel` below it.
+fn tree_of<'a>(path: &'a Path, rel: &Path) -> &'a Path {
+    path.ancestors()
+        .nth(rel.components().count())
+        .unwrap_or(path)
 }
 
 /// The metadata and kind of `path`, or `None` when it is absent or untracked
@@ -109,7 +140,10 @@ fn inspect(path: &Path, rel: &Path) -> Result<Option<(Metadata, Kind)>> {
         } else {
             Kind::File
         }
-    } else if cfg!(unix) && md.is_symlink() && link_stays_inside(rel, &fs::read_link(path)?) {
+    } else if cfg!(unix)
+        && md.is_symlink()
+        && link_stays_inside(tree_of(path, rel), rel, &fs::read_link(path)?)
+    {
         Kind::Symlink
     } else {
         return Ok(None);
@@ -410,15 +444,46 @@ mod tests {
 
     #[test]
     fn only_links_inside_the_project_are_tracked() {
-        let ok = |rel: &str, to: &str| link_stays_inside(Path::new(rel), Path::new(to));
+        let root = Path::new("no-such-root");
+        let ok = |rel: &str, to: &str| link_stays_inside(root, Path::new(rel), Path::new(to));
         assert!(ok("link", "file"));
         assert!(ok("a/link", "../b/file"));
         assert!(ok("a/b/link", "./../../file"));
+        assert!(ok("a/b/link", "dir/../file"));
         assert!(!ok("link", "/etc/passwd"));
         assert!(!ok("link", "../file"));
         assert!(!ok("a/link", "../../file"));
         assert!(!ok("link", "dir/../../file"));
-        assert!(!ok("a/b/link", "dir/../file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_checked_through_the_folders_on_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("x"), b"x").unwrap();
+        let ok = |rel: &str, to: &str| link_stays_inside(root, Path::new(rel), Path::new(to));
+        assert!(ok("l", "x"));
+        assert!(ok("l", "sub/x"));
+        assert!(ok("l", "sub/../x"));
+        assert!(!ok("l", "../x"));
+        assert!(!ok("l", "sub/../../x"));
+        // A folder on the way that is a link is refused, but only when it is not the last part.
+        std::os::unix::fs::symlink(dir.path().join("sub"), root.join("a")).unwrap();
+        assert!(!ok("l", "a/x"));
+        assert!(!ok("l", "a/../x"));
+        assert!(!ok("l", "a"));
+        assert!(!ok("l", "a/"));
+        std::os::unix::fs::symlink("sub", root.join("b")).unwrap();
+        assert!(ok("l", "b"));
+        assert!(!ok("l", "b/"));
+        assert!(!ok("l", "b/."));
+        std::os::unix::fs::symlink("b", root.join("c")).unwrap();
+        assert!(ok("l", "c"));
+        std::os::unix::fs::symlink("e", root.join("d")).unwrap();
+        std::os::unix::fs::symlink("d", root.join("e")).unwrap();
+        assert!(!ok("l", "d"));
     }
 
     #[test]
