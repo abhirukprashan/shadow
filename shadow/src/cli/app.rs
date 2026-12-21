@@ -143,8 +143,26 @@ pub enum Commands {
         /// Merge a workspace that is still marked `working`.
         #[arg(long)]
         force: bool,
+        /// Forget the pending conflicts of this merge and its staged files.
+        #[arg(long)]
+        abort: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// List the conflicts of pending merges (`<a>+<b>` names an integration).
+    Conflicts {
+        name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take one side's whole file for a conflict: `project` or a source workspace.
+    ///
+    /// Overwrites the staged file. Run the merge again to apply it.
+    Resolve {
+        name: String,
+        path: String,
+        #[arg(long)]
+        take: String,
     },
     /// Remove a workspace without merging it. `undo` brings it back.
     Drop { name: String },

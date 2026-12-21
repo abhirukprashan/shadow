@@ -914,3 +914,122 @@ pub fn integrate(
         dry_run,
     )
 }
+
+/// A conflict of a merge that has not been completed yet.
+#[derive(Debug, Serialize)]
+pub struct PendingConflict {
+    pub merge: String,
+    pub path: String,
+    pub staged_path: String,
+    /// The staged file no longer has conflict markers.
+    pub resolved: bool,
+}
+
+/// A merge key is `<ws>`, or `<a>+<b>` for an integration.
+fn check_key(key: &str) -> Result<()> {
+    anyhow::ensure!(key.split('+').count() <= 2, "'{key}' is not a merge key");
+    key.split('+')
+        .try_for_each(crate::engine::workspace::validate_workspace_name)
+}
+
+fn read_manifest(engine: &Engine, key: &str) -> Result<Option<ConflictManifest>> {
+    let path = engine.conflicts_json_path(key);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let manifest = serde_json::from_slice(&fs::read(&path)?)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(Some(manifest))
+}
+
+/// Whether `bytes` has a marker line of any label, which the merge would also refuse.
+fn has_marker_line(bytes: &[u8]) -> bool {
+    bytes
+        .split(|b| *b == b'\n')
+        .any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> "))
+}
+
+/// The conflicts pending for merge `key`, or for every merge when it is `None`.
+pub fn pending(engine: &Engine, key: Option<&str>) -> Result<Vec<PendingConflict>> {
+    let keys: Vec<String> = match key {
+        Some(key) => {
+            check_key(key)?;
+            vec![key.to_string()]
+        }
+        None => fs::read_dir(engine.root().join(".shadow/conflicts"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".json").map(str::to_string)
+            })
+            .collect(),
+    };
+    let mut rows = Vec::new();
+    for key in keys {
+        let Some(manifest) = read_manifest(engine, &key)? else {
+            continue;
+        };
+        for c in manifest.conflicts {
+            merger::sanitize_rel(&c.path)?;
+            let staged = engine.staging_dir(&key).join(snapshot::rel_path(&c.path));
+            rows.push(PendingConflict {
+                merge: key.clone(),
+                resolved: fs::read(&staged).is_ok_and(|b| !has_marker_line(&b)),
+                staged_path: staged.to_string_lossy().into_owned(),
+                path: c.path,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Make the staged file of a conflict the whole file of one side: `project` or a source workspace.
+pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<()> {
+    check_key(key)?;
+    merger::sanitize_rel(path)?;
+    let manifest = read_manifest(engine, key)?
+        .with_context(|| format!("no conflicts are pending for '{key}'"))?;
+    anyhow::ensure!(
+        manifest.conflicts.iter().any(|c| c.path == path),
+        "'{path}' is not a conflict of the merge of '{key}'"
+    );
+    anyhow::ensure!(
+        side != "project" || manifest.kind != MergeKind::Integration.as_str(),
+        "combining workspaces has no project side; take '{}'",
+        manifest.sources.join("' or '")
+    );
+    let dir = if side == "project" {
+        engine.root().to_path_buf()
+    } else {
+        anyhow::ensure!(
+            manifest.sources.iter().any(|s| s == side),
+            "'{side}' is not a source of the merge of '{key}' (sources: {})",
+            manifest.sources.join(", ")
+        );
+        PathBuf::from(engine.find(side)?.path)
+    };
+    let blob = Blob::read(&dir, path)?.with_context(|| {
+        format!(
+            "'{side}' has no file '{path}' (it was deleted there); edit the staged file instead"
+        )
+    })?;
+    blob.write(&engine.staging_dir(key), path)
+}
+
+/// Forget merge `key`: its conflicts, staging and saved resolutions. Returns false when none were pending.
+pub fn abort(engine: &Engine, key: &str) -> Result<bool> {
+    check_key(key)?;
+    let Some(manifest) = read_manifest(engine, key)? else {
+        return Ok(false);
+    };
+    for c in &manifest.conflicts {
+        if c.fingerprint.len() == 64 && c.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = fs::remove_dir_all(engine.resolutions_dir().join(&c.fingerprint));
+        }
+    }
+    let _ = fs::remove_dir_all(engine.staging_dir(key));
+    fs::remove_file(engine.conflicts_json_path(key))?;
+    Ok(true)
+}

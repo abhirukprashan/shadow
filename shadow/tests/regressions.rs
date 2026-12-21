@@ -2096,3 +2096,161 @@ fn wait_does_not_block_other_commands() {
     );
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn conflicts_are_listed_and_resolved_by_taking_a_side() {
+    let (proj, engine, _) = conflicted();
+    drop(engine);
+    let list = |proj: &Path| {
+        let out = shadow(proj, &["conflicts", "dev", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let rows = list(proj.path());
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["resolved"] == false)
+    );
+
+    assert!(
+        shadow(proj.path(), &["resolve", "dev", "f.txt", "--take", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(proj.path(), &["resolve", "dev", "g.txt", "--take", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        list(proj.path())
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["resolved"] == true)
+    );
+    assert!(
+        shadow(proj.path(), &["merge", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(proj.path().join("f.txt")), "ours\n");
+    assert_eq!(read(proj.path().join("g.txt")), "ours\n");
+}
+
+#[test]
+fn conflicts_can_take_the_project_side() {
+    let (proj, engine, _) = conflicted();
+    drop(engine);
+    assert!(
+        shadow(
+            proj.path(),
+            &["resolve", "dev", "f.txt", "--take", "project"]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert!(
+        shadow(
+            proj.path(),
+            &["resolve", "dev", "g.txt", "--take", "project"]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert!(
+        shadow(proj.path(), &["merge", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(proj.path().join("f.txt")), "theirs\n");
+}
+
+#[test]
+fn resolve_takes_only_a_source_when_combining_workspaces() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let a = engine.create("a", None).unwrap();
+    let b = engine.create("b", None).unwrap();
+    fs::write(file(&a, "f.txt"), "from a\n").unwrap();
+    fs::write(file(&b, "f.txt"), "from b\n").unwrap();
+    assert!(
+        !conflicts::integrate(&engine, "a", "b", "c", false)
+            .unwrap()
+            .clean
+    );
+    assert!(conflicts::take_side(&engine, "a+b", "f.txt", "project").is_err());
+    conflicts::take_side(&engine, "a+b", "f.txt", "a").unwrap();
+    assert!(
+        conflicts::integrate(&engine, "a", "b", "c", false)
+            .unwrap()
+            .clean
+    );
+    let c = engine.find("c").unwrap();
+    assert_eq!(read(file(&c, "f.txt")), "from a\n");
+}
+
+#[test]
+fn resolve_refuses_unknown_and_escaping_paths() {
+    let (proj, engine, _) = conflicted();
+    drop(engine);
+    for path in ["missing.txt", "../x"] {
+        let out = shadow(proj.path(), &["resolve", "dev", path, "--take", "dev"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{path}");
+    }
+    assert_eq!(read(proj.path().join("f.txt")), "theirs\n");
+}
+
+#[test]
+fn resolve_refuses_a_side_where_the_file_was_deleted() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(file(&ws, "f.txt"), "ours\n").unwrap();
+    fs::remove_file(proj.path().join("f.txt")).unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
+    assert!(!report.clean);
+    drop(engine);
+
+    let out = shadow(
+        proj.path(),
+        &["resolve", "dev", "f.txt", "--take", "project"],
+    )
+    .output()
+    .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("deleted there"));
+}
+
+#[test]
+fn abort_forgets_the_merge_and_the_next_merge_conflicts_again() {
+    let (proj, engine, _) = conflicted();
+    let staging = engine.staging_dir("dev");
+    drop(engine);
+    assert!(staging.exists());
+    assert!(
+        shadow(proj.path(), &["merge", "dev", "--abort"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!staging.exists());
+    assert!(!proj.path().join(".shadow/conflicts/dev.json").exists());
+
+    let out = shadow(proj.path(), &["merge", "dev"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(proj.path().join(".shadow/conflicts/dev.json").exists());
+    assert_eq!(read(proj.path().join("f.txt")), "theirs\n");
+}

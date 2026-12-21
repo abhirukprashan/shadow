@@ -10,7 +10,7 @@ Several agents may work on this project at once. Do your work in a workspace of 
 5. `shadow merge <task-name> --dry-run` shows what a merge would change, and changes nothing.
 6. When the task is finished, run `shadow done -m "<one-line summary>"` (or `--failed`) inside the workspace. Other agents use `shadow wait <task-name>` to wait for it; `shadow merge` refuses a workspace still `working` unless `--force`.
 
-If the merge exits with 1 and lists `conflicts`, nothing was merged. Edit each `staged_path` until its `<<<<<<<` and `>>>>>>>` marker lines are gone, then run the same merge again.
+If the merge exits with 1 and lists `conflicts`, nothing was merged. Edit each `staged_path` until its `<<<<<<<` and `>>>>>>>` marker lines are gone, then run the same merge again. `shadow conflicts <ws> --json` lists them. `shadow resolve <ws> <path> --take project` (or `--take <ws>`) replaces a staged file with that side's whole file. `shadow merge <ws> --abort` forgets the pending merge; running the same merge again is how you continue.
 
 Only merge or drop your own workspace. `shadow undo` reverses the latest operation of anyone, so use it only right after your own. `shadow status --json` lists all workspaces.
 <!-- shadow:end -->

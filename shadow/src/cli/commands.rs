@@ -117,8 +117,23 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
             out,
             dry_run,
             force,
+            abort,
             json,
-        } => cmd_merge(&engine, &workspaces, out.as_deref(), dry_run, force, json),
+        } => cmd_merge(
+            &engine,
+            &workspaces,
+            out.as_deref(),
+            dry_run,
+            force,
+            abort,
+            json,
+        ),
+        Commands::Conflicts { name, json } => cmd_conflicts(&engine, name.as_deref(), json),
+        Commands::Resolve { name, path, take } => {
+            crate::merger::conflicts::take_side(&engine, &name, &path, &take)?;
+            println!("{} staged '{path}' now holds {take}'s version", "✓".green());
+            Ok(())
+        }
         Commands::Drop { name } => cmd_drop(&engine, &name),
         Commands::Undo => cmd_undo(&engine),
     }
@@ -764,14 +779,58 @@ fn cmd_restore(engine: &Engine, checkpoint: &str) -> Result<()> {
     Ok(())
 }
 
+fn cmd_conflicts(engine: &Engine, name: Option<&str>, json: bool) -> Result<()> {
+    let rows = crate::merger::conflicts::pending(engine, name)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("No conflicts pending.");
+    }
+    for r in rows {
+        let state = if r.resolved {
+            "resolved".green()
+        } else {
+            "unresolved".yellow()
+        };
+        println!(
+            "{} {} ({state}) staged: {}",
+            r.merge,
+            r.path.bold(),
+            r.staged_path
+        );
+    }
+    Ok(())
+}
+
 fn cmd_merge(
     engine: &Engine,
     workspaces: &[String],
     out: Option<&str>,
     dry_run: bool,
     force: bool,
+    abort: bool,
     json: bool,
 ) -> Result<()> {
+    if abort {
+        let key = match (workspaces, out) {
+            ([one], None) => one.clone(),
+            ([a, b], Some(_)) => format!("{a}+{b}"),
+            _ => anyhow::bail!(
+                "usage: shadow merge <ws> --abort | shadow merge <ws1> <ws2> --out <new> --abort"
+            ),
+        };
+        if crate::merger::conflicts::abort(engine, &key)? {
+            println!(
+                "{} aborted the merge of '{key}'; nothing was changed",
+                "✓".green()
+            );
+        } else {
+            println!("No conflicts pending for '{key}'.");
+        }
+        return Ok(());
+    }
     if !dry_run && !force {
         for name in workspaces {
             if engine.find(name)?.state == Some(TaskState::Working) {
