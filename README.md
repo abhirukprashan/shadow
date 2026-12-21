@@ -1,7 +1,5 @@
 ## Working on
 
-- Support non-UTF-8 file names on Unix; they are now refused with a message naming the file.
-- Accept symlinks such as `../a/../b` that stay inside the project, without letting a link lead out of it after a merge.
 - Add MCP support so agents can create, inspect, run commands in, diff and merge workspaces through a Model Context Protocol server instead of typing CLI commands.
 - Add conflict tools to list conflicts, choose the project or workspace version for a file, and continue or abort a merge without editing markers by hand.
 - Add a dry-run merge preview that reports the paths and conflicts a merge would produce before anything is changed.
