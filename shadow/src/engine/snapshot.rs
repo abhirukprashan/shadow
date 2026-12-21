@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::co_w::cow;
 use crate::co_w::fs_utils;
@@ -123,7 +123,7 @@ fn link_bytes(path: &Path) -> Result<Vec<u8>> {
 
 /// Describe the file or link at `path`, which is `rel` within its tree.
 pub fn entry(path: &Path, rel: &str) -> Result<Option<FileEntry>> {
-    let Some((_, kind)) = inspect(path, Path::new(rel))? else {
+    let Some((_, kind)) = inspect(path, &rel_path(rel))? else {
         return Ok(None);
     };
     let (hash, size) = if kind == Kind::Symlink {
@@ -137,7 +137,8 @@ pub fn entry(path: &Path, rel: &str) -> Result<Option<FileEntry>> {
 
 /// Permission bits of the tracked file at `rel` below `dir`. Links have none of their own.
 pub fn mode(dir: &Path, rel: &str) -> Result<Option<u32>> {
-    Ok(inspect(&dir.join(rel), Path::new(rel))?
+    let rel = rel_path(rel);
+    Ok(inspect(&dir.join(&rel), &rel)?
         .filter(|(_, kind)| *kind != Kind::Symlink)
         .map(|(md, _)| mode_of(&md)))
 }
@@ -145,7 +146,7 @@ pub fn mode(dir: &Path, rel: &str) -> Result<Option<u32>> {
 /// Copy the file or link at `src` to `base` and `ws`, reading it only once,
 /// and describe the copy. Links out of the project are copied but not described.
 pub fn copy_entry(src: &Path, rel: &str, base: &Path, ws: &Path) -> Result<Option<FileEntry>> {
-    let tracked = inspect(src, Path::new(rel))?;
+    let tracked = inspect(src, &rel_path(rel))?;
     let Some((md, kind)) = tracked.filter(|(_, kind)| *kind != Kind::Symlink) else {
         cow::clone_entry(src, base)?;
         cow::clone_entry(src, ws)?;
@@ -181,8 +182,9 @@ pub fn copy_entry(src: &Path, rel: &str, base: &Path, ws: &Path) -> Result<Optio
 impl Blob {
     /// Read `rel` below `dir` without ever following a link at `rel`.
     pub fn read(dir: &Path, rel: &str) -> Result<Option<Self>> {
-        let path = dir.join(rel);
-        let Some((md, kind)) = inspect(&path, Path::new(rel))? else {
+        let rel = rel_path(rel);
+        let path = dir.join(&rel);
+        let Some((md, kind)) = inspect(&path, &rel)? else {
             return Ok(None);
         };
         let bytes = if kind == Kind::Symlink {
@@ -199,7 +201,7 @@ impl Blob {
 
     /// Write to `rel` below `dir`, replacing a file or link already there.
     pub fn write(&self, dir: &Path, rel: &str) -> Result<()> {
-        let path = dir.join(rel);
+        let path = dir.join(rel_path(rel));
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating directory {}", parent.display()))?;
@@ -226,14 +228,52 @@ impl Blob {
 pub type Manifest = BTreeMap<String, FileEntry>;
 
 /// A relative path as a manifest key: `/` separators on Windows only, and no lossy names.
+///
+/// On Unix, each byte of a non-UTF-8 name maps to a private-use char (see [`rel_path`]).
+#[cfg(unix)]
+pub fn rel_name(rel: &Path) -> Result<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut name = String::new();
+    for chunk in rel.as_os_str().as_bytes().utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if (0x10FF00..=0x10FFFF).contains(&(c as u32)) {
+                anyhow::bail!("'{}' uses a reserved character; rename it", rel.display());
+            }
+            name.push(c);
+        }
+        for &b in chunk.invalid() {
+            name.push(char::from_u32(0x10FF00 + b as u32).unwrap());
+        }
+    }
+    Ok(name)
+}
+
+#[cfg(not(unix))]
 pub fn rel_name(rel: &Path) -> Result<String> {
     let name = rel.to_str().ok_or_else(|| {
         anyhow::anyhow!("'{}' is not a valid UTF-8 name; rename it", rel.display())
     })?;
-    Ok(match cfg!(windows) {
-        true => name.replace('\\', "/"),
-        false => name.to_string(),
-    })
+    Ok(name.replace('\\', "/"))
+}
+
+/// The inverse of [`rel_name`]: the filesystem path of a manifest key.
+#[cfg(unix)]
+pub fn rel_path(rel: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = Vec::with_capacity(rel.len());
+    let mut buf = [0; 4];
+    for c in rel.chars() {
+        match c as u32 {
+            n @ 0x10FF00..=0x10FFFF => bytes.push((n - 0x10FF00) as u8),
+            _ => bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
+        }
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
+}
+
+#[cfg(not(unix))]
+pub fn rel_path(rel: &str) -> PathBuf {
+    PathBuf::from(rel)
 }
 
 /// Compute a manifest for the tree rooted at `root`, skipping engine-internal
@@ -395,5 +435,18 @@ mod tests {
         let m = compute(dir.path()).unwrap();
         assert_eq!(m["big.bin"].size, big.len() as u64);
         assert_eq!(m["big.bin"].hash.len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_round_trip_and_reserved_chars_are_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+        let raw = PathBuf::from(std::ffi::OsStr::from_bytes(b"dir/caf\xe9\xff.txt"));
+        let key = rel_name(&raw).unwrap();
+        assert_eq!(rel_path(&key), raw);
+        assert_eq!(rel_name(Path::new("plain/a.txt")).unwrap(), "plain/a.txt");
+        assert_eq!(rel_path("plain/a.txt"), Path::new("plain/a.txt"));
+        assert!(rel_name(Path::new("x\u{10FF41}y")).is_err());
     }
 }

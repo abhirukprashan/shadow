@@ -1355,14 +1355,14 @@ fn a_backslash_in_a_unix_file_name_is_part_of_the_name() {
 
 #[cfg(unix)]
 #[test]
-fn a_non_utf8_file_name_is_refused_with_its_name() {
+fn a_non_utf8_file_name_is_copied_into_the_workspace() {
     use std::os::unix::ffi::OsStrExt;
     let proj = tempfile::tempdir().unwrap();
     let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
     fs::write(proj.path().join(name), "x").unwrap();
     let engine = Engine::open(proj.path()).unwrap();
-    let err = format!("{:#}", engine.create("dev", None).unwrap_err());
-    assert!(err.contains("not a valid UTF-8 name"), "{err}");
+    let ws = engine.create("dev", None).unwrap();
+    assert_eq!(read(Path::new(&ws.path).join(name)), "x");
 }
 
 #[test]
@@ -1413,4 +1413,47 @@ fn discover_ignores_a_stray_shadow_folder() {
     let real = Engine::open(proj.path()).unwrap();
     drop(real);
     assert!(Engine::discover(&inner).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_file_names_are_tracked_and_merged() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let raw = |name: &[u8]| PathBuf::from(OsStr::from_bytes(name));
+    let (old, new) = (raw(b"caf\xe9.txt"), raw(b"new\xff.txt"));
+
+    let proj = project(&[("f.txt", "base\n")]);
+    fs::write(proj.path().join(&old), "old\n").unwrap();
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(Path::new(&ws.path).join(&old), "edited\n").unwrap();
+    fs::write(Path::new(&ws.path).join(&new), "added\n").unwrap();
+
+    let report = conflicts::promote(&engine, "dev").unwrap();
+    assert_eq!(
+        fs::read_to_string(proj.path().join(&old)).unwrap(),
+        "edited\n"
+    );
+    assert_eq!(
+        fs::read_to_string(proj.path().join(&new)).unwrap(),
+        "added\n"
+    );
+    assert_eq!(report.written.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hand_made_key_cannot_hide_a_slash_dots_or_nul() {
+    use shadow::merger::merger::sanitize_rel;
+    for key in [
+        "\u{10FF2E}\u{10FF2E}/x",
+        "a\u{10FF2F}b",
+        "a\u{10FF00}b",
+        "\u{10FF2E}shadow/metadata.redb",
+        "\u{10FFC3}\u{10FFA9}",
+    ] {
+        assert!(sanitize_rel(key).is_err(), "{key:?}");
+    }
+    assert!(sanitize_rel("caf\u{10FFE9}.txt").is_ok());
 }

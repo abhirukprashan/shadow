@@ -11,12 +11,17 @@ use walkdir::WalkDir;
 
 use crate::co_w::cow::is_reserved;
 use crate::co_w::fs_utils::retry_busy;
+use crate::engine::snapshot::{self, rel_path};
 
 /// Manifest keys come from a plain JSON file on disk, so treat them as
 /// hostile until they pass this check.
 pub fn sanitize_rel(rel: &str) -> Result<()> {
     use std::path::Component;
 
+    // A hand-made key could hide '/', '..' or NUL in the stand-ins for raw bytes.
+    if cfg!(unix) && snapshot::rel_name(&rel_path(rel)).ok().as_deref() != Some(rel) {
+        anyhow::bail!("refusing unsafe path '{rel}'");
+    }
     let mut normals = 0usize;
     for comp in Path::new(rel).components() {
         match comp {
@@ -47,12 +52,13 @@ pub fn sanitize_rel(rel: &str) -> Result<()> {
 
 /// The first parent of `rel` below `root` that exists but is no real directory.
 /// Going through a symlink could touch files outside the project.
-fn blocking_parent<'a>(root: &Path, rel: &'a str) -> Option<&'a Path> {
-    Path::new(rel)
-        .ancestors()
+fn blocking_parent(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel_path(rel);
+    rel.ancestors()
         .skip(1)
         .filter(|a| !a.as_os_str().is_empty())
         .find(|a| root.join(a).symlink_metadata().is_ok_and(|md| !md.is_dir()))
+        .map(Path::to_path_buf)
 }
 
 /// On Windows, the name under which the file `rel` is really stored below
@@ -88,7 +94,7 @@ pub fn occupied(root: &Path, rel: &str) -> bool {
     blocking_parent(root, rel).is_none()
         && other_spelling(root, rel).is_none()
         && root
-            .join(rel)
+            .join(rel_path(rel))
             .symlink_metadata()
             .is_ok_and(|md| !md.is_dir())
 }
@@ -97,12 +103,12 @@ pub fn occupied(root: &Path, rel: &str) -> bool {
 pub fn check(root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
     for rel in writes.iter().chain(deletes) {
         sanitize_rel(rel)?;
-        check_not_in_use(&root.join(rel))?;
+        check_not_in_use(&root.join(rel_path(rel)))?;
     }
-    let deleted: BTreeSet<&Path> = deletes.iter().map(Path::new).collect();
+    let deleted: BTreeSet<PathBuf> = deletes.iter().map(|rel| rel_path(rel)).collect();
     for rel in writes {
         if let Some(parent) = blocking_parent(root, rel)
-            && !deleted.contains(parent)
+            && !deleted.contains(&parent)
         {
             anyhow::bail!(
                 "cannot write '{rel}': '{}' is not a directory in {}",
@@ -119,7 +125,7 @@ pub fn check(root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
                 other.display()
             );
         }
-        let target = root.join(rel);
+        let target = root.join(rel_path(rel));
         if !target.symlink_metadata().is_ok_and(|md| md.is_dir()) {
             continue;
         }
@@ -159,12 +165,12 @@ pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String])
     check(root, writes, deletes)?;
     for rel in deletes {
         if occupied(root, rel) {
-            retry_busy(|| fs::remove_file(root.join(rel)))
+            retry_busy(|| fs::remove_file(root.join(rel_path(rel))))
                 .with_context(|| format!("deleting '{rel}'"))?;
         }
     }
     for rel in writes {
-        let target = root.join(rel);
+        let target = root.join(rel_path(rel));
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -185,12 +191,12 @@ pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String])
             fs::set_permissions(&target, permissions)?;
         }
         // A copy keeps its old time, and build tools would then miss the change.
-        let staged = staging.join(rel);
+        let staged = staging.join(rel_path(rel));
         // Not through a link: that would touch, or fail on, whatever it points to.
         if staged.symlink_metadata().is_ok_and(|md| md.is_file()) {
             touch_now(&staged).with_context(|| format!("timing '{rel}'"))?;
         }
-        retry_busy(|| fs::rename(staging.join(rel), &target))
+        retry_busy(|| fs::rename(&staged, &target))
             .with_context(|| format!("moving '{rel}' into place"))?;
     }
     Ok(())

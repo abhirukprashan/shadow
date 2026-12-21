@@ -461,8 +461,8 @@ impl Engine {
             if base.get(rel) == Some(entry) {
                 continue;
             }
-            let saved = dir.join("files").join(rel);
-            cow::clone_entry(&Path::new(&ws.path).join(rel), &saved)
+            let saved = dir.join("files").join(snapshot::rel_path(rel));
+            cow::clone_entry(&Path::new(&ws.path).join(snapshot::rel_path(rel)), &saved)
                 .with_context(|| format!("saving '{rel}'"))?;
             // Describe the copy: the original may have changed since the walk.
             *entry = snapshot::entry(&saved, rel)?
@@ -516,8 +516,11 @@ impl Engine {
             } else {
                 dir.join("files")
             };
-            cow::clone_entry(&source.join(rel), &staged.join(rel))
-                .with_context(|| format!("restoring '{rel}'"))?;
+            cow::clone_entry(
+                &source.join(snapshot::rel_path(rel)),
+                &staged.join(snapshot::rel_path(rel)),
+            )
+            .with_context(|| format!("restoring '{rel}'"))?;
         }
         merger::apply(&staged, ws_path, &writes, &deletes)?;
         self.record(
@@ -843,14 +846,17 @@ impl Engine {
         let backup = self.undo_dir(op).join("root");
         for rel in writes.iter().chain(deletes) {
             if merger::occupied(&self.root, rel) {
-                cow::clone_entry(&self.root.join(rel), &backup.join(rel))
-                    .with_context(|| format!("backing up '{rel}'"))?;
+                cow::clone_entry(
+                    &self.root.join(snapshot::rel_path(rel)),
+                    &backup.join(snapshot::rel_path(rel)),
+                )
+                .with_context(|| format!("backing up '{rel}'"))?;
             }
         }
         // Something saved since the merge read the project would be lost.
         for rel in writes.iter().chain(deletes) {
             let now = match merger::occupied(&self.root, rel) {
-                true => snapshot::entry(&self.root.join(rel), rel)?,
+                true => snapshot::entry(&self.root.join(snapshot::rel_path(rel)), rel)?,
                 false => None,
             };
             if root_seen.get(rel).is_some_and(|seen| *seen != now) {
@@ -862,7 +868,7 @@ impl Engine {
         }
         let mut written = Manifest::new();
         for rel in writes {
-            if let Some(entry) = snapshot::entry(&staging.join(rel), rel)? {
+            if let Some(entry) = snapshot::entry(&staging.join(snapshot::rel_path(rel)), rel)? {
                 written.insert(rel.clone(), entry);
             }
         }
@@ -930,7 +936,7 @@ impl Engine {
     ) -> Result<()> {
         let backup = self.undo_dir(op).join("root");
         let current = |dir: &Path, rel: &str| match merger::occupied(dir, rel) {
-            true => snapshot::entry(&dir.join(rel), rel),
+            true => snapshot::entry(&dir.join(snapshot::rel_path(rel)), rel),
             false => Ok(None),
         };
         for rel in written.keys().chain(deleted) {
@@ -948,8 +954,11 @@ impl Engine {
         let spare = self.undo_dir(op).join("restore");
         let _ = fs::remove_dir_all(&spare);
         for rel in &restore {
-            cow::clone_entry(&backup.join(rel), &spare.join(rel))
-                .with_context(|| format!("copying the backup of '{rel}'"))?;
+            cow::clone_entry(
+                &backup.join(snapshot::rel_path(rel)),
+                &spare.join(snapshot::rel_path(rel)),
+            )
+            .with_context(|| format!("copying the backup of '{rel}'"))?;
         }
         merger::apply(&spare, &self.root, &restore, &remove)?;
         if self.undo_dir(op).join("workspace").exists() {

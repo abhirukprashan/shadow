@@ -74,7 +74,7 @@ fn is_generated(dir: &Path) -> bool {
 
 /// Whether `rel` lies in a folder below `root` that [`walk`] leaves out.
 pub fn in_generated(root: &Path, rel: &str) -> bool {
-    Path::new(rel)
+    snapshot::rel_path(rel)
         .ancestors()
         .skip(1)
         .filter(|dir| !dir.as_os_str().is_empty())

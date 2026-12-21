@@ -147,7 +147,7 @@ impl Content {
                 mode,
             } => (source, entry, mode),
         };
-        let path = dir.join(rel);
+        let path = dir.join(snapshot::rel_path(rel));
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -435,7 +435,7 @@ fn merge_onto(
                 Some(_) => (None, prior_label),
                 None => {
                     let entry = match merger::occupied(root, &path) {
-                        true => snapshot::entry(&root.join(&path), &path)?,
+                        true => snapshot::entry(&root.join(snapshot::rel_path(&path)), &path)?,
                         false => None,
                     };
                     (entry, "root")
@@ -459,10 +459,10 @@ fn merge_onto(
                         let mode = merged_mode(oe.kind, mode);
                         let restyled = match be {
                             Some(_) if identity(te.as_ref()) == identity(be) => restyle_files(
-                                &ours_dir.join(&path),
+                                &ours_dir.join(snapshot::rel_path(&path)),
                                 &oe.hash,
-                                &base_dir.join(&path),
-                                &root.join(&path),
+                                &base_dir.join(snapshot::rel_path(&path)),
+                                &root.join(snapshot::rel_path(&path)),
                             ),
                             _ => None,
                         };
@@ -473,7 +473,7 @@ fn merge_onto(
                                 mode,
                             }),
                             None => Content::File {
-                                source: ours_dir.join(&path),
+                                source: ours_dir.join(snapshot::rel_path(&path)),
                                 entry: oe.clone(),
                                 mode,
                             },
@@ -630,14 +630,14 @@ fn finalize(
             hunks[0].ours_snippet = "<a file and a folder have the same name>".into();
             conflicts.push(FileConflict {
                 path: path.clone(),
-                staged_path: staging.join(path),
+                staged_path: staging.join(snapshot::rel_path(path)),
                 hunks,
                 fingerprint: fingerprint(path, None, None, None),
                 staged_hash: None,
             });
         }
         if let Decision::Conflict(path, hunks, staged, fingerprint) = d {
-            let staged_path = staging.join(path);
+            let staged_path = staging.join(snapshot::rel_path(path));
             if let Some(blob) = staged {
                 blob.write(&staging, path)?;
             }
