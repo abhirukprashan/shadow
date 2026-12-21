@@ -65,12 +65,17 @@ pub enum Undo {
     Drop {
         workspace: Workspace,
         children: Vec<Uuid>,
+        /// Checkpoints removed from the log with the workspace.
+        #[serde(default)]
+        commits: Vec<Commit>,
     },
     Promote {
         workspace: Workspace,
         /// The files as the merge left them in the project root.
         written: Manifest,
         deleted: Vec<String>,
+        #[serde(default)]
+        commits: Vec<Commit>,
     },
     Commit(Commit),
     /// Holds the checkpoint taken just before restoring.

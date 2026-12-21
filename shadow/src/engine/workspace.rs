@@ -110,6 +110,7 @@ impl Engine {
                 workspace,
                 written,
                 deleted,
+                ..
             } = undo
             else {
                 continue;
@@ -571,9 +572,14 @@ impl Engine {
         self.set_aside_staged(op, name);
         self.db
             .apply_workspace_changes(&[ws.id.to_string()], &detached)?;
+        let commits = self.commits_of(&ws)?;
+        for c in &commits {
+            self.db.remove_commit(&c.id.to_string())?;
+        }
         let undo = Undo::Drop {
             workspace: ws,
             children: detached.iter().map(|c| c.id).collect(),
+            commits,
         };
         self.record(
             op,
@@ -581,6 +587,16 @@ impl Engine {
             format!("dropped workspace '{name}'"),
             Some(undo),
         )
+    }
+
+    /// The checkpoints of `ws` in the log.
+    fn commits_of(&self, ws: &Workspace) -> Result<Vec<Commit>> {
+        Ok(self
+            .db
+            .commits()?
+            .into_iter()
+            .filter(|c| c.workspace_id == ws.id)
+            .collect())
     }
 
     /// Where operation `op` keeps the files needed to undo it.
@@ -746,6 +762,7 @@ impl Engine {
             Undo::Drop {
                 workspace,
                 children,
+                commits,
             } => {
                 let workspace = self.locate(workspace);
                 self.bring_back(op.id, &workspace)?;
@@ -757,12 +774,21 @@ impl Engine {
                 }
                 records.push(workspace);
                 self.db.apply_workspace_changes(&[], &records)?;
+                for c in &commits {
+                    self.db.put_commit(c)?;
+                }
             }
             Undo::Promote {
                 workspace,
                 written,
                 deleted,
-            } => self.unpromote(op.id, &self.locate(workspace), &written, &deleted)?,
+                commits,
+            } => {
+                self.unpromote(op.id, &self.locate(workspace), &written, &deleted)?;
+                for c in &commits {
+                    self.db.put_commit(c)?;
+                }
+            }
             Undo::Commit(commit) => {
                 self.db.remove_commit(&commit.id.to_string())?;
                 let all = self.list()?;
@@ -829,6 +855,7 @@ impl Engine {
             workspace: ws.clone(),
             written: written.clone(),
             deleted: deletes.to_vec(),
+            commits: self.commits_of(ws)?,
         };
         let marker = self.undo_dir(op).join(UNFINISHED);
         fs::create_dir_all(self.undo_dir(op))?;
@@ -853,6 +880,9 @@ impl Engine {
             let mut merged = ws.clone();
             merged.status = WorkspaceStatus::Merged;
             self.db.put_workspace(&merged)?;
+            for c in self.commits_of(ws)? {
+                self.db.remove_commit(&c.id.to_string())?;
+            }
             Ok(fs::remove_file(&marker)?)
         })();
         if let Err(err) = applied {

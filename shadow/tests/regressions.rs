@@ -1303,3 +1303,31 @@ fn drop_waits_for_a_status_that_is_still_reading() {
     dropping.join().unwrap().unwrap();
     assert!(start.elapsed() >= std::time::Duration::from_millis(280));
 }
+
+#[test]
+fn checkpoints_leave_the_log_with_their_workspace_and_come_back_on_undo() {
+    let proj = project(&[("f.txt", "v1")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    engine.commit(Path::new(&ws.path), "first").unwrap();
+    assert_eq!(engine.commits().unwrap().len(), 1);
+
+    engine.drop("dev").unwrap();
+    assert!(engine.commits().unwrap().is_empty());
+    engine.undo().unwrap();
+    assert_eq!(engine.commits().unwrap().len(), 1);
+}
+
+#[test]
+fn a_merged_workspace_loses_its_checkpoints_and_undo_restores_them() {
+    let proj = project(&[("f.txt", "v1")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(Path::new(&ws.path).join("f.txt"), "v2").unwrap();
+    engine.commit(Path::new(&ws.path), "first").unwrap();
+
+    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(engine.commits().unwrap().is_empty());
+    engine.undo().unwrap();
+    assert_eq!(engine.commits().unwrap().len(), 1);
+}
