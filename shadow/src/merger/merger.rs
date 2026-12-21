@@ -137,6 +137,22 @@ pub fn check(root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Set a file's modified time to now, also when it is read-only.
+fn touch_now(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        fs::File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)?;
+    file.set_modified(std::time::SystemTime::now())?;
+    Ok(())
+}
+
 /// Delete `deletes` from `root`, then move `writes` from `staging` into it, one
 /// atomic rename per file. `staging` must be on the same filesystem.
 pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
@@ -168,6 +184,8 @@ pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String])
             permissions.set_readonly(false);
             fs::set_permissions(&target, permissions)?;
         }
+        // A copy keeps its old time, and build tools would then miss the change.
+        touch_now(&staging.join(rel)).with_context(|| format!("timing '{rel}'"))?;
         retry_busy(|| fs::rename(staging.join(rel), &target))
             .with_context(|| format!("moving '{rel}' into place"))?;
     }

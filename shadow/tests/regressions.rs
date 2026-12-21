@@ -1239,3 +1239,30 @@ fn drop_sets_aside_staged_conflicts_and_undo_brings_them_back() {
     assert_eq!(read(engine.staging_dir("dev").join("f.txt")), "edited\n");
     assert!(engine.conflicts_json_path("dev").exists());
 }
+
+#[test]
+fn restored_file_gets_a_recent_modified_time() {
+    let proj = project(&[]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    let ws_path = Path::new(&ws.path).to_path_buf();
+    let file = ws_path.join("f.txt");
+    fs::write(&file, "v1").unwrap();
+    let year_2001 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200);
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(year_2001)
+        .unwrap();
+    let first = engine.commit(&ws_path, "one").unwrap();
+    fs::write(&file, "v2").unwrap();
+    engine.commit(&ws_path, "two").unwrap();
+
+    engine.restore(&first.id.to_string()).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "v1");
+    let age = std::time::SystemTime::now()
+        .duration_since(fs::metadata(&file).unwrap().modified().unwrap())
+        .unwrap();
+    assert!(age < std::time::Duration::from_secs(600), "{age:?}");
+}
