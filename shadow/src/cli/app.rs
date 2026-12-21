@@ -53,6 +53,34 @@ pub enum Commands {
         /// What the workspace is for.
         #[arg(short, long)]
         description: Option<String>,
+        /// Mark it as an agent's task: it starts as `working` until `shadow done`.
+        #[arg(long)]
+        task: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report that the task in a workspace is done or failed (`--working` resumes it).
+    ///
+    /// Without a name, the workspace containing the current folder is used.
+    Done {
+        name: Option<String>,
+        /// One line saying what was done, or why it failed.
+        #[arg(short, long)]
+        message: Option<String>,
+        #[arg(long)]
+        failed: bool,
+        #[arg(long, conflicts_with_all = ["message", "failed"])]
+        working: bool,
+    },
+    /// Wait until workspaces are done, failed, merged or gone.
+    ///
+    /// Without names, waits for every active workspace that has a task state.
+    /// Exit 124 when the timeout passes first.
+    Wait {
+        names: Vec<String>,
+        /// Stop waiting after this long: a number with s, m or h (e.g. 90, 5m).
+        #[arg(long, value_parser = parse_duration)]
+        timeout: Option<Duration>,
         #[arg(long)]
         json: bool,
     },
@@ -112,6 +140,9 @@ pub enum Commands {
         /// Show what the merge would do; change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Merge a workspace that is still marked `working`.
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },

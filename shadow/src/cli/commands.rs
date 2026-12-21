@@ -8,7 +8,7 @@ use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes};
 use crate::engine::workspace::{BASELINE_DIR, Engine};
 use crate::merger::diff3::{as_text, compare};
-use crate::storage::models::{Commit, Details, Workspace, WorkspaceStatus};
+use crate::storage::models::{Commit, Details, TaskState, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
 use anyhow::{Context, Result};
 use colored::*;
@@ -18,6 +18,8 @@ use similar::DiffTag;
 use std::env;
 use std::io::IsTerminal;
 use std::path::Path;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 // A reader may close stdout early (`shadow diff x | head -1`); std's println! would panic.
 macro_rules! println {
@@ -79,11 +81,28 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
             parent,
             owner,
             description,
+            task,
             json,
         } => {
-            let details = Details { owner, description };
+            let state = task.then_some(TaskState::Working);
+            let details = Details {
+                owner,
+                description,
+                state,
+            };
             cmd_new(&engine, &name, parent.as_deref(), &details, json)
         }
+        Commands::Done {
+            name,
+            message,
+            failed,
+            working,
+        } => cmd_done(&engine, &cwd, name.as_deref(), message, failed, working),
+        Commands::Wait {
+            names,
+            timeout,
+            json,
+        } => cmd_wait(engine, &names, timeout, json),
         Commands::Checkout { name } => cmd_checkout(engine, &name),
         Commands::Path { name } => cmd_path(&engine, &name),
         Commands::Touch { name } => cmd_touch(&engine, &name),
@@ -97,8 +116,9 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
             workspaces,
             out,
             dry_run,
+            force,
             json,
-        } => cmd_merge(&engine, &workspaces, out.as_deref(), dry_run, json),
+        } => cmd_merge(&engine, &workspaces, out.as_deref(), dry_run, force, json),
         Commands::Drop { name } => cmd_drop(&engine, &name),
         Commands::Undo => cmd_undo(&engine),
     }
@@ -186,6 +206,135 @@ fn cmd_new(
     println!("{} created workspace '{}' ({})", "✓".green(), name, lineage);
     println!("  path: {}", ws.path);
     Ok(())
+}
+
+fn cmd_done(
+    engine: &Engine,
+    cwd: &Path,
+    name: Option<&str>,
+    message: Option<String>,
+    failed: bool,
+    working: bool,
+) -> Result<()> {
+    let ws = match name {
+        Some(name) => engine.find(name)?,
+        None => engine.find_by_path(cwd)?,
+    };
+    let (state, summary) = match (working, message) {
+        (true, _) => (TaskState::Working, None),
+        (false, Some(text)) if failed => (TaskState::Failed, Some(text)),
+        (false, Some(text)) => (TaskState::Done, Some(text)),
+        (false, None) => anyhow::bail!("say what was done with -m <summary>"),
+    };
+    let ws = engine.set_state(&ws, Some(state), summary.clone())?;
+    match summary {
+        _ if working => println!("{} '{}' is working again", "✓".green(), ws.name),
+        Some(text) => println!(
+            "{} '{}' is {}: {text}",
+            "✓".green(),
+            ws.name,
+            state.as_str()
+        ),
+        None => {}
+    }
+    Ok(())
+}
+
+/// Wait until the watched workspaces are done, failed, merged or gone.
+///
+/// Holds no database between polls, so other commands run meanwhile.
+fn cmd_wait(engine: Engine, names: &[String], timeout: Option<Duration>, json: bool) -> Result<()> {
+    let root = engine.root().to_path_buf();
+    let watched: Vec<(Uuid, String)> = if names.is_empty() {
+        let found: Vec<_> = engine
+            .list()?
+            .into_iter()
+            .filter(|w| w.status == WorkspaceStatus::Active && w.state.is_some())
+            .map(|w| (w.id, w.name))
+            .collect();
+        if found.is_empty() {
+            anyhow::bail!(
+                "no workspace has a task state; start one with `shadow new <name> --task`"
+            );
+        }
+        found
+    } else {
+        let mut found = Vec::new();
+        for name in names {
+            // A workspace merged before the wait started has finished too.
+            let ws = match engine.find(name) {
+                Ok(ws) => ws,
+                Err(e) => engine
+                    .list()?
+                    .into_iter()
+                    .filter(|w| w.name == *name && w.status == WorkspaceStatus::Merged)
+                    .max_by_key(|w| w.created_at)
+                    .ok_or(e)?,
+            };
+            found.push((ws.id, ws.name));
+        }
+        found
+    };
+    drop(engine);
+
+    let start = Instant::now();
+    loop {
+        // Opened only for each poll: a waiting command must not lock out the others.
+        let all = Engine::open(&root)?.list()?;
+        let mut finished = Vec::new();
+        let mut pending = Vec::new();
+        for (id, name) in &watched {
+            let state = match all.iter().find(|w| w.id == *id) {
+                None => Some(("gone", None)),
+                Some(ws) if ws.status == WorkspaceStatus::Merged => Some(("merged", None)),
+                Some(ws) if !Path::new(&ws.path).exists() => Some(("gone", None)),
+                Some(ws) => match ws.state {
+                    Some(TaskState::Done) => Some(("done", ws.summary.clone())),
+                    Some(TaskState::Failed) => Some(("failed", ws.summary.clone())),
+                    _ => None,
+                },
+            };
+            match state {
+                Some((state, summary)) => {
+                    let changed = all.iter().find(|w| w.id == *id).and_then(changed_files);
+                    finished.push(json!({"name": name, "state": state, "summary": summary, "changed_files": changed}));
+                }
+                None => pending.push(name.clone()),
+            }
+        }
+        if !finished.is_empty() {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&finished)?);
+            } else {
+                for f in &finished {
+                    let summary = f["summary"]
+                        .as_str()
+                        .map(|s| format!(" — {s}"))
+                        .unwrap_or_default();
+                    println!(
+                        "{}: {}{summary}",
+                        f["name"].as_str().unwrap_or_default(),
+                        f["state"].as_str().unwrap_or_default()
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if timeout.is_some_and(|t| start.elapsed() >= t) {
+            eprintln!("still working: {}", pending.join(", "));
+            std::process::exit(124);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Names a workspace's task state after the name in `status`, e.g. ` done: summary`.
+fn state_note(ws: &Workspace) -> String {
+    match (ws.state, &ws.summary) {
+        (None, _) => String::new(),
+        (Some(s), Some(text)) => format!(" {}: {}", s.as_str(), shorten(text, 60)),
+        (Some(s), None) => format!(" {}", s.as_str()),
+    }
 }
 
 fn cmd_checkout(engine: Engine, name: &str) -> Result<()> {
@@ -294,6 +443,9 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
                     "created_at": ws.created_at,
                     "owner": ws.owner,
                     "description": ws.description,
+                    "state": ws.state.map(TaskState::as_str),
+                    "summary": ws.summary,
+                    "state_at": ws.state_at,
                 })
             })
             .collect();
@@ -331,7 +483,7 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
         };
         println!(
             "{:<16} {:<12} {:<10} {:<10} {}",
-            label(ws),
+            format!("{}{}", label(ws), state_note(ws)),
             status,
             humanize_age(ws.created_at),
             delta,
@@ -617,8 +769,16 @@ fn cmd_merge(
     workspaces: &[String],
     out: Option<&str>,
     dry_run: bool,
+    force: bool,
     json: bool,
 ) -> Result<()> {
+    if !dry_run && !force {
+        for name in workspaces {
+            if engine.find(name)?.state == Some(TaskState::Working) {
+                anyhow::bail!("'{name}' is still working; wait for `shadow done`, or use --force");
+            }
+        }
+    }
     let report = match (workspaces.len(), out) {
         (1, None) => crate::merger::conflicts::promote(engine, &workspaces[0], dry_run)?,
         (2, Some(out)) => {

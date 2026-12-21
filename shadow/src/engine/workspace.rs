@@ -13,7 +13,9 @@ use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{self, FileEntry, Manifest};
 use crate::merger::merger;
 use crate::storage::db::Db;
-use crate::storage::models::{Commit, Details, OperationLog, Undo, Workspace, WorkspaceStatus};
+use crate::storage::models::{
+    Commit, Details, OperationLog, TaskState, Undo, Workspace, WorkspaceStatus,
+};
 use crate::utils::fs::canonicalize;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -272,19 +274,7 @@ impl Engine {
             ("owner", &details.owner),
             ("description", &details.description),
         ] {
-            // Invisible and direction-changing characters could make `status` lie.
-            let hidden = |c: char| {
-                c.is_control()
-                    || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
-                        | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
-            };
-            if let Some(text) = text
-                && (text.trim().is_empty()
-                    || text.chars().count() > 200
-                    || text.chars().any(hidden))
-            {
-                anyhow::bail!("{what} must be one line of at most 200 visible characters");
-            }
+            text.as_deref().map_or(Ok(()), |t| check_line(what, t))?;
         }
         self.check_new_name(name)?;
 
@@ -322,6 +312,9 @@ impl Engine {
             status: WorkspaceStatus::Active,
             owner: details.owner.clone(),
             description: details.description.clone(),
+            state: details.state,
+            summary: None,
+            state_at: details.state.map(|_| Utc::now()),
         };
         self.db.put_workspace(&ws)?;
         let _ = fs::remove_file(&marker);
@@ -379,6 +372,24 @@ impl Engine {
             .filter(|w| w.name == name && w.status == WorkspaceStatus::Active)
             .max_by_key(|w| w.created_at)
             .ok_or_else(|| anyhow::anyhow!("workspace '{name}' not found"))
+    }
+
+    /// Record what the agent in `ws` reports. `None` clears the state.
+    pub fn set_state(
+        &self,
+        ws: &Workspace,
+        state: Option<TaskState>,
+        summary: Option<String>,
+    ) -> Result<Workspace> {
+        if let Some(text) = &summary {
+            check_line("summary", text)?;
+        }
+        let mut ws = self.locate(ws.clone());
+        ws.state = state;
+        ws.summary = summary;
+        ws.state_at = Some(Utc::now());
+        self.db.put_workspace(&ws)?;
+        Ok(ws)
     }
 
     pub fn touch(&self, name: &str) -> Result<()> {
@@ -1010,6 +1021,20 @@ fn move_entries(from: &Path, to: &Path) {
     for entry in entries.flatten() {
         let _ = fs::rename(entry.path(), to.join(entry.file_name()));
     }
+}
+
+/// Owner, description and summary are one line of visible text.
+pub fn check_line(what: &str, text: &str) -> Result<()> {
+    // Invisible and direction-changing characters could make `status` lie.
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+    };
+    if text.trim().is_empty() || text.chars().count() > 200 || text.chars().any(hidden) {
+        anyhow::bail!("{what} must be one line of at most 200 visible characters");
+    }
+    Ok(())
 }
 
 /// Workspace names become directory names and DB keys, so a name like

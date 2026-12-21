@@ -18,6 +18,25 @@ pub enum WorkspaceStatus {
     Merged,
 }
 
+/// What an agent reports about its task in a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskState {
+    Working,
+    Done,
+    Failed,
+}
+
+impl TaskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// A CoW workspace tracked by the engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Workspace {
@@ -33,6 +52,12 @@ pub struct Workspace {
     pub owner: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub state: Option<TaskState>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub state_at: Option<DateTime<Utc>>,
 }
 
 /// Who a workspace is for and what it is for, given when it is created.
@@ -40,6 +65,7 @@ pub struct Workspace {
 pub struct Details {
     pub owner: Option<String>,
     pub description: Option<String>,
+    pub state: Option<TaskState>,
 }
 
 /// A lightweight internal checkpoint within a workspace timeline.
@@ -91,4 +117,17 @@ pub enum Undo {
     Commit(Commit),
     /// Holds the checkpoint taken just before restoring.
     Restore(Commit),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_from_before_task_states_still_load() {
+        let old = r#"{"id":"00000000-0000-0000-0000-000000000001","name":"dev","parent_id":null,
+            "path":"/p","created_at":"2026-01-01T00:00:00Z","status":"Active"}"#;
+        let ws: Workspace = serde_json::from_str(old).unwrap();
+        assert_eq!((ws.state, ws.summary, ws.state_at), (None, None, None));
+    }
 }

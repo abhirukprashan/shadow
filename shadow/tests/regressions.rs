@@ -1849,3 +1849,250 @@ fn shadowignore_keeps_ignored_files_out_of_diff_and_merge() {
     assert_eq!(read(proj.path().join("x.log")), "project log\n");
     assert!(!proj.path().join("y.log").exists());
 }
+
+#[test]
+fn task_states_round_trip_through_status_json() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let state = |proj: &Path| {
+        let out = shadow(proj, &["status", "--json"]).output().unwrap();
+        let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        rows[0].clone()
+    };
+    assert_eq!(state(proj.path())["state"], "working");
+    assert!(state(proj.path())["state_at"].is_string());
+
+    assert!(
+        shadow(proj.path(), &["done", "dev", "-m", "wrote the fix"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let row = state(proj.path());
+    assert_eq!(
+        (row["state"].as_str(), row["summary"].as_str()),
+        (Some("done"), Some("wrote the fix"))
+    );
+
+    assert!(
+        shadow(
+            proj.path(),
+            &["done", "dev", "-m", "tests broke", "--failed"]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert_eq!(state(proj.path())["state"], "failed");
+
+    assert!(
+        shadow(proj.path(), &["done", "dev", "--working"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let row = state(proj.path());
+    assert_eq!(
+        (row["state"].as_str(), row["summary"].is_null()),
+        (Some("working"), true)
+    );
+
+    // Without --task a workspace has no state at all.
+    assert!(
+        shadow(proj.path(), &["new", "plain"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(proj.path(), &["status", "--json"]).output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let plain = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "plain")
+        .unwrap();
+    assert!(plain["state"].is_null());
+}
+
+#[test]
+fn done_without_a_name_uses_the_workspace_you_are_in() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = shadow(proj.path(), &["path", "dev"]).output().unwrap();
+    let path = String::from_utf8_lossy(&path.stdout).trim().to_string();
+
+    let out = Command::new(BIN)
+        .current_dir(&path)
+        .args(["done", "-m", "from inside"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = shadow(proj.path(), &["status", "--json"]).output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows[0]["state"], "done");
+    assert_eq!(rows[0]["summary"], "from inside");
+}
+
+#[test]
+fn merge_refuses_a_working_task_until_done_or_forced() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws = Engine::open(proj.path()).unwrap().find("dev").unwrap();
+    fs::write(file(&ws, "new.txt"), "work\n").unwrap();
+
+    let out = shadow(proj.path(), &["merge", "dev"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("still working"));
+    assert!(
+        shadow(proj.path(), &["merge", "dev", "--dry-run"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!proj.path().join("new.txt").exists());
+
+    assert!(
+        shadow(proj.path(), &["merge", "dev", "--force"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(proj.path().join("new.txt")), "work\n");
+}
+
+#[test]
+fn wait_returns_when_another_process_marks_done() {
+    let proj = project(&[("a.txt", "a\n")]);
+    for name in ["a", "b"] {
+        assert!(
+            shadow(proj.path(), &["new", name, "--task"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut child = shadow(
+        proj.path(),
+        &["wait", "a", "b", "--timeout", "30s", "--json"],
+    )
+    .stdout(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(
+        shadow(proj.path(), &["done", "b", "-m", "x"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "wait did not return"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(status.success());
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut text).unwrap();
+    let rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(rows[0]["name"], "b");
+    assert_eq!(rows[0]["state"], "done");
+}
+
+#[test]
+fn wait_reports_a_workspace_merged_before_it_started() {
+    let proj = project(&[("f.txt", "f\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(proj.path(), &["merge", "dev", "--force"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(proj.path(), &["wait", "dev", "--timeout", "5s", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("merged"));
+}
+
+#[test]
+fn wait_times_out_with_status_124() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "a", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(proj.path(), &["wait", "a", "--timeout", "1s"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("still working: a"));
+    assert!(
+        !shadow(proj.path(), &["wait", "missing"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn wait_does_not_block_other_commands() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "a", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = shadow(proj.path(), &["wait", "a", "--timeout", "30s"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    let start = std::time::Instant::now();
+    let out = shadow(proj.path(), &["status"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+
+    assert!(
+        shadow(proj.path(), &["done", "a", "-m", "x"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(child.wait().unwrap().success());
+}

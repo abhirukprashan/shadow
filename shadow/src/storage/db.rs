@@ -289,6 +289,9 @@ mod tests {
             status: WorkspaceStatus::Active,
             owner: None,
             description: None,
+            state: None,
+            summary: None,
+            state_at: None,
         }
     }
 
