@@ -1376,3 +1376,16 @@ fn status_json_applies_the_same_merged_limit_as_the_table() {
     let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rows.as_array().unwrap().len(), 5);
 }
+
+#[test]
+fn restore_refuses_while_the_workspace_is_in_use() {
+    let proj = project(&[("f.txt", "v1")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    let first = engine.commit(Path::new(&ws.path), "one").unwrap();
+    let busy = engine.hold(&ws).unwrap();
+
+    assert!(engine.restore(&first.id.to_string()).is_err());
+    drop(busy);
+    assert!(engine.restore(&first.id.to_string()).is_ok());
+}

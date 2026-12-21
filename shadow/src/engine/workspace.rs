@@ -487,6 +487,7 @@ impl Engine {
             .into_iter()
             .find(|w| w.id == commit.workspace_id && w.status == WorkspaceStatus::Active)
             .with_context(|| format!("the workspace of checkpoint {short} no longer exists"))?;
+        self.check_idle(&ws)?;
         let dir = Self::checkpoint_dir(&ws, commit.id);
         let raw = fs::read(dir.join("manifest.json")).with_context(|| {
             format!("checkpoint {short} has no saved files (made by an older version?)")
