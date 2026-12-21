@@ -1266,3 +1266,25 @@ fn restored_file_gets_a_recent_modified_time() {
         .unwrap();
     assert!(age < std::time::Duration::from_secs(600), "{age:?}");
 }
+
+#[test]
+fn undo_finds_the_newest_work_even_after_the_clock_went_back() {
+    use shadow::storage::models::OperationLog;
+    let proj = project(&[]);
+    let engine = Engine::open(proj.path()).unwrap();
+    engine
+        .db()
+        .put_operation(&OperationLog {
+            id: uuid::Uuid::new_v4(),
+            operation: "future".into(),
+            timestamp: chrono::Utc::now() + chrono::Duration::hours(1),
+            details: None,
+            undo: None,
+        })
+        .unwrap();
+    engine.create("work", None).unwrap();
+    engine.drop("work").unwrap();
+
+    engine.undo().unwrap();
+    assert!(engine.find("work").is_ok());
+}

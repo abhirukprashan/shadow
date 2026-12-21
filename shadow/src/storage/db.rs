@@ -214,8 +214,31 @@ impl Db {
         Ok(out)
     }
 
+    /// Store `op`, stamped after every stored operation so order survives a clock moving back.
     pub fn put_operation(&self, op: &OperationLog) -> Result<()> {
-        self.put(OPS, op.id, op)
+        self.with_retry(|db| {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(OPS)?;
+                let newest = table
+                    .iter()?
+                    .filter_map(|r| {
+                        let (_, v) = r.ok()?;
+                        serde_json::from_slice::<OperationLog>(v.value()).ok()
+                    })
+                    .map(|o| o.timestamp)
+                    .max();
+                let mut stamped = op.clone();
+                if let Some(newest) = newest {
+                    stamped.timestamp = stamped
+                        .timestamp
+                        .max(newest + chrono::Duration::milliseconds(1));
+                }
+                let value = serde_json::to_vec(&stamped).expect("operations always serialize");
+                table.insert(op.id.to_string().as_str(), value.as_slice())?;
+            }
+            Ok(txn.commit()?)
+        })
     }
 
     /// Forget an operation that was recorded ahead of time but did not happen.
