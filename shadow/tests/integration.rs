@@ -457,6 +457,24 @@ fn a_failing_create_step_leaves_no_workspace_behind() {
 }
 
 #[test]
+fn an_lf_edit_of_a_crlf_project_file_keeps_crlf() {
+    let proj = project(&[("doc.txt", "one\r\ntwo\r\nthree\r\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(
+        Path::new(&ws.path).join("doc.txt"),
+        "one\ntwo changed\nthree\n",
+    )
+    .unwrap();
+
+    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert_eq!(
+        fs::read_to_string(proj.path().join("doc.txt")).unwrap(),
+        "one\r\ntwo changed\r\nthree\r\n"
+    );
+}
+
+#[test]
 fn integration_combines_two_edits_of_a_file_the_root_did_not_change() {
     let text = "1\n2\n3\n4\n5\n6\n7\n8\n";
     let proj = project(&[("f.txt", text)]);

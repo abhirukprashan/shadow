@@ -230,6 +230,34 @@ fn crlf(text: &str) -> Option<bool> {
     (crlf == 0 || crlf == lf).then_some(crlf > 0)
 }
 
+/// `ours` in the line endings of `theirs`, when only the workspace changed a text file's CRLF style.
+fn restyle(ours: &[u8], base: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    let (o, b, t) = (
+        diff3::as_text(ours)?,
+        diff3::as_text(base)?,
+        diff3::as_text(theirs)?,
+    );
+    let (tb, ob) = (crlf(t)?, crlf(o)?);
+    (crlf(b)? == tb && ob != tb).then(|| {
+        let lf = o.replace("\r\n", "\n");
+        if tb { lf.replace('\n', "\r\n") } else { lf }.into_bytes()
+    })
+}
+
+/// [`restyle`] for files on disk, skipping files of 8 MB or more.
+fn restyle_files(ours: &Path, base: &Path, theirs: &Path) -> Option<Vec<u8>> {
+    const MAX: u64 = 8 << 20;
+    let small = |p: &Path| fs::metadata(p).is_ok_and(|md| md.len() < MAX);
+    if !(small(ours) && small(base) && small(theirs)) {
+        return None;
+    }
+    restyle(
+        &fs::read(ours).ok()?,
+        &fs::read(base).ok()?,
+        &fs::read(theirs).ok()?,
+    )
+}
+
 fn as_lf(text: &str, unify: bool) -> Cow<'_, str> {
     match unify {
         true => Cow::Owned(text.replace("\r\n", "\n")),
@@ -261,10 +289,17 @@ fn merge_path(
 
     if let Some(choice) = pick(&base, &ours, &theirs) {
         return match choice {
-            Some(b) => Decision::Write(
-                path.to_string(),
-                Content::Bytes(with_mode(b.kind, b.bytes.clone())),
-            ),
+            Some(b) => {
+                // Only the workspace changed it: keep the project's line endings.
+                let restyled = match (&base, &ours, &theirs) {
+                    (Some(bs), Some(o), Some(t)) if bs.bytes == t.bytes => {
+                        restyle(&o.bytes, &bs.bytes, &t.bytes)
+                    }
+                    _ => None,
+                };
+                let bytes = restyled.unwrap_or_else(|| b.bytes.clone());
+                Decision::Write(path.to_string(), Content::Bytes(with_mode(b.kind, bytes)))
+            }
             None => Decision::Delete(path.to_string()),
         };
     }
@@ -410,10 +445,26 @@ fn merge_onto(
                         let mode = snapshot::mode(root, &path)?
                             .or(snapshot::mode(ours_dir, &path)?)
                             .unwrap_or(0o644);
-                        let content = Content::File {
-                            source: ours_dir.join(&path),
-                            entry: oe.clone(),
-                            mode: merged_mode(oe.kind, mode),
+                        let mode = merged_mode(oe.kind, mode);
+                        let restyled = match be {
+                            Some(_) if identity(te.as_ref()) == identity(be) => restyle_files(
+                                &ours_dir.join(&path),
+                                &base_dir.join(&path),
+                                &root.join(&path),
+                            ),
+                            _ => None,
+                        };
+                        let content = match restyled {
+                            Some(bytes) => Content::Bytes(Blob {
+                                kind: oe.kind,
+                                bytes,
+                                mode,
+                            }),
+                            None => Content::File {
+                                source: ours_dir.join(&path),
+                                entry: oe.clone(),
+                                mode,
+                            },
                         };
                         Decision::Write(path.clone(), content)
                     }
