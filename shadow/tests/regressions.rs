@@ -191,7 +191,10 @@ fn wiping_staging_does_not_count_as_resolving() {
     let (proj, engine, _) = conflicted();
     fs::remove_dir_all(engine.staging_dir("dev")).unwrap();
     assert_eq!(
-        conflicts::promote(&engine, "dev", false).unwrap().conflicts.len(),
+        conflicts::promote(&engine, "dev", false)
+            .unwrap()
+            .conflicts
+            .len(),
         2
     );
     assert_eq!(read(proj.path().join("f.txt")), "theirs\n");
@@ -953,7 +956,10 @@ fn a_merge_that_fails_or_is_killed_half_way_can_be_undone() {
         for name in ["a.txt", "b.txt"] {
             fs::write(file(&ws, name), "ws\n").unwrap();
         }
-        assert!(conflicts::promote(&engine, "dev", false).unwrap().clean, "{step}");
+        assert!(
+            conflicts::promote(&engine, "dev", false).unwrap().clean,
+            "{step}"
+        );
         let op = engine.db().operations().unwrap().pop().unwrap().id;
         let aside = proj.path().join(format!(".shadow/undo/{op}/workspace"));
         match step {
@@ -1469,7 +1475,10 @@ fn link_through_a_folder_that_is_a_link_outside_is_refused_at_merge() {
     fs::create_dir(file(&ws, "a")).unwrap();
     std::os::unix::fs::symlink("a/../x", file(&ws, "l")).unwrap();
 
-    let err = format!("{:#}", conflicts::promote(&engine, "dev", false).unwrap_err());
+    let err = format!(
+        "{:#}",
+        conflicts::promote(&engine, "dev", false).unwrap_err()
+    );
     assert!(err.contains("would lead out of"), "{err}");
     assert!(proj.path().join("l").symlink_metadata().is_err());
 }
@@ -1528,7 +1537,10 @@ fn merge_dry_run_lists_the_change_and_changes_nothing() {
         .unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("+ b.txt") && text.contains("nothing was changed"), "{text}");
+    assert!(
+        text.contains("+ b.txt") && text.contains("nothing was changed"),
+        "{text}"
+    );
     let status = shadow(proj.path(), &["status"]).output().unwrap();
     assert!(String::from_utf8_lossy(&status.stdout).contains("dev"));
 }
@@ -1590,3 +1602,94 @@ fn merge_dry_run_checks_the_output_name() {
     );
 }
 
+#[test]
+fn exec_timeout_stops_a_stuck_command() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let stuck: &[&str] = if cfg!(windows) {
+        &["ping", "-n", "30", "127.0.0.1"]
+    } else {
+        &["sleep", "30"]
+    };
+    let mut args = vec!["exec", "dev", "--timeout", "1s", "--"];
+    args.extend_from_slice(stuck);
+    let started = std::time::Instant::now();
+    let out = shadow(proj.path(), &args).output().unwrap();
+    assert_eq!(out.status.code(), Some(124));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("was stopped"));
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_timeout_stops_what_the_command_started() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let started = std::time::Instant::now();
+    // The child of sh keeps the output pipe open, so this waits for it too.
+    let out = shadow(
+        proj.path(),
+        &[
+            "exec",
+            "dev",
+            "--timeout",
+            "1s",
+            "--",
+            "sh",
+            "-c",
+            "sleep 30 & sleep 30",
+        ],
+    )
+    .stdin(std::process::Stdio::null())
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(124));
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn exec_timeout_lets_a_quick_command_finish() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(
+        proj.path(),
+        &["exec", "dev", "--timeout", "1m", "--", BIN, "--version"],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success());
+}
+
+#[test]
+fn exec_timeout_rejects_a_bad_duration() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(
+        proj.path(),
+        &["exec", "dev", "--timeout", "5x", "--", BIN, "--version"],
+    )
+    .output()
+    .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("5x"));
+}

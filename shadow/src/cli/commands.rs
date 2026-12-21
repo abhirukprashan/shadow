@@ -80,7 +80,7 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
         Commands::Touch { name } => cmd_touch(&engine, &name),
         Commands::Status { json } => cmd_status(engine, json),
         Commands::Diff { name, json } => cmd_diff(engine, &name, json),
-        Commands::Exec { name, cmd } => cmd_exec(engine, &name, cmd),
+        Commands::Exec { name, timeout, cmd } => cmd_exec(engine, &name, timeout, cmd),
         Commands::Commit { message } => cmd_commit(&engine, &cwd, &message),
         Commands::Log { json } => cmd_log(&engine, json),
         Commands::Restore { checkpoint } => cmd_restore(&engine, &checkpoint),
@@ -398,7 +398,12 @@ fn cmd_diff(engine: Engine, name: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_exec(engine: Engine, name: &str, cmd: Vec<String>) -> Result<()> {
+fn cmd_exec(
+    engine: Engine,
+    name: &str,
+    timeout: Option<std::time::Duration>,
+    cmd: Vec<String>,
+) -> Result<()> {
     if cmd.is_empty() {
         anyhow::bail!("no command specified; usage: shadow exec <name> -- <cmd...>");
     }
@@ -445,13 +450,66 @@ fn cmd_exec(engine: Engine, name: &str, cmd: Vec<String>) -> Result<()> {
     let _guard = Heartbeat::new(ws_path).start_refresher();
 
     ignore_ctrl_c();
-    let status = command
-        .status()
-        .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
+    let status = match timeout {
+        None => command.status(),
+        Some(limit) => run_with_timeout(&mut command, limit, &cmd[0]),
+    }
+    .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
     if !status.success() {
         std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
+}
+
+/// Run `command`; past `limit`, stop its whole process tree and exit 124 like `timeout(1)`.
+fn run_with_timeout(
+    command: &mut std::process::Command,
+    limit: std::time::Duration,
+    program: &str,
+) -> std::io::Result<std::process::ExitStatus> {
+    // Its own group lets the kill reach its children, but takes it out of reach of
+    // Ctrl-C, so only when nobody is at the terminal.
+    // shortcut: at a terminal only the command itself is stopped, not what it started.
+    let group = cfg!(unix) && !std::io::stdin().is_terminal();
+    #[cfg(unix)]
+    if group {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
+    let start = std::time::Instant::now();
+    while start.elapsed() < limit {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+    let pid = child.id().to_string();
+    let mut killer = if cfg!(windows) {
+        let mut k = std::process::Command::new("taskkill");
+        k.args(["/T", "/F", "/PID", &pid]);
+        k
+    } else {
+        let mut k = std::process::Command::new("kill");
+        match group {
+            true => k.args(["-KILL", "--", &format!("-{pid}")]),
+            false => k.args(["-KILL", &pid]),
+        };
+        k
+    };
+    let _ = killer
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    child.wait()?;
+    eprintln!(
+        "'{program}' did not finish within {}s and was stopped",
+        limit.as_secs()
+    );
+    std::process::exit(124);
 }
 
 fn cmd_commit(engine: &Engine, cwd: &std::path::Path, message: &str) -> Result<()> {
@@ -525,7 +583,13 @@ fn cmd_merge(
         (1, None) => crate::merger::conflicts::promote(engine, &workspaces[0], dry_run)?,
         (2, Some(out)) => {
             warn_if_large(engine);
-            crate::merger::conflicts::integrate(engine, &workspaces[0], &workspaces[1], out, dry_run)?
+            crate::merger::conflicts::integrate(
+                engine,
+                &workspaces[0],
+                &workspaces[1],
+                out,
+                dry_run,
+            )?
         }
         (1, Some(_)) => anyhow::bail!("--out requires two source workspaces"),
         (2, None) => anyhow::bail!("integration merge requires --out <new-workspace>"),
@@ -560,7 +624,10 @@ fn cmd_merge(
         if report.clean {
             return Ok(());
         }
-        anyhow::bail!("{verb} would conflict in {} file(s)", report.conflicts.len());
+        anyhow::bail!(
+            "{verb} would conflict in {} file(s)",
+            report.conflicts.len()
+        );
     }
     if report.clean {
         if json {

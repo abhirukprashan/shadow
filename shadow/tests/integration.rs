@@ -580,7 +580,10 @@ fn marker_text_already_in_the_file_does_not_block_resolving() {
     // Half done: our own marker line is still there.
     fs::write(&staged, "<<<<<<< dev\nstill here\n").unwrap();
     assert_eq!(
-        conflicts::promote(&engine, "dev", false).unwrap().conflicts.len(),
+        conflicts::promote(&engine, "dev", false)
+            .unwrap()
+            .conflicts
+            .len(),
         1
     );
 

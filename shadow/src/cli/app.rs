@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Abhiruk Perera
 
+use std::time::Duration;
+
 use clap::{Parser, Subcommand};
+
+/// A duration such as `90`, `30s`, `5m` or `2h`; a bare number is seconds.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let bad = || format!("'{text}' is not a duration like 30s, 5m or 2h");
+    let (digits, unit) = match text.chars().last() {
+        Some('s') => (&text[..text.len() - 1], 1),
+        Some('m') => (&text[..text.len() - 1], 60),
+        Some('h') => (&text[..text.len() - 1], 3600),
+        _ => (text, 1),
+    };
+    let n: u64 = digits.parse().map_err(|_| bad())?;
+    match n.checked_mul(unit) {
+        Some(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
+        _ => Err(bad()),
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -55,6 +73,9 @@ pub enum Commands {
     /// Run a command in a workspace: `shadow exec <name> -- <command>`.
     Exec {
         name: String,
+        /// Stop the command after this long: a number with s, m or h (e.g. 90, 5m).
+        #[arg(long, value_parser = parse_duration)]
+        timeout: Option<Duration>,
         #[arg(last = true)]
         cmd: Vec<String>,
     },
@@ -92,4 +113,20 @@ pub enum Commands {
     Drop { name: String },
     /// Roll back the latest new, commit, restore, merge or drop.
     Undo,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_take_an_optional_unit() {
+        assert_eq!(parse_duration("90"), Ok(Duration::from_secs(90)));
+        assert_eq!(parse_duration("30s"), Ok(Duration::from_secs(30)));
+        assert_eq!(parse_duration("5m"), Ok(Duration::from_secs(300)));
+        assert_eq!(parse_duration("2h"), Ok(Duration::from_secs(7200)));
+        for bad in ["5x", "", "s", "0", "-1", "1.5m"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+    }
 }
