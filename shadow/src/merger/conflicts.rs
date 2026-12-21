@@ -244,18 +244,19 @@ fn restyle(ours: &[u8], base: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// [`restyle`] for files on disk, skipping files of 8 MB or more.
-fn restyle_files(ours: &Path, base: &Path, theirs: &Path) -> Option<Vec<u8>> {
+/// [`restyle`] for files on disk, skipping files of 8 MB or more. `ours` must
+/// still hash to `hash`: a file swapped for a link must not pull in another file.
+fn restyle_files(ours: &Path, hash: &str, base: &Path, theirs: &Path) -> Option<Vec<u8>> {
     const MAX: u64 = 8 << 20;
     let small = |p: &Path| fs::metadata(p).is_ok_and(|md| md.len() < MAX);
     if !(small(ours) && small(base) && small(theirs)) {
         return None;
     }
-    restyle(
-        &fs::read(ours).ok()?,
-        &fs::read(base).ok()?,
-        &fs::read(theirs).ok()?,
-    )
+    let ours = fs::read(ours).ok()?;
+    if sha256(&ours) != hash {
+        return None;
+    }
+    restyle(&ours, &fs::read(base).ok()?, &fs::read(theirs).ok()?)
 }
 
 fn as_lf(text: &str, unify: bool) -> Cow<'_, str> {
@@ -459,6 +460,7 @@ fn merge_onto(
                         let restyled = match be {
                             Some(_) if identity(te.as_ref()) == identity(be) => restyle_files(
                                 &ours_dir.join(&path),
+                                &oe.hash,
                                 &base_dir.join(&path),
                                 &root.join(&path),
                             ),
@@ -612,20 +614,17 @@ fn finalize(
         .filter(|(_, d)| matches!(d, Decision::Write(..)))
         .map(|(p, _)| p.as_str())
         .collect();
-    let clashes: Vec<&str> = writes
+    let written: std::collections::BTreeSet<&str> = writes.iter().copied().collect();
+    let clashes: std::collections::BTreeSet<&str> = writes
         .iter()
-        .copied()
-        .filter(|p| {
-            writes
-                .iter()
-                .any(|q| q.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
-        })
+        .flat_map(|q| Path::new(q).ancestors().skip(1))
+        .filter_map(|a| a.to_str().filter(|a| written.contains(a)))
         .collect();
 
     let mut conflicts: Vec<FileConflict> = Vec::new();
     for d in decisions.values() {
         if let Decision::Write(path, _) = d
-            && clashes.contains(&path.as_str())
+            && clashes.contains(path.as_str())
         {
             let mut hunks = binary_hunks();
             hunks[0].ours_snippet = "<a file and a folder have the same name>".into();
