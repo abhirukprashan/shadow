@@ -47,6 +47,12 @@ pub enum Commands {
         /// Start from another workspace instead of the project.
         #[arg(long)]
         parent: Option<String>,
+        /// Who the workspace is for.
+        #[arg(long)]
+        owner: Option<String>,
+        /// What the workspace is for.
+        #[arg(short, long)]
+        description: Option<String>,
         #[arg(long)]
         json: bool,
     },

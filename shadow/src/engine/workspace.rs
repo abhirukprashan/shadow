@@ -13,7 +13,7 @@ use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{self, FileEntry, Manifest};
 use crate::merger::merger;
 use crate::storage::db::Db;
-use crate::storage::models::{Commit, OperationLog, Undo, Workspace, WorkspaceStatus};
+use crate::storage::models::{Commit, Details, OperationLog, Undo, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -239,7 +239,7 @@ impl Engine {
     /// is `None`) is materialised via reflinks *and hashed in the same walk*,
     /// so the baseline manifest costs no extra tree traversal.
     pub fn create(&self, name: &str, parent: Option<&str>) -> Result<Workspace> {
-        self.create_with(name, parent, |_| Ok(()))
+        self.create_with(name, parent, &Details::default(), |_| Ok(()))
     }
 
     /// Whether `name` can be given to a new workspace.
@@ -265,8 +265,27 @@ impl Engine {
         &self,
         name: &str,
         parent: Option<&str>,
+        details: &Details,
         extra: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Workspace> {
+        for (what, text) in [
+            ("owner", &details.owner),
+            ("description", &details.description),
+        ] {
+            // Invisible and direction-changing characters could make `status` lie.
+            let hidden = |c: char| {
+                c.is_control()
+                    || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+            };
+            if let Some(text) = text
+                && (text.trim().is_empty()
+                    || text.chars().count() > 200
+                    || text.chars().any(hidden))
+            {
+                anyhow::bail!("{what} must be one line of at most 200 visible characters");
+            }
+        }
         self.check_new_name(name)?;
 
         let (base_dir, parent_id) = match parent {
@@ -301,6 +320,8 @@ impl Engine {
             path: ws_path.to_string_lossy().to_string(),
             created_at: Utc::now(),
             status: WorkspaceStatus::Active,
+            owner: details.owner.clone(),
+            description: details.description.clone(),
         };
         self.db.put_workspace(&ws)?;
         let _ = fs::remove_file(&marker);

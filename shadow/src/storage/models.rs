@@ -29,6 +29,17 @@ pub struct Workspace {
     pub path: String,
     pub created_at: DateTime<Utc>,
     pub status: WorkspaceStatus,
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Who a workspace is for and what it is for, given when it is created.
+#[derive(Debug, Default, Clone)]
+pub struct Details {
+    pub owner: Option<String>,
+    pub description: Option<String>,
 }
 
 /// A lightweight internal checkpoint within a workspace timeline.

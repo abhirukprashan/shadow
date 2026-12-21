@@ -33,7 +33,7 @@ use crate::engine::snapshot::{self, Blob, FileEntry, Kind, sha256};
 use crate::engine::workspace::Engine;
 use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
 use crate::merger::merger;
-use crate::storage::models::{OperationLog, Undo, Workspace};
+use crate::storage::models::{Details, OperationLog, Undo, Workspace};
 use crate::utils::fs::hash_file;
 
 /// What a merge relied on, to be used up or re-checked when it is applied.
@@ -744,7 +744,7 @@ fn finalize(
             let out_name = output_workspace
                 .ok_or_else(|| anyhow::anyhow!("integration merge requires --out"))?;
             // Applied before the workspace is recorded, so a failure leaves no half-merged workspace.
-            let out = engine.create_with(out_name, None, |path| {
+            let out = engine.create_with(out_name, None, &Details::default(), |path| {
                 merger::apply(&staging, path, &write_paths, &delete_paths)
             })?;
             let merged = engine.workspace_manifest(&out)?;

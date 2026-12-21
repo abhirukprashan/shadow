@@ -287,6 +287,8 @@ mod tests {
             path: "/tmp/ws".into(),
             created_at: chrono::Utc::now(),
             status: WorkspaceStatus::Active,
+            owner: None,
+            description: None,
         }
     }
 

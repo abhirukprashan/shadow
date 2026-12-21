@@ -8,7 +8,7 @@ use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes};
 use crate::engine::workspace::{BASELINE_DIR, Engine};
 use crate::merger::diff3::{as_text, compare};
-use crate::storage::models::{Commit, Workspace, WorkspaceStatus};
+use crate::storage::models::{Commit, Details, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
 use anyhow::{Context, Result};
 use colored::*;
@@ -74,7 +74,16 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
 
     match cmd {
         Commands::Init { agents } => cmd_init(&engine, agents),
-        Commands::New { name, parent, json } => cmd_new(&engine, &name, parent.as_deref(), json),
+        Commands::New {
+            name,
+            parent,
+            owner,
+            description,
+            json,
+        } => {
+            let details = Details { owner, description };
+            cmd_new(&engine, &name, parent.as_deref(), &details, json)
+        }
         Commands::Checkout { name } => cmd_checkout(engine, &name),
         Commands::Path { name } => cmd_path(&engine, &name),
         Commands::Touch { name } => cmd_touch(&engine, &name),
@@ -157,13 +166,19 @@ fn cmd_init(engine: &Engine, agents: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_new(engine: &Engine, name: &str, parent: Option<&str>, json: bool) -> Result<()> {
+fn cmd_new(
+    engine: &Engine,
+    name: &str,
+    parent: Option<&str>,
+    details: &Details,
+    json: bool,
+) -> Result<()> {
     warn_if_large(engine);
-    let ws = engine.create(name, parent)?;
+    let ws = engine.create_with(name, parent, details, |_| Ok(()))?;
     if json {
         println!(
             "{}",
-            json!({"name": ws.name, "path": ws.path, "parent": parent})
+            json!({"name": ws.name, "path": ws.path, "parent": parent, "owner": ws.owner, "description": ws.description})
         );
         return Ok(());
     }
@@ -277,6 +292,8 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
                     "path": ws.path,
                     "parent": workspaces.iter().find(|w| Some(w.id) == ws.parent_id).map(|w| &w.name),
                     "created_at": ws.created_at,
+                    "owner": ws.owner,
+                    "description": ws.description,
                 })
             })
             .collect();
@@ -314,7 +331,7 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
         };
         println!(
             "{:<16} {:<12} {:<10} {:<10} {}",
-            ws.name,
+            label(ws),
             status,
             humanize_age(ws.created_at),
             delta,
@@ -325,6 +342,29 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
         println!("{hidden} older merged workspaces not shown");
     }
     Ok(())
+}
+
+/// The workspace name, with its owner and a short description after it.
+fn label(ws: &Workspace) -> String {
+    let about: Vec<String> = ws
+        .owner
+        .iter()
+        .map(|o| format!("owner: {o}"))
+        .chain(ws.description.iter().map(|d| shorten(d, 60)))
+        .collect();
+    if about.is_empty() {
+        ws.name.clone()
+    } else {
+        format!("{} [{}]", ws.name, about.join(", "))
+    }
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max - 3).collect();
+    format!("{head}...")
 }
 
 fn status_of(ws: &Workspace) -> &'static str {

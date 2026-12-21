@@ -441,7 +441,7 @@ fn integration_refuses_while_a_source_is_in_use() {
 fn a_failing_create_step_leaves_no_workspace_behind() {
     let proj = project(&[("a.txt", "a\n")]);
     let engine = Engine::open(proj.path()).unwrap();
-    let res = engine.create_with("half", None, |_| anyhow::bail!("boom"));
+    let res = engine.create_with("half", None, &Default::default(), |_| anyhow::bail!("boom"));
     assert!(res.is_err());
     assert!(engine.find("half").is_err());
     assert!(

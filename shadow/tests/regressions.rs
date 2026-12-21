@@ -1693,3 +1693,64 @@ fn exec_timeout_rejects_a_bad_duration() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("5x"));
 }
+
+#[test]
+fn workspace_owner_and_description_show_in_status_json() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let new = shadow(
+        proj.path(),
+        &["new", "dev", "--owner", "alice", "-d", "fix the login"],
+    )
+    .status()
+    .unwrap();
+    assert!(new.success());
+    assert!(
+        shadow(proj.path(), &["new", "plain"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let out = shadow(proj.path(), &["status", "--json"]).output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let find = |name: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let dev = find("dev");
+    assert_eq!(dev["owner"], "alice");
+    assert_eq!(dev["description"], "fix the login");
+    let plain = find("plain");
+    assert!(plain["owner"].is_null() && plain["description"].is_null());
+}
+
+#[test]
+fn workspace_owner_and_description_must_be_one_line_of_text() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let two_lines = shadow(proj.path(), &["new", "dev", "-d", "two\nlines"])
+        .output()
+        .unwrap();
+    assert!(!two_lines.status.success());
+    let empty = shadow(proj.path(), &["new", "dev", "--owner", ""])
+        .output()
+        .unwrap();
+    assert!(!empty.status.success());
+}
+
+#[test]
+fn workspace_record_without_owner_or_description_still_loads() {
+    let old = serde_json::json!({
+        "id": uuid::Uuid::new_v4(),
+        "name": "old",
+        "parent_id": null,
+        "path": "/x",
+        "created_at": "2026-01-01T00:00:00Z",
+        "status": "Active",
+    });
+    let ws: Workspace = serde_json::from_value(old).unwrap();
+    assert!(ws.owner.is_none() && ws.description.is_none());
+}
