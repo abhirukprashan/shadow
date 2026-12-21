@@ -27,9 +27,9 @@ ioctl_write_int!(ficlone, 0x94, 9);
 /// Sharing file contents is only implemented on Linux, so elsewhere every workspace is a full copy.
 pub fn is_problematic_fs(fs: &str) -> bool {
     !cfg!(target_os = "linux")
-        || matches!(
+        || !matches!(
             fs.to_ascii_lowercase().as_str(),
-            "ext4" | "ext3" | "ext2" | "ntfs" | "fat" | "fat32" | "vfat" | "exfat" | "tmpfs"
+            "btrfs" | "xfs" | "bcachefs" | "ocfs2"
         )
 }
 
@@ -125,7 +125,17 @@ mod tests {
     fn classifies_filesystems() {
         assert!(is_problematic_fs("ext4"));
         assert!(is_problematic_fs("NTFS"));
-        assert_eq!(is_problematic_fs("ReFS"), !cfg!(target_os = "linux"));
+        assert!(is_problematic_fs("ReFS"));
+        assert!(is_problematic_fs("overlay"));
+        assert!(is_problematic_fs("nfs"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_copy_on_write_filesystems_share_contents() {
+        for fs in ["btrfs", "XFS", "bcachefs", "ocfs2"] {
+            assert!(!is_problematic_fs(fs), "{fs}");
+        }
     }
 
     #[test]
