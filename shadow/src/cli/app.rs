@@ -82,6 +82,9 @@ pub enum Commands {
         workspaces: Vec<String>,
         #[arg(long)]
         out: Option<String>,
+        /// Show what the merge would do; change nothing.
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },

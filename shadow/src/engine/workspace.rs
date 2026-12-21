@@ -242,14 +242,8 @@ impl Engine {
         self.create_with(name, parent, |_| Ok(()))
     }
 
-    /// Like [`Engine::create`], but runs `extra` on the new folder after it is
-    /// filled and before the workspace is recorded. Its failure leaves nothing behind.
-    pub fn create_with(
-        &self,
-        name: &str,
-        parent: Option<&str>,
-        extra: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<Workspace> {
+    /// Whether `name` can be given to a new workspace.
+    pub fn check_new_name(&self, name: &str) -> Result<()> {
         validate_workspace_name(name)?;
         let taken = |w: &Workspace| match cfg!(windows) {
             true => w.name.eq_ignore_ascii_case(name),
@@ -262,6 +256,18 @@ impl Engine {
         {
             anyhow::bail!("workspace '{}' already exists", ws.name);
         }
+        Ok(())
+    }
+
+    /// Like [`Engine::create`], but runs `extra` on the new folder after it is
+    /// filled and before the workspace is recorded. Its failure leaves nothing behind.
+    pub fn create_with(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        extra: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Workspace> {
+        self.check_new_name(name)?;
 
         let (base_dir, parent_id) = match parent {
             Some(p) => {

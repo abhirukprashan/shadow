@@ -91,11 +91,11 @@ fn integration_keeps_root_edits_made_after_branching() {
     fs::write(proj.path().join("a.txt"), "1\n2\n3\n4\nROOT\n").unwrap();
 
     assert!(
-        conflicts::integrate(&engine, "alpha", "beta", "out")
+        conflicts::integrate(&engine, "alpha", "beta", "out", false)
             .unwrap()
             .clean
     );
-    assert!(conflicts::promote(&engine, "out").unwrap().clean);
+    assert!(conflicts::promote(&engine, "out", false).unwrap().clean);
     assert_eq!(read(proj.path().join("a.txt")), "ALPHA\n2\n3\n4\nROOT\n");
     assert_eq!(read(proj.path().join("b.txt")), "beta\n");
 }
@@ -114,7 +114,7 @@ fn integration_handles_workspaces_with_different_baselines() {
         fs::write(file(&new, "new.txt"), "new\n").unwrap();
 
         assert!(
-            conflicts::integrate(&engine, first, second, "out")
+            conflicts::integrate(&engine, first, second, "out", false)
                 .unwrap()
                 .clean
         );
@@ -136,7 +136,7 @@ fn conflicted() -> (tempfile::TempDir, Engine, Workspace) {
         fs::write(file(&ws, name), "ours\n").unwrap();
         fs::write(proj.path().join(name), "theirs\n").unwrap();
     }
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert_eq!(report.conflicts.len(), 2);
     (proj, engine, ws)
 }
@@ -151,7 +151,7 @@ fn resolved_staged_files_are_used_when_the_merge_is_retried() {
     let partial = format!("partial\n{}", read(staging.join("g.txt")));
     fs::write(staging.join("g.txt"), &partial).unwrap();
 
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert_eq!(report.conflicts.len(), 1);
     assert_eq!(report.conflicts[0].path, "g.txt");
     assert_eq!(
@@ -166,7 +166,7 @@ fn resolved_staged_files_are_used_when_the_merge_is_retried() {
     );
 
     fs::write(staging.join("g.txt"), "also resolved\n").unwrap();
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(read(proj.path().join("f.txt")), "resolved\n");
     assert_eq!(read(proj.path().join("g.txt")), "also resolved\n");
     assert!(!engine.conflicts_json_path("dev").exists());
@@ -180,7 +180,7 @@ fn stale_resolution_never_overwrites_newer_root_edits() {
     }
     fs::write(proj.path().join("f.txt"), "newer\n").unwrap();
 
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert_eq!(report.conflicts.len(), 1);
     assert_eq!(report.conflicts[0].path, "f.txt");
     assert_eq!(read(proj.path().join("f.txt")), "newer\n");
@@ -191,7 +191,7 @@ fn wiping_staging_does_not_count_as_resolving() {
     let (proj, engine, _) = conflicted();
     fs::remove_dir_all(engine.staging_dir("dev")).unwrap();
     assert_eq!(
-        conflicts::promote(&engine, "dev").unwrap().conflicts.len(),
+        conflicts::promote(&engine, "dev", false).unwrap().conflicts.len(),
         2
     );
     assert_eq!(read(proj.path().join("f.txt")), "theirs\n");
@@ -205,9 +205,9 @@ fn unrelated_merge_does_not_discard_a_resolution() {
     }
     let other = engine.create("other", None).unwrap();
     fs::write(file(&other, "h.txt"), "h\n").unwrap();
-    assert!(conflicts::promote(&engine, "other").unwrap().clean);
+    assert!(conflicts::promote(&engine, "other", false).unwrap().clean);
 
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(read(proj.path().join("f.txt")), "resolved\n");
 }
 
@@ -224,21 +224,21 @@ fn integration_conflicting_with_root_and_both_sides_can_be_resolved() {
 
     // First b against root, then a against that resolution.
     assert!(
-        !conflicts::integrate(&engine, "a", "b", "out")
+        !conflicts::integrate(&engine, "a", "b", "out", false)
             .unwrap()
             .clean
     );
     assert!(read(&staged).contains(">>>>>>> root"));
     fs::write(&staged, "b+root\n").unwrap();
     assert!(
-        !conflicts::integrate(&engine, "a", "b", "out")
+        !conflicts::integrate(&engine, "a", "b", "out", false)
             .unwrap()
             .clean
     );
     assert!(read(&staged).contains("b+root"));
     fs::write(&staged, "a+b+root\n").unwrap();
     assert!(
-        conflicts::integrate(&engine, "a", "b", "out")
+        conflicts::integrate(&engine, "a", "b", "out", false)
             .unwrap()
             .clean
     );
@@ -289,7 +289,7 @@ fn source_folders_called_target_are_kept_and_build_output_is_not() {
     assert!(!file(&ws, "sub/target").exists());
 
     fs::write(file(&ws, "src/target/x"), "edited\n").unwrap();
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(read(proj.path().join("src/target/x")), "edited\n");
     assert_eq!(read(proj.path().join("target/x")), "x\n");
 }
@@ -335,7 +335,7 @@ fn dependency_and_cache_folders_are_not_copied_or_merged() {
     let _ = fs::remove_file(&link).or_else(|_| fs::remove_dir(&link));
     put(Path::new(&ws.path), "node_modules/p/i.js", "ws\n");
     fs::write(file(&ws, "f.txt"), "ws\n").unwrap();
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert_eq!(report.written, ["f.txt"]);
     for rel in heavy {
         assert_eq!(read(proj.path().join(rel)), "root\n");
@@ -362,7 +362,7 @@ fn folders_that_stop_being_tracked_are_not_deleted_or_overwritten() {
         fs::remove_file(file(&ws, "target/y")).unwrap();
         fs::write(file(&ws, "f.txt"), "ws\n").unwrap();
 
-        let report = conflicts::promote(&engine, "dev").unwrap();
+        let report = conflicts::promote(&engine, "dev", false).unwrap();
         assert!(report.clean, "{marked}");
         assert_eq!(report.written, ["f.txt"], "{marked}");
         assert!(report.deleted.is_empty(), "{marked}");
@@ -417,7 +417,7 @@ fn checkpoints_can_be_restored_and_the_restore_undone() {
     assert!(!file(&ws, "gone.txt").exists());
 
     // Checkpoints are not project files.
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert!(!proj.path().join(".shadow-checkpoints").exists());
     assert!(engine.restore(&one.id.to_string()).is_err());
 }
@@ -530,7 +530,7 @@ fn undo_merge_restores_the_root_and_the_workspace() {
     fs::write(file(&ws, "f.txt"), "ws\n").unwrap();
     fs::write(file(&ws, "new.txt"), "ws\n").unwrap();
     fs::remove_file(file(&ws, "gone.txt")).unwrap();
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
 
     // Never throw away edits made after the merge.
     fs::write(proj.path().join("f.txt"), "newer\n").unwrap();
@@ -545,7 +545,7 @@ fn undo_merge_restores_the_root_and_the_workspace() {
     assert!(!proj.path().join("new.txt").exists());
 
     // The workspace is usable again: merging it has the same result.
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(read(proj.path().join("f.txt")), "ws\n");
 }
 
@@ -596,14 +596,14 @@ fn files_in_use_stop_a_merge_before_it_starts() {
 
     for busy in [proj.path().join("b.txt"), file(&ws, "a.txt")] {
         let held = open(busy).unwrap();
-        let err = conflicts::promote(&engine, "dev").unwrap_err();
+        let err = conflicts::promote(&engine, "dev", false).unwrap_err();
         assert!(format!("{err:#}").contains("in use"), "{err:#}");
         assert_eq!(read(proj.path().join("a.txt")), "a\n");
         assert_eq!(read(proj.path().join("b.txt")), "b\n");
         assert!(file(&ws, "a.txt").exists());
         drop(held);
     }
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(read(proj.path().join("a.txt")), "ws\n");
 }
 
@@ -646,7 +646,7 @@ fn letter_case_never_overwrites_another_file() {
 
     // A rename that only changes case is merged and undone.
     fs::rename(file(&ws, "Old.txt"), file(&ws, "old.txt")).unwrap();
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(names(), ["old.txt"]);
     engine.undo().unwrap();
     assert_eq!(names(), ["Old.txt"]);
@@ -654,7 +654,7 @@ fn letter_case_never_overwrites_another_file() {
     // A new file that only differs in case from one added to the project.
     fs::write(file(&ws, "readme.txt"), "ws\n").unwrap();
     fs::write(proj.path().join("README.txt"), "root\n").unwrap();
-    assert!(conflicts::promote(&engine, "dev").is_err());
+    assert!(conflicts::promote(&engine, "dev", false).is_err());
     assert_eq!(read(proj.path().join("README.txt")), "root\n");
 }
 
@@ -713,7 +713,7 @@ mod unix {
         fs::write(file(&ws, "added.sh"), "a\n").unwrap();
         chmod(file(&ws, "added.sh"), 0o755);
 
-        assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+        assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
         assert_eq!(read(proj.path().join("run.sh")), "ws\n2\nroot\n");
         assert_eq!(mode(proj.path().join("run.sh")), 0o755);
         assert_eq!(mode(proj.path().join("secret")), 0o600);
@@ -739,7 +739,7 @@ mod unix {
         symlink("b.txt", file(&ws, "link")).unwrap();
         fs::create_dir(file(&ws, "sub")).unwrap();
         symlink("../a.txt", file(&ws, "sub/up")).unwrap();
-        assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+        assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
         assert_eq!(read(proj.path().join("link")), "b\n");
         assert_eq!(read(proj.path().join("sub/up")), "a\n");
         assert_eq!(read(proj.path().join("a.txt")), "a\n");
@@ -788,7 +788,7 @@ mod unix {
         fs::remove_dir_all(file(&ws, "node_modules")).unwrap();
         let stacked = engine.create("stacked", Some("dev")).unwrap();
         assert_eq!(read(file(&stacked, "node_modules/one/cli.js")), "one\n");
-        let report = conflicts::promote(&engine, "dev").unwrap();
+        let report = conflicts::promote(&engine, "dev", false).unwrap();
         assert_eq!(report.written, ["packages/a/i.js"]);
         engine.drop("stacked").unwrap();
         engine.create("other", None).unwrap();
@@ -812,7 +812,7 @@ mod unix {
 
         fs::remove_file(file(&ws, "dataset")).unwrap();
         symlink("/etc/passwd", file(&ws, "leak")).unwrap();
-        assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+        assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
         assert!(proj.path().join("leak").symlink_metadata().is_err());
         assert_eq!(read(proj.path().join("dataset/data")), "data\n");
     }
@@ -832,7 +832,7 @@ mod unix {
         fs::write(&path, json.to_string()).unwrap();
 
         fs::write(file(&ws, "f.txt"), "y\n").unwrap();
-        assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+        assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
         assert_eq!(mode(proj.path().join("run.sh")), 0o755);
         assert_eq!(read(proj.path().join("f.txt")), "y\n");
     }
@@ -847,11 +847,11 @@ fn undo_of_merge_out_works_until_the_new_workspace_is_edited() {
     fs::write(file(&alpha, "a.txt"), "a1\n").unwrap();
     fs::write(file(&beta, "b.txt"), "b1\n").unwrap();
 
-    conflicts::integrate(&engine, "alpha", "beta", "out").unwrap();
+    conflicts::integrate(&engine, "alpha", "beta", "out", false).unwrap();
     engine.undo().unwrap();
     assert!(engine.find("out").is_err());
 
-    conflicts::integrate(&engine, "alpha", "beta", "out").unwrap();
+    conflicts::integrate(&engine, "alpha", "beta", "out", false).unwrap();
     let out = engine.find("out").unwrap();
     fs::write(file(&out, "a.txt"), "more\n").unwrap();
     let err = engine.undo().unwrap_err().to_string();
@@ -881,7 +881,7 @@ fn merged_after(base: &str, ws_edit: &str, root_edit: &str) -> (tempfile::TempDi
     let ws = engine.create("dev", None).unwrap();
     fs::write(file(&ws, "f.txt"), ws_edit).unwrap();
     fs::write(proj.path().join("f.txt"), root_edit).unwrap();
-    let clean = conflicts::promote(&engine, "dev").unwrap().clean;
+    let clean = conflicts::promote(&engine, "dev", false).unwrap().clean;
     (proj, clean)
 }
 
@@ -953,7 +953,7 @@ fn a_merge_that_fails_or_is_killed_half_way_can_be_undone() {
         for name in ["a.txt", "b.txt"] {
             fs::write(file(&ws, name), "ws\n").unwrap();
         }
-        assert!(conflicts::promote(&engine, "dev").unwrap().clean, "{step}");
+        assert!(conflicts::promote(&engine, "dev", false).unwrap().clean, "{step}");
         let op = engine.db().operations().unwrap().pop().unwrap().id;
         let aside = proj.path().join(format!(".shadow/undo/{op}/workspace"));
         match step {
@@ -1027,7 +1027,7 @@ fn merges_of_other_workspaces_leave_staged_conflicts_alone() {
 
     let other = engine.create("other", None).unwrap();
     fs::write(file(&other, "h.txt"), "h\n").unwrap();
-    assert!(conflicts::promote(&engine, "other").unwrap().clean);
+    assert!(conflicts::promote(&engine, "other", false).unwrap().clean);
 
     assert_eq!(read(&staged), partial);
     assert!(engine.conflicts_json_path("dev").exists());
@@ -1043,7 +1043,7 @@ fn a_killed_merge_is_rolled_back_by_the_next_command() {
     for name in ["a.txt", "b.txt"] {
         fs::write(file(&ws, name), "ws\n").unwrap();
     }
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
 
     // As if killed before the last file was replaced.
     let op = engine.db().operations().unwrap().pop().unwrap().id;
@@ -1056,7 +1056,7 @@ fn a_killed_merge_is_rolled_back_by_the_next_command() {
     assert_eq!(engine.recovered(), Some("dev"));
     assert_eq!(read(proj.path().join("a.txt")), "base\n");
     assert_eq!(read(file(&ws, "a.txt")), "ws\n");
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(read(proj.path().join("b.txt")), "ws\n");
 }
 
@@ -1067,14 +1067,14 @@ fn a_workspace_in_use_is_neither_merged_nor_dropped() {
     let ws = engine.create("dev", None).unwrap();
     let busy = engine.hold(&ws).unwrap();
     for err in [
-        conflicts::promote(&engine, "dev").unwrap_err(),
+        conflicts::promote(&engine, "dev", false).unwrap_err(),
         engine.drop("dev").unwrap_err(),
     ] {
         assert!(err.to_string().contains("in use"), "{err}");
     }
     assert!(Path::new(&ws.path).exists());
     drop(busy);
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
 }
 
 #[test]
@@ -1141,7 +1141,7 @@ fn a_moved_project_keeps_its_workspaces() {
     let engine = Engine::open(&moved).unwrap();
     assert_eq!(engine.reconcile().unwrap().pruned, 0);
     assert!(engine.find("dev").is_ok());
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(read(moved.join("f.txt")), "edited\n");
 }
 
@@ -1338,7 +1338,7 @@ fn a_merged_workspace_loses_its_checkpoints_and_undo_restores_them() {
     fs::write(Path::new(&ws.path).join("f.txt"), "v2").unwrap();
     engine.commit(Path::new(&ws.path), "first").unwrap();
 
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert!(engine.commits().unwrap().is_empty());
     engine.undo().unwrap();
     assert_eq!(engine.commits().unwrap().len(), 1);
@@ -1430,7 +1430,7 @@ fn non_utf8_file_names_are_tracked_and_merged() {
     fs::write(Path::new(&ws.path).join(&old), "edited\n").unwrap();
     fs::write(Path::new(&ws.path).join(&new), "added\n").unwrap();
 
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert_eq!(
         fs::read_to_string(proj.path().join(&old)).unwrap(),
         "edited\n"
@@ -1451,7 +1451,7 @@ fn links_through_a_real_folder_are_tracked_and_merged() {
     let ws = engine.create("dev", None).unwrap();
     std::os::unix::fs::symlink("sub/../x", file(&ws, "l")).unwrap();
 
-    conflicts::promote(&engine, "dev").unwrap();
+    conflicts::promote(&engine, "dev", false).unwrap();
     let link = proj.path().join("l");
     assert_eq!(fs::read_link(&link).unwrap(), Path::new("sub/../x"));
 }
@@ -1469,7 +1469,7 @@ fn link_through_a_folder_that_is_a_link_outside_is_refused_at_merge() {
     fs::create_dir(file(&ws, "a")).unwrap();
     std::os::unix::fs::symlink("a/../x", file(&ws, "l")).unwrap();
 
-    let err = format!("{:#}", conflicts::promote(&engine, "dev").unwrap_err());
+    let err = format!("{:#}", conflicts::promote(&engine, "dev", false).unwrap_err());
     assert!(err.contains("would lead out of"), "{err}");
     assert!(proj.path().join("l").symlink_metadata().is_err());
 }
@@ -1486,7 +1486,7 @@ fn link_through_a_linked_folder_outside_is_not_tracked() {
 
     let changes = shadow::engine::snapshot::workspace_changes(Path::new(&ws.path)).unwrap();
     assert!(changes.is_empty(), "{changes:?}");
-    let _ = conflicts::promote(&engine, "dev");
+    let _ = conflicts::promote(&engine, "dev", false);
     assert!(proj.path().join("l").symlink_metadata().is_err());
 }
 
@@ -1505,3 +1505,88 @@ fn a_hand_made_key_cannot_hide_a_slash_dots_or_nul() {
     }
     assert!(sanitize_rel("caf\u{10FFE9}.txt").is_ok());
 }
+
+#[test]
+fn merge_dry_run_lists_the_change_and_changes_nothing() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(shadow(proj.path(), &["init"]).status().unwrap().success());
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(file(&ws, "b.txt"), "new\n").unwrap();
+    let ops = engine.db().operations().unwrap().len();
+
+    let report = conflicts::promote(&engine, "dev", true).unwrap();
+    assert!(report.clean && report.dry_run);
+    assert_eq!(report.written, ["b.txt"]);
+    assert!(!proj.path().join("b.txt").exists());
+    assert_eq!(engine.db().operations().unwrap().len(), ops);
+    assert!(file(&ws, "b.txt").exists());
+    drop(engine); // the CLI below needs the database lock
+
+    let out = shadow(proj.path(), &["merge", "dev", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("+ b.txt") && text.contains("nothing was changed"), "{text}");
+    let status = shadow(proj.path(), &["status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("dev"));
+}
+
+#[test]
+fn merge_dry_run_conflict_exits_1_and_leaves_no_trace() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(shadow(proj.path(), &["init"]).status().unwrap().success());
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(file(&ws, "a.txt"), "theirs\n").unwrap();
+    fs::write(proj.path().join("a.txt"), "ours\n").unwrap();
+    drop(engine);
+
+    let out = shadow(proj.path(), &["merge", "dev", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("a.txt"), "{text}");
+    assert_eq!(read(proj.path().join("a.txt")), "ours\n");
+    let conflicts_dir = proj.path().join(".shadow/conflicts");
+    assert!(!conflicts_dir.exists() || fs::read_dir(conflicts_dir).unwrap().next().is_none());
+}
+
+#[test]
+fn merge_dry_run_keeps_the_files_of_a_conflict_being_resolved() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(file(&ws, "a.txt"), "theirs\n").unwrap();
+    fs::write(proj.path().join("a.txt"), "ours\n").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
+    let staged = report.conflicts[0].staged_path.clone();
+    fs::write(&staged, "resolved\n").unwrap();
+
+    assert!(!conflicts::promote(&engine, "dev", true).unwrap().clean);
+    assert_eq!(read(&staged), "resolved\n");
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
+    assert_eq!(read(proj.path().join("a.txt")), "resolved\n");
+}
+
+#[test]
+fn merge_dry_run_checks_the_output_name() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    engine.create("a", None).unwrap();
+    engine.create("b", None).unwrap();
+    assert!(conflicts::integrate(&engine, "a", "b", "a", true).is_err());
+    assert!(conflicts::integrate(&engine, "a", "b", "bad name", true).is_err());
+    assert!(
+        conflicts::integrate(&engine, "a", "b", "c", true)
+            .unwrap()
+            .clean
+    );
+}
+

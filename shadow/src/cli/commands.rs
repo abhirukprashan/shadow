@@ -87,8 +87,9 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
         Commands::Merge {
             workspaces,
             out,
+            dry_run,
             json,
-        } => cmd_merge(&engine, &workspaces, out.as_deref(), json),
+        } => cmd_merge(&engine, &workspaces, out.as_deref(), dry_run, json),
         Commands::Drop { name } => cmd_drop(&engine, &name),
         Commands::Undo => cmd_undo(&engine),
     }
@@ -513,12 +514,18 @@ fn cmd_restore(engine: &Engine, checkpoint: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_merge(engine: &Engine, workspaces: &[String], out: Option<&str>, json: bool) -> Result<()> {
+fn cmd_merge(
+    engine: &Engine,
+    workspaces: &[String],
+    out: Option<&str>,
+    dry_run: bool,
+    json: bool,
+) -> Result<()> {
     let report = match (workspaces.len(), out) {
-        (1, None) => crate::merger::conflicts::promote(engine, &workspaces[0])?,
+        (1, None) => crate::merger::conflicts::promote(engine, &workspaces[0], dry_run)?,
         (2, Some(out)) => {
             warn_if_large(engine);
-            crate::merger::conflicts::integrate(engine, &workspaces[0], &workspaces[1], out)?
+            crate::merger::conflicts::integrate(engine, &workspaces[0], &workspaces[1], out, dry_run)?
         }
         (1, Some(_)) => anyhow::bail!("--out requires two source workspaces"),
         (2, None) => anyhow::bail!("integration merge requires --out <new-workspace>"),
@@ -529,6 +536,32 @@ fn cmd_merge(engine: &Engine, workspaces: &[String], out: Option<&str>, json: bo
         println!("{}", serde_json::to_string_pretty(&report)?);
     }
     let verb = report.kind.as_str();
+    if dry_run {
+        if !json {
+            if report.clean {
+                println!(
+                    "would apply {} file(s), {} deletion(s)",
+                    report.written.len(),
+                    report.deleted.len(),
+                );
+                for p in &report.written {
+                    println!("  + {p}");
+                }
+                for p in &report.deleted {
+                    println!("  - {p}");
+                }
+            } else {
+                for c in &report.conflicts {
+                    println!("  ! {} would conflict", c.path);
+                }
+            }
+            println!("nothing was changed");
+        }
+        if report.clean {
+            return Ok(());
+        }
+        anyhow::bail!("{verb} would conflict in {} file(s)", report.conflicts.len());
+    }
     if report.clean {
         if json {
             return Ok(());

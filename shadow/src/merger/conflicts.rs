@@ -94,6 +94,9 @@ pub struct MergeReport {
     pub output_workspace: Option<String>,
     /// Path of the conflict manifest when the merge conflicted.
     pub conflicts_json: Option<PathBuf>,
+    /// Nothing was changed: this is what the merge would do.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 impl MergeReport {
@@ -574,10 +577,12 @@ fn apply_saved_edit(
 }
 
 /// Promotion merge: squash a workspace's HEAD into the project root.
-pub fn promote(engine: &Engine, name: &str) -> Result<MergeReport> {
+pub fn promote(engine: &Engine, name: &str, dry_run: bool) -> Result<MergeReport> {
     let ws = engine.find(name)?;
     engine.check_idle(&ws)?;
-    save_staged_edits(engine, &merge_key(&[&ws]))?;
+    if !dry_run {
+        save_staged_edits(engine, &merge_key(&[&ws]))?;
+    }
 
     let mut used = Used::default();
     let decisions = merge_onto(engine, &ws, BTreeMap::new(), "root", &mut used)?;
@@ -590,10 +595,12 @@ pub fn promote(engine: &Engine, name: &str) -> Result<MergeReport> {
         "root",
         None,
         &used,
+        dry_run,
     )
 }
 
 /// Shared finalisation: either abort with markers + JSON, or apply atomically.
+#[allow(clippy::too_many_arguments)] // a dry run is one more flag; a struct would only rename them
 fn finalize(
     engine: &Engine,
     kind: MergeKind,
@@ -602,9 +609,14 @@ fn finalize(
     target_label: &str,
     output_workspace: Option<&str>,
     used: &Used,
+    dry_run: bool,
 ) -> Result<MergeReport> {
     let key = merge_key(sources);
-    let staging = engine.reset_staging(&key)?;
+    // A preview must not wipe the files of an earlier conflict being resolved.
+    let staging = engine.reset_staging(&match dry_run {
+        true => format!("{key}.preview"),
+        false => key.clone(),
+    })?;
     let op = uuid::Uuid::new_v4();
     let names: Vec<String> = sources.iter().map(|w| w.name.clone()).collect();
 
@@ -655,19 +667,23 @@ fn finalize(
         // Keep the target pristine. Persist machine-readable conflicts and
         // leave marker-bearing files in staging for IDE/agent resolution.
         let json_path = engine.conflicts_json_path(&key);
-        write_conflicts_json(&json_path, kind, &names, target_label, &conflicts)?;
-        prune_resolutions(engine);
-        engine.db().put_operation(&OperationLog {
-            id: op,
-            operation: format!("{}-conflict", kind.as_str()),
-            timestamp: chrono::Utc::now(),
-            details: Some(format!(
-                "{} conflict(s) in {}",
-                conflicts.len(),
-                names.join(", ")
-            )),
-            undo: None,
-        })?;
+        if dry_run {
+            let _ = std::fs::remove_dir_all(&staging);
+        } else {
+            write_conflicts_json(&json_path, kind, &names, target_label, &conflicts)?;
+            prune_resolutions(engine);
+            engine.db().put_operation(&OperationLog {
+                id: op,
+                operation: format!("{}-conflict", kind.as_str()),
+                timestamp: chrono::Utc::now(),
+                details: Some(format!(
+                    "{} conflict(s) in {}",
+                    conflicts.len(),
+                    names.join(", ")
+                )),
+                undo: None,
+            })?;
+        }
         return Ok(MergeReport {
             kind,
             clean: false,
@@ -675,7 +691,28 @@ fn finalize(
             deleted: Vec::new(),
             conflicts,
             output_workspace: None,
-            conflicts_json: Some(json_path),
+            conflicts_json: (!dry_run).then_some(json_path),
+            dry_run,
+        });
+    }
+
+    if dry_run {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Ok(MergeReport {
+            kind,
+            clean: true,
+            written: writes.iter().map(|p| p.to_string()).collect(),
+            deleted: decisions
+                .values()
+                .filter_map(|d| match d {
+                    Decision::Delete(p) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect(),
+            conflicts: Vec::new(),
+            output_workspace: output_workspace.map(|s| s.to_string()),
+            conflicts_json: None,
+            dry_run,
         });
     }
 
@@ -742,6 +779,7 @@ fn finalize(
         conflicts: Vec::new(),
         output_workspace: output_workspace.map(|s| s.to_string()),
         conflicts_json: None,
+        dry_run,
     })
 }
 
@@ -829,13 +867,23 @@ fn write_conflicts_json(
 /// what it changed since its *own* baseline, exactly as promoting them one
 /// after the other would. The sources may have been created at different times
 /// and the root may have moved on since.
-pub fn integrate(engine: &Engine, first: &str, second: &str, out: &str) -> Result<MergeReport> {
+pub fn integrate(
+    engine: &Engine,
+    first: &str,
+    second: &str,
+    out: &str,
+    dry_run: bool,
+) -> Result<MergeReport> {
     let ws1 = engine.find(first)?;
     let ws2 = engine.find(second)?;
     engine.check_idle(&ws1)?;
     engine.check_idle(&ws2)?;
 
-    save_staged_edits(engine, &merge_key(&[&ws1, &ws2]))?;
+    if dry_run {
+        engine.check_new_name(out)?;
+    } else {
+        save_staged_edits(engine, &merge_key(&[&ws1, &ws2]))?;
+    }
 
     let mut used = Used::default();
     // Second goes first so that conflicts read `<<<<<<< first` / `>>>>>>> second`.
@@ -850,5 +898,6 @@ pub fn integrate(engine: &Engine, first: &str, second: &str, out: &str) -> Resul
         out,
         Some(out),
         &used,
+        dry_run,
     )
 }

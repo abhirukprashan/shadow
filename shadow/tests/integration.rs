@@ -95,7 +95,7 @@ fn merge_applies_changes_atomically_to_root() {
     fs::write(Path::new(&ws.path).join("src/lib.rs"), "new").unwrap();
     fs::write(Path::new(&ws.path).join("extra.txt"), "extra").unwrap();
 
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert!(report.clean);
     assert_eq!(
         fs::read_to_string(proj.path().join("src/lib.rs")).unwrap(),
@@ -123,7 +123,7 @@ fn reconcile_keeps_merged_records() {
     let ws = engine.create("dev", None).unwrap();
     fs::write(Path::new(&ws.path).join("a.txt"), "merged").unwrap();
 
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
 
     // A merged record has no directory by design; reconciliation must not
     // mistake it for a ghost and prune it.
@@ -144,7 +144,7 @@ fn merge_aborts_on_conflict_and_preserves_root() {
     fs::write(Path::new(&ws.path).join("f.txt"), "workspace").unwrap();
     fs::write(proj.path().join("f.txt"), "root").unwrap();
 
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert!(report.has_conflicts());
     assert_eq!(report.conflicts.len(), 1);
     assert_eq!(report.conflicts[0].path, "f.txt");
@@ -172,7 +172,7 @@ fn promotion_auto_merges_non_overlapping_edits() {
     fs::write(ws_path.join("f.txt"), "ONE\ntwo\nthree\nfour\nfive\n").unwrap();
     fs::write(proj.path().join("f.txt"), "one\ntwo\nthree\nfour\nFIVE\n").unwrap();
 
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert!(report.clean, "non-overlapping hunks should auto-merge");
     let merged = fs::read_to_string(proj.path().join("f.txt")).unwrap();
     assert!(merged.contains("ONE"));
@@ -192,7 +192,7 @@ fn promotion_writes_git_conflict_markers_on_overlap() {
     fs::write(ws_path.join("f.txt"), "one\nOURS\nthree\n").unwrap();
     fs::write(proj.path().join("f.txt"), "one\nTHEIRS\nthree\n").unwrap();
 
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert!(report.has_conflicts());
     let staged = fs::read_to_string(&report.conflicts[0].staged_path).unwrap();
     assert!(staged.contains("<<<<<<<"));
@@ -215,7 +215,7 @@ fn integration_merges_two_workspaces_into_new_one() {
     fs::write(Path::new(&alpha.path).join("a.txt"), "a-alpha\n").unwrap();
     fs::write(Path::new(&beta.path).join("b.txt"), "b-beta\n").unwrap();
 
-    let report = conflicts::integrate(&engine, "alpha", "beta", "combined").unwrap();
+    let report = conflicts::integrate(&engine, "alpha", "beta", "combined", false).unwrap();
     assert!(report.clean);
     assert_eq!(report.output_workspace.as_deref(), Some("combined"));
 
@@ -296,7 +296,7 @@ fn promotion_rejects_traversing_manifest_keys() {
     v["../PWNED.txt"] = serde_json::json!({ "size": 0, "hash": "0".repeat(64) });
     fs::write(&manifest_path, serde_json::to_vec(&v).unwrap()).unwrap();
 
-    let err = conflicts::promote(&engine, "dev").unwrap_err();
+    let err = conflicts::promote(&engine, "dev", false).unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("unsafe path"), "unexpected error: {text}");
     assert!(!proj.path().join("../PWNED.txt").exists());
@@ -342,7 +342,7 @@ fn promotion_never_follows_workspace_symlinks() {
     v["leak.txt"] = serde_json::json!({ "size": 10, "hash": "x".repeat(64) });
     fs::write(&manifest_path, serde_json::to_vec(&v).unwrap()).unwrap();
 
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert!(report.clean);
     let leak = proj.path().join("leak.txt");
     assert!(!leak.exists(), "symlink content was exfiltrated!");
@@ -389,7 +389,7 @@ fn a_file_only_the_workspace_changed_is_copied_with_a_fresh_time() {
         .set_modified(old)
         .unwrap();
 
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     let root = proj.path().join("f.txt");
     assert_eq!(fs::read_to_string(&root).unwrap(), "ws\n");
     let modified = fs::metadata(&root).unwrap().modified().unwrap();
@@ -413,7 +413,7 @@ fn a_file_only_the_workspace_changed_keeps_its_permissions() {
     fs::write(&script, "echo\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     let mode = |rel: &str| {
         fs::metadata(proj.path().join(rel))
             .unwrap()
@@ -433,7 +433,7 @@ fn integration_refuses_while_a_source_is_in_use() {
     engine.create("beta", None).unwrap();
     let _busy = engine.hold(&alpha).unwrap();
 
-    assert!(conflicts::integrate(&engine, "alpha", "beta", "out").is_err());
+    assert!(conflicts::integrate(&engine, "alpha", "beta", "out", false).is_err());
     assert!(engine.find("out").is_err());
 }
 
@@ -465,7 +465,7 @@ fn both_sides_adding_a_text_file_get_conflict_markers() {
     fs::write(Path::new(&alpha.path).join("new.txt"), "from alpha\n").unwrap();
     fs::write(Path::new(&beta.path).join("new.txt"), "from beta\n").unwrap();
 
-    let report = conflicts::integrate(&engine, "alpha", "beta", "out").unwrap();
+    let report = conflicts::integrate(&engine, "alpha", "beta", "out", false).unwrap();
     assert_eq!(report.conflicts.len(), 1);
     let text = fs::read_to_string(&report.conflicts[0].staged_path).unwrap();
     assert!(
@@ -484,7 +484,7 @@ fn a_file_and_a_folder_with_one_name_are_a_clean_conflict() {
     fs::create_dir_all(Path::new(&beta.path).join("x")).unwrap();
     fs::write(Path::new(&beta.path).join("x/y"), "inside\n").unwrap();
 
-    let report = conflicts::integrate(&engine, "alpha", "beta", "out").unwrap();
+    let report = conflicts::integrate(&engine, "alpha", "beta", "out", false).unwrap();
     assert_eq!(report.conflicts.len(), 1);
     assert_eq!(report.conflicts[0].path, "x");
     assert!(engine.find("out").is_err());
@@ -508,7 +508,7 @@ fn stale_saved_resolutions_are_pruned_after_a_merge() {
         .set_modified(past)
         .unwrap();
 
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert!(!saved.exists());
 }
 
@@ -523,7 +523,7 @@ fn an_lf_edit_of_a_crlf_project_file_keeps_crlf() {
     )
     .unwrap();
 
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(
         fs::read_to_string(proj.path().join("doc.txt")).unwrap(),
         "one\r\ntwo changed\r\nthree\r\n"
@@ -549,7 +549,7 @@ fn integration_combines_two_edits_of_a_file_the_root_did_not_change() {
     .unwrap();
 
     assert!(
-        conflicts::integrate(&engine, "alpha", "beta", "out")
+        conflicts::integrate(&engine, "alpha", "beta", "out", false)
             .unwrap()
             .clean
     );
@@ -573,20 +573,20 @@ fn marker_text_already_in_the_file_does_not_block_resolving() {
     .unwrap();
     fs::write(proj.path().join("f.txt"), base.replace("mid", "root-mid")).unwrap();
 
-    let report = conflicts::promote(&engine, "dev").unwrap();
+    let report = conflicts::promote(&engine, "dev", false).unwrap();
     assert_eq!(report.conflicts.len(), 1);
     let staged = report.conflicts[0].staged_path.clone();
 
     // Half done: our own marker line is still there.
     fs::write(&staged, "<<<<<<< dev\nstill here\n").unwrap();
     assert_eq!(
-        conflicts::promote(&engine, "dev").unwrap().conflicts.len(),
+        conflicts::promote(&engine, "dev", false).unwrap().conflicts.len(),
         1
     );
 
     let resolved = "<<<<<<< HEAD\nx\n>>>>>>> x\nresolved\nend\n";
     fs::write(&staged, resolved).unwrap();
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(
         fs::read_to_string(proj.path().join("f.txt")).unwrap(),
         resolved
@@ -629,7 +629,7 @@ fn a_link_replaced_by_a_file_does_not_become_writable_for_everyone() {
     fs::write(&link, "now a file\n").unwrap();
     fs::set_permissions(&link, fs::Permissions::from_mode(0o644)).unwrap();
 
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     let md = fs::symlink_metadata(proj.path().join("link")).unwrap();
     assert!(md.is_file());
     assert_eq!(md.permissions().mode() & 0o777, 0o644);
@@ -672,7 +672,7 @@ fn a_merged_link_does_not_touch_what_it_points_to() {
     std::os::unix::fs::symlink("missing.txt", Path::new(&ws.path).join("dangling")).unwrap();
     std::os::unix::fs::symlink("target.txt", Path::new(&ws.path).join("link")).unwrap();
 
-    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert!(
         fs::symlink_metadata(proj.path().join("dangling"))
             .unwrap()
