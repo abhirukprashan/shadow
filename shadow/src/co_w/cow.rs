@@ -132,7 +132,7 @@ pub fn materialize(src: &Path, base: &Path, ws: &Path) -> Result<Manifest> {
     let entries = files
         .par_iter()
         .map(|rel| {
-            let name = rel.to_string_lossy().replace('\\', "/");
+            let name = snapshot::rel_name(rel)?;
             let found =
                 snapshot::copy_entry(&src.join(rel), &name, &base.join(rel), &ws.join(rel))?;
             Ok(found.map(|e| (name, e)))

@@ -225,6 +225,17 @@ impl Blob {
 
 pub type Manifest = BTreeMap<String, FileEntry>;
 
+/// A relative path as a manifest key: `/` separators on Windows only, and no lossy names.
+pub fn rel_name(rel: &Path) -> Result<String> {
+    let name = rel.to_str().ok_or_else(|| {
+        anyhow::anyhow!("'{}' is not a valid UTF-8 name; rename it", rel.display())
+    })?;
+    Ok(match cfg!(windows) {
+        true => name.replace('\\', "/"),
+        false => name.to_string(),
+    })
+}
+
 /// Compute a manifest for the tree rooted at `root`, skipping engine-internal
 /// files and directories.
 ///
@@ -242,7 +253,7 @@ pub fn compute(root: &Path) -> Result<Manifest> {
             continue;
         }
         let rel = entry.path().strip_prefix(root)?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let rel_str = rel_name(rel)?;
         files.push((rel_str, entry.path().to_path_buf()));
     }
 

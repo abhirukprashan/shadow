@@ -1331,3 +1331,24 @@ fn a_merged_workspace_loses_its_checkpoints_and_undo_restores_them() {
     engine.undo().unwrap();
     assert_eq!(engine.commits().unwrap().len(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_backslash_in_a_unix_file_name_is_part_of_the_name() {
+    let proj = project(&[("a\\b", "x")]);
+    let manifest = shadow::engine::snapshot::compute(proj.path()).unwrap();
+    assert!(manifest.contains_key("a\\b"));
+    assert!(!manifest.contains_key("a/b"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_file_name_is_refused_with_its_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let proj = tempfile::tempdir().unwrap();
+    let name = std::ffi::OsStr::from_bytes(b"bad\xff.txt");
+    fs::write(proj.path().join(name), "x").unwrap();
+    let engine = Engine::open(proj.path()).unwrap();
+    let err = format!("{:#}", engine.create("dev", None).unwrap_err());
+    assert!(err.contains("not a valid UTF-8 name"), "{err}");
+}
