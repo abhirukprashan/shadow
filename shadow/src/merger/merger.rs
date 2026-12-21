@@ -185,7 +185,11 @@ pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String])
             fs::set_permissions(&target, permissions)?;
         }
         // A copy keeps its old time, and build tools would then miss the change.
-        touch_now(&staging.join(rel)).with_context(|| format!("timing '{rel}'"))?;
+        let staged = staging.join(rel);
+        // Not through a link: that would touch, or fail on, whatever it points to.
+        if staged.symlink_metadata().is_ok_and(|md| md.is_file()) {
+            touch_now(&staged).with_context(|| format!("timing '{rel}'"))?;
+        }
         retry_busy(|| fs::rename(staging.join(rel), &target))
             .with_context(|| format!("moving '{rel}' into place"))?;
     }

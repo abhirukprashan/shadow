@@ -653,3 +653,30 @@ fn a_conflict_is_reported_even_when_nobody_reads_the_output() {
     drop(child.stdout.take());
     assert_eq!(child.wait().unwrap().code(), Some(1));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_merged_link_does_not_touch_what_it_points_to() {
+    let proj = project(&[("target.txt", "t\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200);
+    let target = proj.path().join("target.txt");
+    fs::File::options()
+        .write(true)
+        .open(&target)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    // A dangling link, and one to a project file.
+    std::os::unix::fs::symlink("missing.txt", Path::new(&ws.path).join("dangling")).unwrap();
+    std::os::unix::fs::symlink("target.txt", Path::new(&ws.path).join("link")).unwrap();
+
+    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(
+        fs::symlink_metadata(proj.path().join("dangling"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), old);
+}
