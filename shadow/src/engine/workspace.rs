@@ -110,7 +110,7 @@ impl Engine {
                 workspace,
                 written,
                 deleted,
-                ..
+                commits,
             } = undo
             else {
                 continue;
@@ -127,6 +127,9 @@ impl Engine {
                     marker.display()
                 );
                 continue;
+            }
+            for c in &commits {
+                self.db.put_commit(c)?;
             }
             self.db.remove_operation(&id)?;
             fs::remove_file(&marker)?;
@@ -573,20 +576,22 @@ impl Engine {
         self.db
             .apply_workspace_changes(&[ws.id.to_string()], &detached)?;
         let commits = self.commits_of(&ws)?;
-        for c in &commits {
-            self.db.remove_commit(&c.id.to_string())?;
-        }
         let undo = Undo::Drop {
             workspace: ws,
             children: detached.iter().map(|c| c.id).collect(),
-            commits,
+            commits: commits.clone(),
         };
         self.record(
             op,
             "drop",
             format!("dropped workspace '{name}'"),
             Some(undo),
-        )
+        )?;
+        // Only now: the undo record above is what brings them back.
+        for c in &commits {
+            self.db.remove_commit(&c.id.to_string())?;
+        }
+        Ok(())
     }
 
     /// The checkpoints of `ws` in the log.
