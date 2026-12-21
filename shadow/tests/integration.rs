@@ -426,6 +426,18 @@ fn a_file_only_the_workspace_changed_keeps_its_permissions() {
 }
 
 #[test]
+fn integration_refuses_while_a_source_is_in_use() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let alpha = engine.create("alpha", None).unwrap();
+    engine.create("beta", None).unwrap();
+    let _busy = engine.hold(&alpha).unwrap();
+
+    assert!(conflicts::integrate(&engine, "alpha", "beta", "out").is_err());
+    assert!(engine.find("out").is_err());
+}
+
+#[test]
 fn integration_combines_two_edits_of_a_file_the_root_did_not_change() {
     let text = "1\n2\n3\n4\n5\n6\n7\n8\n";
     let proj = project(&[("f.txt", text)]);

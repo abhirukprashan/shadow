@@ -718,6 +718,8 @@ fn write_conflicts_json(
 pub fn integrate(engine: &Engine, first: &str, second: &str, out: &str) -> Result<MergeReport> {
     let ws1 = engine.find(first)?;
     let ws2 = engine.find(second)?;
+    engine.check_idle(&ws1)?;
+    engine.check_idle(&ws2)?;
 
     save_staged_edits(engine, &merge_key(&[&ws1, &ws2]))?;
 
