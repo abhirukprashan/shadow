@@ -1389,3 +1389,16 @@ fn restore_refuses_while_the_workspace_is_in_use() {
     drop(busy);
     assert!(engine.restore(&first.id.to_string()).is_ok());
 }
+
+#[test]
+fn discover_ignores_a_stray_shadow_folder() {
+    let proj = tempfile::tempdir().unwrap();
+    let inner = proj.path().join("deep/inner");
+    fs::create_dir_all(&inner).unwrap();
+    fs::create_dir_all(proj.path().join("deep/.shadow")).unwrap();
+    assert_eq!(Engine::discover(&inner), None);
+
+    let real = Engine::open(proj.path()).unwrap();
+    drop(real);
+    assert!(Engine::discover(&inner).is_some());
+}

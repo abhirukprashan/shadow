@@ -171,8 +171,7 @@ impl Engine {
     pub fn discover(start: &Path) -> Option<PathBuf> {
         let start = canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
         for ancestor in start.ancestors() {
-            if ancestor.join(".shadow/metadata.redb").exists() || ancestor.join(".shadow").is_dir()
-            {
+            if ancestor.join(".shadow/metadata.redb").exists() {
                 return Some(ancestor.to_path_buf());
             }
         }
