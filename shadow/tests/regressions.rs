@@ -1352,3 +1352,11 @@ fn a_non_utf8_file_name_is_refused_with_its_name() {
     let err = format!("{:#}", engine.create("dev", None).unwrap_err());
     assert!(err.contains("not a valid UTF-8 name"), "{err}");
 }
+
+#[test]
+fn cli_parse_errors_exit_1_and_help_exits_0() {
+    let bad = Command::new(BIN).arg("--no-such-flag").output().unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    let help = Command::new(BIN).arg("--help").output().unwrap();
+    assert_eq!(help.status.code(), Some(0));
+}

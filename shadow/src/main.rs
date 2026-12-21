@@ -15,6 +15,11 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    let app = App::parse();
+    // clap's own exit code for errors is 2; shadow uses 1 for every failure.
+    let app = App::try_parse().unwrap_or_else(|e| {
+        let code = if e.use_stderr() { 1 } else { 0 };
+        let _ = e.print();
+        std::process::exit(code);
+    });
     shadow::cli::commands::handle_command(app.command)
 }
