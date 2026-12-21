@@ -1,5 +1,6 @@
 ## Working on
 
+- Add workspace states (working, done, failed) for agents: `shadow done <ws> -m "summary"` (or `--failed`) marks a task finished, `shadow status --json` shows each state, and `shadow wait <ws>...` returns as soon as one is done or failed, without holding the database lock. `merge` refuses a workspace that is still working unless `--force`. The MCP server exposes them as `shadow_done` and `shadow_wait` tools and also sends a notification on each change, so a main agent is told when a worker finishes.
 - Add MCP support so agents can create, inspect, run commands in, diff and merge workspaces through a Model Context Protocol server instead of typing CLI commands.
 - Add conflict tools to list conflicts, choose the project or workspace version for a file, and continue or abort a merge without editing markers by hand.
 - Add a dry-run merge preview that reports the paths and conflicts a merge would produce before anything is changed.
