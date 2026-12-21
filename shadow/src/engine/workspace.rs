@@ -236,6 +236,17 @@ impl Engine {
     /// is `None`) is materialised via reflinks *and hashed in the same walk*,
     /// so the baseline manifest costs no extra tree traversal.
     pub fn create(&self, name: &str, parent: Option<&str>) -> Result<Workspace> {
+        self.create_with(name, parent, |_| Ok(()))
+    }
+
+    /// Like [`Engine::create`], but runs `extra` on the new folder after it is
+    /// filled and before the workspace is recorded. Its failure leaves nothing behind.
+    pub fn create_with(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        extra: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Workspace> {
         validate_workspace_name(name)?;
         let taken = |w: &Workspace| match cfg!(windows) {
             true => w.name.eq_ignore_ascii_case(name),
@@ -266,7 +277,10 @@ impl Engine {
         let marker = creating.join(&dir);
         fs::write(&marker, "")?;
         fs::create_dir_all(&ws_path)?;
-        if let Err(e) = self.fill(name, &base_dir, &ws_path) {
+        if let Err(e) = self
+            .fill(name, &base_dir, &ws_path)
+            .and_then(|()| extra(&ws_path))
+        {
             let _ = fs::remove_dir_all(&ws_path);
             let _ = fs::remove_file(&marker);
             return Err(e);

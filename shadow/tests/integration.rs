@@ -438,6 +438,25 @@ fn integration_refuses_while_a_source_is_in_use() {
 }
 
 #[test]
+fn a_failing_create_step_leaves_no_workspace_behind() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let res = engine.create_with("half", None, |_| anyhow::bail!("boom"));
+    assert!(res.is_err());
+    assert!(engine.find("half").is_err());
+    assert!(
+        !proj
+            .path()
+            .join(".shadow/creating")
+            .read_dir()
+            .unwrap()
+            .any(|_| true)
+    );
+    let left = proj.path().join(".shadow-workspaces").read_dir().unwrap();
+    assert!(left.flatten().all(|e| e.file_name() == ".gitignore"));
+}
+
+#[test]
 fn integration_combines_two_edits_of_a_file_the_root_did_not_change() {
     let text = "1\n2\n3\n4\n5\n6\n7\n8\n";
     let proj = project(&[("f.txt", text)]);

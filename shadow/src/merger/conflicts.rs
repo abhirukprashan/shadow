@@ -616,13 +616,10 @@ fn finalize(
         MergeKind::Integration => {
             let out_name = output_workspace
                 .ok_or_else(|| anyhow::anyhow!("integration merge requires --out"))?;
-            let out = engine.create(out_name, None)?;
-            if let Err(e) =
-                merger::apply(&staging, Path::new(&out.path), &write_paths, &delete_paths)
-            {
-                engine.drop(&out.name)?;
-                return Err(e);
-            }
+            // Applied before the workspace is recorded, so a failure leaves no half-merged workspace.
+            let out = engine.create_with(out_name, None, |path| {
+                merger::apply(&staging, path, &write_paths, &delete_paths)
+            })?;
             let merged = engine.workspace_manifest(&out)?;
             Undo::Create {
                 name: out.name,
