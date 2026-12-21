@@ -234,9 +234,10 @@ pub fn merge_lines<'a>(
         } else {
             let base_slice = &base[cluster_start..cluster_end];
             let ours_start = project_index(cluster_start, &ours_hunks) + 1;
-            let ours_end = ours_start + ours_lines.len().saturating_sub(1);
+            // An empty side ends one line before it starts.
+            let ours_end = ours_start + ours_lines.len() - 1;
             let theirs_start = project_index(cluster_start, &theirs_hunks) + 1;
-            let theirs_end = theirs_start + theirs_lines.len().saturating_sub(1);
+            let theirs_end = theirs_start + theirs_lines.len() - 1;
             conflicts.push(ConflictHunk {
                 base_start: cluster_start + 1,
                 base_end: if cluster_end == cluster_start {
@@ -383,6 +384,23 @@ mod tests {
         };
         assert_eq!([&lines[2], &lines[29_990]], ["ours"; 2]);
         assert_eq!([&lines[10], &lines[29_900]], ["theirs"; 2]);
+    }
+
+    #[test]
+    fn empty_side_hunk_reports_an_empty_range() {
+        // Ours deletes "b" while theirs rewrites it: ours is empty at line 2.
+        let base = ["a", "b", "c"];
+        let ours = ["a", "c"];
+        let theirs = ["a", "B", "c"];
+        let MergeOutcome::Conflicted { conflicts, .. } =
+            merge_lines(&base, &ours, &theirs, "o", "t")
+        else {
+            panic!("expected conflict");
+        };
+        let c = &conflicts[0];
+        assert_eq!((c.base_start, c.base_end), (2, 2));
+        assert_eq!((c.ours_start, c.ours_end), (2, 1));
+        assert_eq!((c.theirs_start, c.theirs_end), (2, 2));
     }
 
     #[test]
