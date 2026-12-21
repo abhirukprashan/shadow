@@ -58,6 +58,8 @@ pub struct Workspace {
     pub summary: Option<String>,
     #[serde(default)]
     pub state_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub synced_at: Option<DateTime<Utc>>,
 }
 
 /// Who a workspace is for and what it is for, given when it is created.
@@ -117,6 +119,15 @@ pub enum Undo {
     Commit(Commit),
     /// Holds the checkpoint taken just before restoring.
     Restore(Commit),
+    /// The workspace files and baseline a sync changed, as they were before it.
+    Sync {
+        workspace: Workspace,
+        paths: Vec<String>,
+        baseline: Manifest,
+        /// The synced paths as the sync left them in the workspace.
+        #[serde(default)]
+        after: Manifest,
+    },
 }
 
 #[cfg(test)]

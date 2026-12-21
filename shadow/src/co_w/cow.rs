@@ -29,7 +29,11 @@ pub const RESERVED_DIRS: &[&str] = &[
 
 /// Engine-internal files that live alongside workspace contents and are never
 /// treated as tracked content.
-pub const RESERVED_FILES: &[&str] = &[".shadow-lock", ".shadow-baseline.json"];
+pub const RESERVED_FILES: &[&str] = &[
+    ".shadow-lock",
+    ".shadow-baseline.json",
+    ".shadow-sync-conflicts.json",
+];
 
 /// Whether any component of `rel` names an engine-internal directory or file.
 ///

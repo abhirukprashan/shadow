@@ -2254,3 +2254,181 @@ fn abort_forgets_the_merge_and_the_next_merge_conflicts_again() {
     assert!(proj.path().join(".shadow/conflicts/dev.json").exists());
     assert_eq!(read(proj.path().join("f.txt")), "theirs\n");
 }
+
+/// The workspace `dev`, read with the database closed again afterwards.
+fn dev_of(proj: &Path) -> Workspace {
+    Engine::open(proj).unwrap().find("dev").unwrap()
+}
+
+#[test]
+fn sync_brings_project_changes_into_the_workspace() {
+    let proj = project(&[("f.txt", "base\n"), ("gone.txt", "base\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(proj.path().join("f.txt"), "project\n").unwrap();
+    fs::write(proj.path().join("new.txt"), "fresh\n").unwrap();
+    fs::remove_file(proj.path().join("gone.txt")).unwrap();
+
+    let out = shadow(proj.path(), &["sync", "dev"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("synced 3 file(s)"));
+    let ws = dev_of(proj.path());
+    assert_eq!(read(file(&ws, "f.txt")), "project\n");
+    assert_eq!(read(file(&ws, "new.txt")), "fresh\n");
+    assert!(!file(&ws, "gone.txt").exists());
+}
+
+#[test]
+fn sync_merges_different_lines_and_marks_the_same_line() {
+    let proj = project(&[
+        ("f.txt", "one\ntwo\nthree\n"),
+        ("g.txt", "a\nb\nc\n"),
+        ("h.txt", "x\n"),
+    ]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws = dev_of(proj.path());
+    fs::write(file(&ws, "f.txt"), "ONE\ntwo\nthree\n").unwrap();
+    fs::write(file(&ws, "g.txt"), "a\nb\nC\n").unwrap();
+    fs::write(file(&ws, "h.txt"), "x-ws\n").unwrap();
+    fs::write(proj.path().join("f.txt"), "one\ntwo\nTHREE\n").unwrap();
+    fs::write(proj.path().join("g.txt"), "A\nb\nc\n").unwrap();
+    fs::write(proj.path().join("h.txt"), "x-proj\n").unwrap();
+
+    let out = shadow(proj.path(), &["sync", "dev"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 conflict(s)"));
+    assert_eq!(read(file(&ws, "f.txt")), "ONE\ntwo\nTHREE\n");
+    assert_eq!(read(file(&ws, "g.txt")), "A\nb\nC\n");
+    assert!(read(file(&ws, "h.txt")).contains("<<<<<<< workspace"));
+
+    // Refused until the markers are gone.
+    let out = shadow(proj.path(), &["merge", "dev"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("sync conflicts"));
+    assert_eq!(read(proj.path().join("f.txt")), "one\ntwo\nTHREE\n");
+
+    fs::write(file(&ws, "h.txt"), "resolved\n").unwrap();
+    assert!(
+        shadow(proj.path(), &["merge", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(proj.path().join("h.txt")), "resolved\n");
+    // The workspace's own change is applied once, and the project's own change is kept.
+    assert_eq!(read(proj.path().join("f.txt")), "ONE\ntwo\nTHREE\n");
+    assert_eq!(read(proj.path().join("g.txt")), "A\nb\nC\n");
+    assert!(!file(&ws, ".shadow-sync-conflicts.json").exists());
+}
+
+#[test]
+fn undo_of_a_sync_restores_the_workspace_and_its_baseline() {
+    let proj = project(&[("f.txt", "base\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws = dev_of(proj.path());
+    fs::write(file(&ws, "mine.txt"), "mine\n").unwrap();
+    fs::write(proj.path().join("f.txt"), "project\n").unwrap();
+    assert!(
+        shadow(proj.path(), &["sync", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(file(&ws, "f.txt")), "project\n");
+
+    assert!(shadow(proj.path(), &["undo"]).status().unwrap().success());
+    assert_eq!(read(file(&ws, "f.txt")), "base\n");
+    assert_eq!(read(file(&ws, "mine.txt")), "mine\n");
+    // The baseline is back too, so the same project change is still pending.
+    let out = shadow(proj.path(), &["sync", "dev", "--json"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("f.txt"));
+}
+
+#[test]
+fn sync_refuses_a_workspace_started_from_another() {
+    let proj = project(&[("f.txt", "f\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let a = engine.create("a", None).unwrap();
+    fs::write(file(&a, "parent.txt"), "parent\n").unwrap();
+    let b = engine.create("b", Some("a")).unwrap();
+    assert!(conflicts::sync(&engine, "b").is_err());
+    assert_eq!(read(file(&b, "parent.txt")), "parent\n");
+}
+
+#[test]
+fn sync_keeps_a_folder_where_the_project_has_a_file() {
+    let proj = project(&[("f.txt", "f\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::remove_file(file(&ws, "f.txt")).unwrap();
+    fs::create_dir(file(&ws, "f.txt")).unwrap();
+    fs::write(file(&ws, "f.txt").join("inner"), "mine\n").unwrap();
+    fs::write(proj.path().join("f.txt"), "changed\n").unwrap();
+    for _ in 0..2 {
+        let report = conflicts::sync(&engine, "dev").unwrap();
+        assert_eq!(report.conflicts, ["f.txt"]);
+    }
+    assert_eq!(read(file(&ws, "f.txt").join("inner")), "mine\n");
+}
+
+#[test]
+fn undo_of_a_sync_keeps_edits_made_after_it() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(proj.path().join("f.txt"), "project\n").unwrap();
+    conflicts::sync(&engine, "dev").unwrap();
+    fs::write(file(&ws, "f.txt"), "edited after\n").unwrap();
+    let err = format!("{:#}", engine.undo().unwrap_err());
+    assert!(err.contains("f.txt"), "{err}");
+    assert_eq!(read(file(&ws, "f.txt")), "edited after\n");
+}
+
+#[test]
+fn restore_of_a_checkpoint_from_before_a_sync_is_refused() {
+    let proj = project(&[("f.txt", "base\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws = dev_of(proj.path());
+    let engine = Engine::open(proj.path()).unwrap();
+    let before = engine.commit(Path::new(&ws.path), "before").unwrap();
+    drop(engine);
+    fs::write(proj.path().join("f.txt"), "project\n").unwrap();
+    assert!(
+        shadow(proj.path(), &["sync", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let engine = Engine::open(proj.path()).unwrap();
+    let err = engine.restore(&before.id.to_string()[..8]).unwrap_err();
+    assert!(
+        err.to_string().contains("taken before the last sync"),
+        "{err:#}"
+    );
+}

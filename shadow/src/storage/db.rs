@@ -292,6 +292,7 @@ mod tests {
             state: None,
             summary: None,
             state_at: None,
+            synced_at: None,
         }
     }
 

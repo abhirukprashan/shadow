@@ -315,6 +315,7 @@ impl Engine {
             state: details.state,
             summary: None,
             state_at: details.state.map(|_| Utc::now()),
+            synced_at: None,
         };
         self.db.put_workspace(&ws)?;
         let _ = fs::remove_file(&marker);
@@ -528,6 +529,11 @@ impl Engine {
             .find(|w| w.id == commit.workspace_id && w.status == WorkspaceStatus::Active)
             .with_context(|| format!("the workspace of checkpoint {short} no longer exists"))?;
         self.check_idle(&ws)?;
+        if ws.synced_at.is_some_and(|at| commit.timestamp < at) {
+            anyhow::bail!(
+                "checkpoint {short} was taken before the last sync and cannot be restored"
+            );
+        }
         let dir = Self::checkpoint_dir(&ws, commit.id);
         let raw = fs::read(dir.join("manifest.json")).with_context(|| {
             format!("checkpoint {short} has no saved files (made by an older version?)")
@@ -733,6 +739,73 @@ impl Engine {
             .with_context(|| format!("bringing back workspace '{}'", ws.name))
     }
 
+    /// Keep copies of the workspace files and baseline entries that a sync of `paths` may change.
+    pub fn keep_for_sync(&self, op: Uuid, ws: &Workspace, paths: &[String]) -> Result<()> {
+        let dir = self.undo_dir(op);
+        let base = self.baseline_dir(ws);
+        for rel in paths {
+            keep_entry(Path::new(&ws.path), &dir.join("ws"), rel)?;
+            keep_entry(&base, &dir.join("base"), rel)?;
+        }
+        Ok(())
+    }
+
+    /// Log a finished sync of `paths`, which `ws` had before it, so `shadow undo` can reverse it.
+    pub fn finish_sync(
+        &self,
+        op: Uuid,
+        ws: &Workspace,
+        paths: Vec<String>,
+        baseline: Manifest,
+    ) -> Result<()> {
+        let mut current = self.locate(ws.clone());
+        current.synced_at = Some(Utc::now());
+        self.db.put_workspace(&current)?;
+        let mut after = Manifest::new();
+        for rel in &paths {
+            let path = Path::new(&ws.path).join(snapshot::rel_path(rel));
+            if let Some(entry) = snapshot::entry(&path, rel)? {
+                after.insert(rel.clone(), entry);
+            }
+        }
+        let undo = Undo::Sync {
+            workspace: ws.clone(),
+            paths,
+            baseline,
+            after,
+        };
+        self.record(
+            op,
+            "sync",
+            format!("synced '{}' from the project", ws.name),
+            Some(undo),
+        )
+    }
+
+    /// Put back what [`Engine::keep_for_sync`] saved and the baseline manifest before the sync.
+    pub fn unsync(
+        &self,
+        op: Uuid,
+        ws: &Workspace,
+        paths: &[String],
+        baseline: &Manifest,
+    ) -> Result<()> {
+        let ws_dir = PathBuf::from(&self.locate(ws.clone()).path);
+        let dir = self.undo_dir(op);
+        for rel in paths {
+            put_back(&dir.join("ws"), &ws_dir, rel)?;
+            put_back(&dir.join("base"), &ws_dir.join(BASELINE_DIR), rel)?;
+        }
+        fs::write(ws_dir.join(BASELINE_FILE), serde_json::to_vec(baseline)?)?;
+        let mut current = self
+            .list()?
+            .into_iter()
+            .find(|w| w.id == ws.id)
+            .with_context(|| format!("workspace '{}' no longer exists", ws.name))?;
+        current.synced_at = ws.synced_at;
+        self.db.put_workspace(&current)
+    }
+
     /// Log an operation. Only the latest one can be undone, so the files kept
     /// for earlier ones are deleted here.
     pub fn record(
@@ -834,6 +907,30 @@ impl Engine {
                 for c in &commits {
                     self.db.put_commit(c)?;
                 }
+            }
+            Undo::Sync {
+                workspace,
+                paths,
+                baseline,
+                after,
+            } => {
+                // Undo puts back the old files, so edits made since would be lost.
+                let dir = PathBuf::from(&self.locate(workspace.clone()).path);
+                let mut changed = Vec::new();
+                for rel in &paths {
+                    let now = snapshot::entry(&dir.join(snapshot::rel_path(rel)), rel)?;
+                    if now.as_ref() != after.get(rel) {
+                        changed.push(rel.clone());
+                    }
+                }
+                if !changed.is_empty() {
+                    anyhow::bail!(
+                        "{} changed in '{}' since the sync; undo would lose that",
+                        changed.join(", "),
+                        workspace.name
+                    );
+                }
+                self.unsync(op.id, &workspace, &paths, &baseline)?;
             }
             Undo::Promote {
                 workspace,
@@ -1010,6 +1107,31 @@ impl Engine {
     pub fn fs_name(&self) -> &str {
         &self.fs_name
     }
+}
+
+/// Copy `dir/rel` into `saved/rel` when it exists.
+fn keep_entry(dir: &Path, saved: &Path, rel: &str) -> Result<()> {
+    let src = dir.join(snapshot::rel_path(rel));
+    // A folder in the way is never changed by a sync, so there is nothing to keep.
+    if src.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+        cow::clone_entry(&src, &saved.join(snapshot::rel_path(rel)))?;
+    }
+    Ok(())
+}
+
+/// Make `dir/rel` the copy kept in `saved/rel`, or remove it when none was kept.
+fn put_back(saved: &Path, dir: &Path, rel: &str) -> Result<()> {
+    let dst = dir.join(snapshot::rel_path(rel));
+    match dst.symlink_metadata() {
+        Ok(m) if m.is_dir() => return Ok(()),
+        Ok(_) => fs::remove_file(&dst)?,
+        Err(_) => {}
+    }
+    let src = saved.join(snapshot::rel_path(rel));
+    if src.symlink_metadata().is_ok() {
+        cow::clone_entry(&src, &dst)?;
+    }
+    Ok(())
 }
 
 /// Move every entry of `from` into `to`. Best effort: a missing folder is fine.

@@ -129,6 +129,7 @@ pub fn handle_command(cmd: Commands) -> Result<()> {
             json,
         ),
         Commands::Conflicts { name, json } => cmd_conflicts(&engine, name.as_deref(), json),
+        Commands::Sync { name, json } => cmd_sync(&engine, &name, json),
         Commands::Resolve { name, path, take } => {
             crate::merger::conflicts::take_side(&engine, &name, &path, &take)?;
             println!("{} staged '{path}' now holds {take}'s version", "✓".green());
@@ -968,6 +969,30 @@ mod editor_tests {
         assert_eq!(first_marker_line("a\nb\n<<<<<<< ws\nx\n"), 3);
         assert_eq!(first_marker_line("no markers\n"), 1);
     }
+}
+
+fn cmd_sync(engine: &Engine, name: &str, json: bool) -> Result<()> {
+    let report = crate::merger::conflicts::sync(engine, name)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{} synced {} file(s) from the project, {} conflict(s)",
+            "✓".green(),
+            report.updated.len(),
+            report.conflicts.len()
+        );
+        for path in &report.conflicts {
+            println!("  {} {}", "!".yellow(), path.bold());
+        }
+    }
+    if report.conflicts.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "sync left {} conflicted file(s); resolve them, then merge",
+        report.conflicts.len()
+    )
 }
 
 fn cmd_drop(engine: &Engine, name: &str) -> Result<()> {

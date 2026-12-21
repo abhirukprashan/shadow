@@ -164,6 +164,14 @@ pub enum Commands {
         #[arg(long)]
         take: String,
     },
+    /// Bring the project's changes since the workspace was made into it.
+    ///
+    /// Conflicts stay as markers in the workspace: resolve them, then merge.
+    Sync {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a workspace without merging it. `undo` brings it back.
     Drop { name: String },
     /// Roll back the latest new, commit, restore, merge or drop.
