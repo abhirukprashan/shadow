@@ -492,6 +492,27 @@ fn a_file_and_a_folder_with_one_name_are_a_clean_conflict() {
 }
 
 #[test]
+fn stale_saved_resolutions_are_pruned_after_a_merge() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    engine.create("dev", None).unwrap();
+    let saved = proj.path().join(".shadow/resolved").join("0".repeat(64));
+    fs::create_dir_all(&saved).unwrap();
+    let file = saved.join("a.txt");
+    fs::write(&file, "old edit").unwrap();
+    let past = SystemTime::now() - Duration::from_secs(40 * 24 * 3600);
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+
+    assert!(conflicts::promote(&engine, "dev").unwrap().clean);
+    assert!(!saved.exists());
+}
+
+#[test]
 fn an_lf_edit_of_a_crlf_project_file_keeps_crlf() {
     let proj = project(&[("doc.txt", "one\r\ntwo\r\nthree\r\n")]);
     let engine = Engine::open(proj.path()).unwrap();

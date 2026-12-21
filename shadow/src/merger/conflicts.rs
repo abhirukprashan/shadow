@@ -657,6 +657,7 @@ fn finalize(
         // leave marker-bearing files in staging for IDE/agent resolution.
         let json_path = engine.conflicts_json_path(&key);
         write_conflicts_json(&json_path, kind, &names, target_label, &conflicts)?;
+        prune_resolutions(engine);
         engine.db().put_operation(&OperationLog {
             id: op,
             operation: format!("{}-conflict", kind.as_str()),
@@ -732,6 +733,7 @@ fn finalize(
     }
     let _ = std::fs::remove_file(engine.conflicts_json_path(&key));
     let _ = std::fs::remove_dir_all(&staging);
+    prune_resolutions(engine);
 
     Ok(MergeReport {
         kind,
@@ -742,6 +744,32 @@ fn finalize(
         output_workspace: output_workspace.map(|s| s.to_string()),
         conflicts_json: None,
     })
+}
+
+/// Delete saved resolutions untouched for 30 days that no conflicts manifest mentions.
+fn prune_resolutions(engine: &Engine) {
+    let Ok(entries) = std::fs::read_dir(engine.resolutions_dir()) else {
+        return;
+    };
+    let manifests: String = std::fs::read_dir(engine.root().join(".shadow/conflicts"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect();
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let newest = walkdir::WalkDir::new(entry.path())
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| e.metadata().ok()?.modified().ok())
+            .max();
+        if newest.is_some_and(|t| t < cutoff) && !manifests.contains(&name) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Serialisable manifest written to `.shadow/conflicts/<workspaces>.json`.
