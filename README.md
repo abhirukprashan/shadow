@@ -1,18 +1,7 @@
 ## Working on
 
-- Preserve the project's line-ending style (CRLF vs LF) when only the workspace changed a file and in integration merges.
-- Refuse integration (`merge <a> <b> --out <o>`) while either source workspace is in use by `exec` or `checkout`.
-- Make integration merges atomic and recoverable after being killed, like promotion merges.
-- Produce Git-style conflict markers for add/add text conflicts instead of treating them as binary.
-- Remove checkpoints when their workspace is merged or dropped.
-- Detect file-vs-directory path conflicts during integration cleanly instead of failing with a raw `File exists` error or leaving partial staging behind.
-- Correct diff3 line ranges for insertion conflicts and make `code --goto` editor hints point to the actual staged marker line.
-- Handle non-UTF-8 and backslash-containing Unix filenames without lossy conversion.
-- Cargo dependency reuse: skip it when `--target` is used, support `--manifest-path=<path>`, and resolve the profile for bare `cargo bench`.
-- Report copy-only mode correctly on overlayfs, NFS, and unknown filesystems.
-- Return exit status 1 for all CLI parse errors.
-- Make the latest-five merged-workspace limit consistent between human and `--json` status output.
-- Handle the remaining edge cases: busy workspaces during `restore`, stray ancestor `.shadow` directories, conservative symlink target rejection, and cleanup of orphaned saved conflict resolutions.
+- Support non-UTF-8 file names on Unix; they are now refused with a message naming the file.
+- Accept symlinks such as `../a/../b` that stay inside the project, without letting a link lead out of it after a merge.
 - Add MCP support so agents can create, inspect, run commands in, diff and merge workspaces through a Model Context Protocol server instead of typing CLI commands.
 - Add conflict tools to list conflicts, choose the project or workspace version for a file, and continue or abort a merge without editing markers by hand.
 - Add a dry-run merge preview that reports the paths and conflicts a merge would produce before anything is changed.
