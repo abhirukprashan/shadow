@@ -306,9 +306,19 @@ fn merge_path(
 
     // Both sides changed it, differently. Plain files can still be combined:
     // the executable bit and the content are merged separately.
-    if let (Some(b), Some(o), Some(t)) = (&base, &ours, &theirs)
-        && [b, o, t].iter().all(|blob| blob.kind != Kind::Symlink)
+    // Both sides added the file: merge against an empty base.
+    let empty = Blob {
+        kind: Kind::File,
+        bytes: Vec::new(),
+        mode: 0o644,
+    };
+    if let (Some(o), Some(t)) = (&ours, &theirs)
+        && [base.as_ref(), Some(o), Some(t)]
+            .into_iter()
+            .flatten()
+            .all(|blob| blob.kind != Kind::Symlink)
     {
+        let b = base.as_ref().unwrap_or(&empty);
         let kind = pick(b.kind, o.kind, t.kind).unwrap_or(o.kind);
         if let Some(bytes) = pick(&b.bytes, &o.bytes, &t.bytes) {
             return Decision::Write(

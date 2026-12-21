@@ -457,6 +457,24 @@ fn a_failing_create_step_leaves_no_workspace_behind() {
 }
 
 #[test]
+fn both_sides_adding_a_text_file_get_conflict_markers() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let alpha = engine.create("alpha", None).unwrap();
+    let beta = engine.create("beta", None).unwrap();
+    fs::write(Path::new(&alpha.path).join("new.txt"), "from alpha\n").unwrap();
+    fs::write(Path::new(&beta.path).join("new.txt"), "from beta\n").unwrap();
+
+    let report = conflicts::integrate(&engine, "alpha", "beta", "out").unwrap();
+    assert_eq!(report.conflicts.len(), 1);
+    let text = fs::read_to_string(&report.conflicts[0].staged_path).unwrap();
+    assert!(
+        text.contains("<<<<<<< alpha") && text.contains(">>>>>>> beta"),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_lf_edit_of_a_crlf_project_file_keeps_crlf() {
     let proj = project(&[("doc.txt", "one\r\ntwo\r\nthree\r\n")]);
     let engine = Engine::open(proj.path()).unwrap();
