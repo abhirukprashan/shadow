@@ -575,12 +575,31 @@ fn editor_suggestion(conflict: &crate::merger::conflicts::FileConflict) -> Optio
     let editor = env::var("SHADOW_EDITOR")
         .or_else(|_| env::var("EDITOR"))
         .ok()?;
-    let line = conflict.hunks.first().map(|h| h.ours_start).unwrap_or(1);
+    let text = std::fs::read_to_string(&conflict.staged_path).unwrap_or_default();
+    let line = first_marker_line(&text);
     let path = conflict.staged_path.display().to_string();
     if editor.contains("code") || editor.contains("cursor") {
         Some(format!("{editor} --goto {path}:{line}"))
     } else {
         Some(format!("{editor} {path}"))
+    }
+}
+
+/// The 1-based line of the first conflict marker in `text`, or 1.
+fn first_marker_line(text: &str) -> usize {
+    text.lines()
+        .position(|l| l.starts_with("<<<<<<< "))
+        .map_or(1, |i| i + 1)
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::first_marker_line;
+
+    #[test]
+    fn editor_jumps_to_the_first_marker_in_the_staged_file() {
+        assert_eq!(first_marker_line("a\nb\n<<<<<<< ws\nx\n"), 3);
+        assert_eq!(first_marker_line("no markers\n"), 1);
     }
 }
 
