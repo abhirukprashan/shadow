@@ -1360,3 +1360,19 @@ fn cli_parse_errors_exit_1_and_help_exits_0() {
     let help = Command::new(BIN).arg("--help").output().unwrap();
     assert_eq!(help.status.code(), Some(0));
 }
+
+#[test]
+fn status_json_applies_the_same_merged_limit_as_the_table() {
+    let proj = project(&[]);
+    let engine = Engine::open(proj.path()).unwrap();
+    for i in 0..6 {
+        let mut ws = engine.create(&format!("m{i}"), None).unwrap();
+        ws.status = shadow::storage::models::WorkspaceStatus::Merged;
+        engine.db().put_workspace(&ws).unwrap();
+    }
+    drop(engine);
+
+    let out = shadow(proj.path(), &["status", "--json"]).output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 5);
+}

@@ -232,6 +232,25 @@ fn cmd_touch(engine: &Engine, name: &str) -> Result<()> {
 /// How many merged workspaces `status` lists.
 const MERGED_SHOWN: usize = 5;
 
+/// The workspaces `status` lists: merged ones beyond the newest `MERGED_SHOWN` are left out.
+fn shown_workspaces(workspaces: &[Workspace]) -> Vec<&Workspace> {
+    let merged = |ws: &&Workspace| ws.status == WorkspaceStatus::Merged;
+    let hidden = workspaces
+        .iter()
+        .filter(merged)
+        .count()
+        .saturating_sub(MERGED_SHOWN);
+    let mut to_hide = hidden;
+    workspaces
+        .iter()
+        .filter(|ws| {
+            let hide = merged(ws) && to_hide > 0;
+            to_hide -= hide as usize;
+            !hide
+        })
+        .collect()
+}
+
 fn cmd_status(engine: Engine, json: bool) -> Result<()> {
     let report = engine.reconcile()?;
     if report.pruned > 0 {
@@ -247,7 +266,7 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
     let _reading = engine.reading_lock()?;
     drop(engine);
     if json {
-        let rows: Vec<_> = workspaces
+        let rows: Vec<_> = shown_workspaces(&workspaces)
             .par_iter()
             .map(|ws| {
                 json!({
@@ -268,21 +287,8 @@ fn cmd_status(engine: Engine, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    let merged = |ws: &&Workspace| ws.status == WorkspaceStatus::Merged;
-    let hidden = workspaces
-        .iter()
-        .filter(merged)
-        .count()
-        .saturating_sub(MERGED_SHOWN);
-    let mut to_hide = hidden;
-    let shown: Vec<&Workspace> = workspaces
-        .iter()
-        .filter(|ws| {
-            let hide = merged(ws) && to_hide > 0;
-            to_hide -= hide as usize;
-            !hide
-        })
-        .collect();
+    let shown = shown_workspaces(&workspaces);
+    let hidden = workspaces.len() - shown.len();
     // Counting reads every workspace, so do it in parallel.
     let counts: Vec<Option<usize>> = shown.par_iter().map(|ws| changed_files(ws)).collect();
 
