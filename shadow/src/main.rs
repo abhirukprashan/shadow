@@ -21,5 +21,13 @@ fn run() -> anyhow::Result<()> {
         let _ = e.print();
         std::process::exit(code);
     });
-    shadow::cli::commands::handle_command(app.command, app.agent)
+    let json = app.command.json();
+    let result = shadow::cli::commands::handle_command(app.command, app.agent);
+    if let (true, Err(e)) = (json, &result) {
+        println!(
+            "{}",
+            serde_json::json!({"error": format!("{e:#}"), "code": 1})
+        );
+    }
+    result
 }

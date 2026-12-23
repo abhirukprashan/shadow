@@ -3,6 +3,8 @@
 
 Several agents may work on this project at once. Do your work in a workspace of your own, never in the project folder itself.
 
+Every command but `checkout` and `touch` takes `--json`: stdout is then one JSON value, and a failure prints `{"error", "code"}` (see `docs/json.md`).
+
 1. `shadow new <task-name> --task --json` creates one marked `working` and prints its `path`. Edit files there.
 2. `shadow exec <task-name> --timeout 10m -- <command>` runs tests and builds in it, stopping the command after the timeout (`s`, `m` or `h`). Do not run `git` in a workspace: it has no repository.
 3. `shadow diff <task-name>` shows your changes. In the workspace, `shadow commit -m "..."` saves a checkpoint and `shadow restore <id>` goes back to one.

@@ -44,6 +44,9 @@ pub enum Commands {
         /// Also explain shadow to coding agents in the project's AGENTS.md.
         #[arg(long)]
         agents: bool,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Create a workspace: a separate copy of the project to work in.
     New {
@@ -79,6 +82,9 @@ pub enum Commands {
         name: Option<String>,
         #[arg(short, long)]
         message: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Approve a task in review as a reviewer who is not its owner.
     ///
@@ -87,18 +93,27 @@ pub enum Commands {
         name: String,
         #[arg(short, long)]
         message: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Send a task in review back to working, with the reviewer's findings.
     Demote {
         name: String,
         #[arg(short, long)]
         message: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Mark a task as failed. Only its owner may. Without a name, uses the current folder.
     Fail {
         name: Option<String>,
         #[arg(short, long)]
         message: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Claim the oldest task that needs an owner (`worker`) or a review (`reviewer`).
     ///
@@ -114,12 +129,18 @@ pub enum Commands {
         name: String,
         #[arg(short, long)]
         message: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Give a task to another agent, who becomes its owner. The leader only.
     Reassign {
         name: String,
         /// The agent that takes the task over.
         to: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show a task's brief, state and notes; with `--agent` and no name, that agent's tasks.
     Task {
@@ -147,7 +168,12 @@ pub enum Commands {
     /// Print the workspace directory path (keep-alive: refreshes its heartbeat).
     ///
     /// Intended for scripts and agents: `cd "$(shadow path <name>)"`.
-    Path { name: String },
+    Path {
+        name: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Refresh a workspace's heartbeat without entering it.
     Touch { name: String },
     /// List the workspaces and how many files each has changed.
@@ -171,6 +197,9 @@ pub enum Commands {
         /// Stop the command after this long: a number with s, m or h (e.g. 90, 5m).
         #[arg(long, value_parser = parse_duration)]
         timeout: Option<Duration>,
+        /// Print the exit code and the captured output as JSON.
+        #[arg(long)]
+        json: bool,
         #[arg(last = true)]
         cmd: Vec<String>,
     },
@@ -178,6 +207,9 @@ pub enum Commands {
     Commit {
         #[arg(short, long)]
         message: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// List checkpoints.
     Log {
@@ -187,7 +219,12 @@ pub enum Commands {
     /// Put a workspace's files back to a checkpoint (id from `shadow log`).
     ///
     /// The current files are saved as a checkpoint first.
-    Restore { checkpoint: String },
+    Restore {
+        checkpoint: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Merge a workspace into the project, or two into a new workspace.
     ///
     /// On conflicts nothing is merged. Edit the staged files it names until no
@@ -224,6 +261,9 @@ pub enum Commands {
         path: String,
         #[arg(long)]
         take: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Bring the project's changes since the workspace was made into it.
     ///
@@ -234,9 +274,51 @@ pub enum Commands {
         json: bool,
     },
     /// Remove a workspace without merging it. `undo` brings it back.
-    Drop { name: String },
+    Drop {
+        name: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Roll back the latest new, commit, restore, merge or drop.
-    Undo,
+    Undo {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+impl Commands {
+    /// Whether the command was run with `--json`; a failure then prints an error object.
+    pub fn json(&self) -> bool {
+        match self {
+            Commands::Init { json, .. }
+            | Commands::New { json, .. }
+            | Commands::Promote { json, .. }
+            | Commands::Approve { json, .. }
+            | Commands::Demote { json, .. }
+            | Commands::Fail { json, .. }
+            | Commands::Claim { json, .. }
+            | Commands::Release { json, .. }
+            | Commands::Reassign { json, .. }
+            | Commands::Task { json, .. }
+            | Commands::Wait { json, .. }
+            | Commands::Path { json, .. }
+            | Commands::Status { json, .. }
+            | Commands::Diff { json, .. }
+            | Commands::Exec { json, .. }
+            | Commands::Commit { json, .. }
+            | Commands::Log { json }
+            | Commands::Restore { json, .. }
+            | Commands::Merge { json, .. }
+            | Commands::Conflicts { json, .. }
+            | Commands::Resolve { json, .. }
+            | Commands::Sync { json, .. }
+            | Commands::Drop { json, .. }
+            | Commands::Undo { json } => *json,
+            Commands::Checkout { .. } | Commands::Touch { .. } => false,
+        }
+    }
 }
 
 #[cfg(test)]

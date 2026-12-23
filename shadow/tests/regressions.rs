@@ -3220,3 +3220,225 @@ fn a_bad_agent_name_fails_before_a_task_is_claimed() {
     let row: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(row["reviewer"].is_null());
 }
+
+/// Runs `args` in `dir`; stdout must be exactly one JSON value, with the exit code `code`.
+fn json_out(dir: &Path, args: &[&str], code: i32) -> serde_json::Value {
+    let out = shadow(dir, args).output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{args:?} printed {:?}: {e}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
+}
+
+#[test]
+fn every_command_prints_one_json_value() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let init = json_out(p, &["init", "--agents", "--json"], 0);
+    assert!(init["root"].is_string() && init["reflinks"].is_boolean());
+
+    let dev = json_out(p, &["new", "dev", "--json"], 0);
+    let ws_path = dev["path"].as_str().unwrap().to_string();
+    let ws = Path::new(&ws_path);
+    fs::write(ws.join("a.txt"), "dev\n").unwrap();
+    let job = json_out(p, &["new", "job", "--task", "--brief", "fix", "--json"], 0);
+    assert_eq!(job["name"], "job");
+    json_out(p, &["new", "stuck", "--task", "--json"], 0);
+    json_out(p, &["new", "idle", "--task", "--json"], 0);
+
+    assert!(json_out(p, &["status", "--json"], 0).is_array());
+    assert_eq!(
+        json_out(p, &["diff", "dev", "--json"], 0)[0]["change"],
+        "modified"
+    );
+    let ran = json_out(p, &["exec", "dev", "--json", "--", BIN, "--version"], 0);
+    assert_eq!(
+        (ran["exit_code"].as_i64(), ran["timed_out"].as_bool()),
+        (Some(0), Some(false))
+    );
+    assert_eq!(ran["truncated"], false);
+
+    let commit = json_out(ws, &["commit", "-m", "first", "--json"], 0);
+    assert_eq!(json_out(p, &["log", "--json"], 0)[0]["message"], "first");
+    let id = commit["id"].as_str().unwrap();
+    assert_eq!(
+        json_out(ws, &["restore", id, "--json"], 0)["message"],
+        "first"
+    );
+    assert_eq!(json_out(p, &["path", "dev", "--json"], 0)["name"], "dev");
+    assert_eq!(json_out(p, &["task", "job", "--json"], 0)["name"], "job");
+
+    // The worker's loop: claim, release, claim again, promote.
+    assert_eq!(
+        json_out(p, &["claim", "--agent", "w1", "--json"], 0)["role"],
+        "worker"
+    );
+    let released = json_out(
+        p,
+        &["release", "job", "--agent", "w1", "-m", "back", "--json"],
+        0,
+    );
+    assert_eq!(released["state"], "working");
+    json_out(p, &["claim", "--agent", "w1", "--json"], 0);
+    let promoted = json_out(
+        p,
+        &["promote", "job", "-m", "done", "--agent", "w1", "--json"],
+        0,
+    );
+    assert_eq!(promoted["state"], "review");
+
+    // The reviewer's loop: claim, demote, promote again, approve.
+    let claimed = json_out(
+        p,
+        &["claim", "--role", "reviewer", "--agent", "r1", "--json"],
+        0,
+    );
+    assert_eq!(claimed["role"], "reviewer");
+    let demoted = json_out(
+        p,
+        &["demote", "job", "-m", "fix", "--agent", "r1", "--json"],
+        0,
+    );
+    assert_eq!(demoted["state"], "working");
+    json_out(
+        p,
+        &["promote", "job", "-m", "again", "--agent", "w1", "--json"],
+        0,
+    );
+    let approved = json_out(
+        p,
+        &["approve", "job", "-m", "ok", "--agent", "r1", "--json"],
+        0,
+    );
+    assert_eq!(approved["state"], "approved");
+    assert_eq!(
+        json_out(p, &["wait", "job", "--json"], 0)[0]["state"],
+        "approved"
+    );
+
+    let owned = json_out(p, &["reassign", "stuck", "w3", "--json"], 0);
+    assert_eq!(owned["owner"], "w3");
+    let failed = json_out(
+        p,
+        &["fail", "stuck", "--agent", "w3", "-m", "no", "--json"],
+        0,
+    );
+    assert_eq!(failed["state"], "failed");
+
+    let dry = json_out(p, &["merge", "job", "--dry-run", "--json"], 0);
+    assert_eq!(dry["merged"], true);
+    assert_eq!(json_out(p, &["merge", "job", "--json"], 0)["merged"], true);
+    assert!(json_out(p, &["sync", "dev", "--json"], 0).is_object());
+
+    // A conflict exits 1 with the report alone, then abort, conflicts, resolve and merge.
+    fs::write(p.join("a.txt"), "root\n").unwrap();
+    assert_eq!(json_out(p, &["merge", "dev", "--json"], 1)["merged"], false);
+    assert_eq!(
+        json_out(p, &["merge", "dev", "--abort", "--json"], 0)["aborted"],
+        true
+    );
+    json_out(p, &["merge", "dev", "--json"], 1);
+    assert!(
+        !json_out(p, &["conflicts", "--json"], 0)
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let taken = json_out(
+        p,
+        &["resolve", "dev", "a.txt", "--take", "project", "--json"],
+        0,
+    );
+    assert_eq!(taken["take"], "project");
+    assert_eq!(json_out(p, &["merge", "dev", "--json"], 0)["merged"], true);
+
+    json_out(p, &["new", "tmp", "--json"], 0);
+    assert_eq!(json_out(p, &["drop", "tmp", "--json"], 0)["name"], "tmp");
+    assert!(json_out(p, &["undo", "--json"], 0)["operation"].is_string());
+}
+
+#[test]
+fn json_failures_print_one_error_object() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    json_out(p, &["init", "--json"], 0);
+    let err = json_out(p, &["task", "nope", "--json"], 1);
+    assert_eq!(err["code"], 1);
+    assert!(!err["error"].as_str().unwrap().is_empty());
+
+    let none = json_out(p, &["claim", "--agent", "w9", "--json"], 3);
+    assert_eq!(
+        none,
+        serde_json::json!({"error": "nothing to claim", "code": 3})
+    );
+
+    json_out(p, &["new", "idle", "--task", "--json"], 0);
+    let timed = json_out(p, &["wait", "idle", "--timeout", "1", "--json"], 124);
+    assert_eq!(timed["code"], 124);
+    assert!(timed["error"].as_str().unwrap().contains("idle"));
+}
+
+#[test]
+fn exec_json_reports_exit_code_output_and_truncation() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let dev = json_out(p, &["new", "dev", "--json"], 0);
+    let ws = Path::new(dev["path"].as_str().unwrap());
+
+    let bad = json_out(
+        p,
+        &["exec", "dev", "--json", "--", BIN, "no-such-command"],
+        1,
+    );
+    assert_eq!(
+        (bad["exit_code"].as_i64(), bad["timed_out"].as_bool()),
+        (Some(1), Some(false))
+    );
+    assert!(!bad["stderr"].as_str().unwrap().is_empty());
+    assert!(ws.exists());
+
+    #[cfg(unix)]
+    let long = ["head", "-c", "25000", "/dev/zero"];
+    #[cfg(windows)]
+    let long = ["powershell", "-NoProfile", "-Command", "'x' * 25000"];
+    let mut args = vec!["exec", "dev", "--json", "--"];
+    args.extend(long);
+    let out = json_out(p, &args, 0);
+    assert_eq!(out["truncated"], true);
+    assert_eq!(out["stdout"].as_str().unwrap().chars().count(), 20_000);
+}
+
+#[test]
+fn exec_json_reports_a_timeout() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    json_out(p, &["new", "dev", "--json"], 0);
+    json_out(p, &["new", "idle", "--task", "--json"], 0);
+    let out = json_out(
+        p,
+        &[
+            "exec",
+            "dev",
+            "--json",
+            "--timeout",
+            "1",
+            "--",
+            BIN,
+            "wait",
+            "idle",
+        ],
+        124,
+    );
+    assert_eq!(
+        (out["exit_code"].as_i64(), out["timed_out"].as_bool()),
+        (Some(124), Some(true))
+    );
+}

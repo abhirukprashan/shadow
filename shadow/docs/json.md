@@ -1,0 +1,71 @@
+# JSON output
+
+Every command takes `--json`. Stdout is then exactly one JSON value (pretty-printed
+by `serde_json`); anything human-readable goes to stderr, or is left out.
+
+## Failures
+
+When a command fails with `--json`, stdout holds one error object, and the exit code is
+non-zero:
+
+```json
+{"error": "<message>", "code": 1}
+```
+
+`code` is the exit code. Early exits print the same shape: `nothing to claim` (3) and a
+wait that times out (124).
+
+## Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | ok |
+| 1 | error, or a merge or sync that left conflicts |
+| 3 | nothing to claim |
+| 124 | timeout (`wait --timeout`, `exec --timeout`) |
+| other | `exec`: the exit code of the command it ran |
+
+On a conflict, `merge` and `sync` print their report (not an error object) and exit 1.
+
+## Null rules
+
+A field that has no value is `null`, never omitted, unless it is noted as optional below.
+Timestamps are RFC 3339 strings. Ids are UUID strings.
+
+## Shapes
+
+Notation: `string`, `bool`, `int`, `array<T>`, `T|null`.
+
+- `init` → `{root: string, metadata: string, filesystem: string, reflinks: bool}`
+- `new` → `{name: string, path: string, parent: string|null, owner: string|null, description: string|null}`
+- `promote`, `approve`, `demote`, `fail`, `release` → `{name: string, state: string|null, message: string}`
+- `reassign` → `{name: string, owner: string}`
+- `claim` → `{name: string, role: "worker"|"reviewer", path: string, brief: string|null}`
+  (for a reviewer, `path` is the review copy)
+- `task <name>` → `{name, state: string|null, owner: string|null, reviewer: string|null, approvals: array<string>, reviews: int, brief: string|null, notes: array<object>, role: string|null}`
+- `task` (no name, with `--agent`) → `array<{name: string, state: string|null, role: string}>`
+- `wait` → `array<{name: string, state: string, summary: string|null, changed_files: int|null}>`
+- `path` → `{name: string, path: string}`
+- `status` → `array<{name, status: "merged"|"active"|"idle", changed_files: int|null, path, parent: string|null, created_at, owner: string|null, description: string|null, state: string|null, summary: string|null, state_at: string|null, approvals: array<string>, reviews: int}>`;
+  with `--full`, each row also has `brief: string|null` and `notes: array<object>`
+- `diff` → `array<{path: string, change: "added"|"modified"|"deleted"}>`
+- `exec` → `{exit_code: int, stdout: string, stderr: string, timed_out: bool, truncated: bool}`.
+  Each stream keeps only its last 20000 characters; `truncated` is true if either was cut.
+  `exit_code` is 124 when `timed_out` is true.
+- `commit`, `restore` → `{id: string, message: string}`
+- `log` → `array<{id: string, workspace: string|null, message: string, timestamp: string}>`
+- `merge` → the merge report: `{kind: string, merged: bool, written: array<string>, deleted: array<string>, conflicts: array<object>, output_workspace: string|null, conflicts_json: string|null, dry_run: bool}`.
+  `merged` is `true` when nothing conflicted (for `--dry-run`, when it would not).
+- `merge --abort` → `{merge: string, aborted: bool}`
+- `conflicts` → `array<{merge: string, path: string, staged_path: string, resolved: bool}>`
+- `resolve` → `{name: string, path: string, take: string}`
+- `sync` → `{updated: array<string>, conflicts: array<string>}`
+- `drop` → `{name: string}`
+- `undo` → `{operation: string, details: string|null}`
+
+`checkout` and `touch` take no `--json`.
+
+## Checks
+
+`cargo test --test regressions every_command_prints_one_json_value` runs every command
+with `--json` and checks that each output parses as one value with the fields above.

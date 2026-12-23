@@ -78,13 +78,13 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
              are as they were before it",
             "!".yellow()
         );
-        if matches!(cmd, Commands::Undo) {
+        if matches!(cmd, Commands::Undo { .. }) {
             return Ok(());
         }
     }
 
     match cmd {
-        Commands::Init { agents } => cmd_init(&engine, agents),
+        Commands::Init { agents, json } => cmd_init(&engine, agents, json),
         Commands::New {
             name,
             parent,
@@ -113,42 +113,73 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             };
             cmd_new(&engine, &name, parent.as_deref(), &details, json)
         }
-        Commands::Promote { name, message } => {
+        Commands::Promote {
+            name,
+            message,
+            json,
+        } => {
             let ws = named_or_here(&engine, &cwd, name.as_deref())?;
             let ws = engine.promote(&ws, agent, &message)?;
-            print_step(&ws, &message);
+            print_step(&ws, &message, json);
             Ok(())
         }
-        Commands::Approve { name, message } => {
+        Commands::Approve {
+            name,
+            message,
+            json,
+        } => {
             let ws = engine.find(&name)?;
             let ws = engine.approve(&ws, agent, &message)?;
-            print_step(&ws, &message);
+            print_step(&ws, &message, json);
             Ok(())
         }
-        Commands::Demote { name, message } => {
+        Commands::Demote {
+            name,
+            message,
+            json,
+        } => {
             let ws = engine.find(&name)?;
             let ws = engine.demote(&ws, agent, &message)?;
-            print_step(&ws, &message);
+            print_step(&ws, &message, json);
             Ok(())
         }
-        Commands::Fail { name, message } => {
+        Commands::Fail {
+            name,
+            message,
+            json,
+        } => {
             let ws = named_or_here(&engine, &cwd, name.as_deref())?;
             let ws = engine.fail(&ws, agent, &message)?;
-            print_step(&ws, &message);
+            print_step(&ws, &message, json);
             Ok(())
         }
         Commands::Claim { role, json } => cmd_claim(&engine, agent, &role, json),
-        Commands::Release { name, message } => {
+        Commands::Release {
+            name,
+            message,
+            json,
+        } => {
             let agent = agent.context("release needs --agent <name>")?;
             let ws = engine.find(&name)?;
             let ws = engine.release(&ws, agent, &message)?;
-            println!("{} released '{}': {message}", "✓".green(), ws.name);
+            if json {
+                println!(
+                    "{}",
+                    json!({"name": ws.name, "state": ws.state.map(TaskState::as_str), "message": message})
+                );
+            } else {
+                println!("{} released '{}': {message}", "✓".green(), ws.name);
+            }
             Ok(())
         }
-        Commands::Reassign { name, to } => {
+        Commands::Reassign { name, to, json } => {
             let ws = engine.find(&name)?;
             let ws = engine.reassign(&ws, &to)?;
-            println!("{} '{}' is now owned by '{to}'", "✓".green(), ws.name);
+            if json {
+                println!("{}", json!({"name": ws.name, "owner": to}));
+            } else {
+                println!("{} '{}' is now owned by '{to}'", "✓".green(), ws.name);
+            }
             Ok(())
         }
         Commands::Task { name, json } => cmd_task(&engine, name.as_deref(), agent, json),
@@ -166,14 +197,19 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             cmd_wait(engine, &names, timeout, only, json)
         }
         Commands::Checkout { name } => cmd_checkout(engine, &name),
-        Commands::Path { name } => cmd_path(&engine, &name),
+        Commands::Path { name, json } => cmd_path(&engine, &name, json),
         Commands::Touch { name } => cmd_touch(&engine, &name),
         Commands::Status { json, full } => cmd_status(engine, json, full),
         Commands::Diff { name, json } => cmd_diff(engine, &name, json),
-        Commands::Exec { name, timeout, cmd } => cmd_exec(engine, &name, timeout, cmd),
-        Commands::Commit { message } => cmd_commit(&engine, &cwd, &message),
+        Commands::Exec {
+            name,
+            timeout,
+            json,
+            cmd,
+        } => cmd_exec(engine, &name, timeout, json, cmd),
+        Commands::Commit { message, json } => cmd_commit(&engine, &cwd, &message, json),
         Commands::Log { json } => cmd_log(&engine, json),
-        Commands::Restore { checkpoint } => cmd_restore(&engine, &checkpoint),
+        Commands::Restore { checkpoint, json } => cmd_restore(&engine, &checkpoint, json),
         Commands::Merge {
             workspaces,
             out,
@@ -193,20 +229,29 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
         ),
         Commands::Conflicts { name, json } => cmd_conflicts(&engine, name.as_deref(), json),
         Commands::Sync { name, json } => cmd_sync(&engine, &name, json),
-        Commands::Resolve { name, path, take } => {
+        Commands::Resolve {
+            name,
+            path,
+            take,
+            json,
+        } => {
             crate::merger::conflicts::take_side(&engine, &name, &path, &take)?;
-            println!("{} staged '{path}' now holds {take}'s version", "✓".green());
+            if json {
+                println!("{}", json!({"name": name, "path": path, "take": take}));
+            } else {
+                println!("{} staged '{path}' now holds {take}'s version", "✓".green());
+            }
             Ok(())
         }
-        Commands::Drop { name } => cmd_drop(&engine, &name),
-        Commands::Undo => cmd_undo(&engine),
+        Commands::Drop { name, json } => cmd_drop(&engine, &name, json),
+        Commands::Undo { json } => cmd_undo(&engine, json),
     }
 }
 
 /// The section about shadow in a project's AGENTS.md.
 const AGENTS: &str = include_str!("agents.md");
 
-fn write_agents_md(root: &Path) -> Result<()> {
+fn write_agents_md(root: &Path, json: bool) -> Result<()> {
     let path = root.join("AGENTS.md");
     let mut text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -228,15 +273,25 @@ fn write_agents_md(root: &Path) -> Result<()> {
         }
     }
     std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
-    println!("{} explained shadow in {}", "✓".green(), path.display());
+    if !json {
+        println!("{} explained shadow in {}", "✓".green(), path.display());
+    }
     Ok(())
 }
 
-fn cmd_init(engine: &Engine, agents: bool) -> Result<()> {
+fn cmd_init(engine: &Engine, agents: bool, json: bool) -> Result<()> {
     if agents {
-        write_agents_md(engine.root())?;
+        write_agents_md(engine.root(), json)?;
     }
     let fs_name = engine.fs_name();
+    if json {
+        let reflinks = !crate::co_w::fs_utils::is_problematic_fs(fs_name);
+        println!(
+            "{}",
+            json!({"root": engine.root().display().to_string(), "metadata": engine.db_path().display().to_string(), "filesystem": fs_name, "reflinks": reflinks})
+        );
+        return Ok(());
+    }
     println!("{} initialized shadow metadata", "✓".green());
     println!("  root:       {}", engine.root().display());
     println!("  metadata:   {}", engine.db_path().display());
@@ -296,7 +351,14 @@ fn named_or_here(engine: &Engine, cwd: &Path, name: Option<&str>) -> Result<Work
 }
 
 /// Say what a step on a task left it as.
-fn print_step(ws: &Workspace, text: &str) {
+fn print_step(ws: &Workspace, text: &str, json: bool) {
+    if json {
+        println!(
+            "{}",
+            json!({"name": ws.name, "state": ws.state.map(TaskState::as_str), "message": text})
+        );
+        return;
+    }
     let state = ws.state.map_or("", TaskState::as_str);
     println!("{} '{}' is {state}: {text}", "✓".green(), ws.name);
 }
@@ -305,6 +367,9 @@ fn cmd_claim(engine: &Engine, agent: Option<&str>, role: &str, json: bool) -> Re
     let agent = agent.context("claim needs --agent <name> (or SHADOW_AGENT)")?;
     let reviewer = role == "reviewer";
     let Some(ws) = engine.claim(agent, reviewer)? else {
+        if json {
+            exit_json("nothing to claim", 3);
+        }
         eprintln!("nothing to claim");
         std::process::exit(3);
     };
@@ -490,7 +555,11 @@ fn cmd_wait(
             return Ok(());
         }
         if timeout.is_some_and(|t| start.elapsed() >= t) {
-            eprintln!("still working: {}", pending.join(", "));
+            let still = format!("still working: {}", pending.join(", "));
+            if json {
+                exit_json(&still, 124);
+            }
+            eprintln!("{still}");
             std::process::exit(124);
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -562,13 +631,23 @@ fn cmd_checkout(engine: Engine, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_path(engine: &Engine, name: &str) -> Result<()> {
+fn cmd_path(engine: &Engine, name: &str, json: bool) -> Result<()> {
     let ws = engine.find(name)?;
     // Acting as a keep-alive: every path resolution refreshes the heartbeat,
     // so scripts/agents that poll `shadow path` keep the workspace active.
     engine.touch_workspace(&ws)?;
-    println!("{}", ws.path);
+    if json {
+        println!("{}", json!({"name": ws.name, "path": ws.path}));
+    } else {
+        println!("{}", ws.path);
+    }
     Ok(())
+}
+
+/// Print a failure as the JSON object `--json` promises, then exit with `code`.
+fn exit_json(message: &str, code: i32) -> ! {
+    println!("{}", json!({"error": message, "code": code}));
+    std::process::exit(code)
 }
 
 fn cmd_touch(engine: &Engine, name: &str) -> Result<()> {
@@ -783,6 +862,7 @@ fn cmd_exec(
     engine: Engine,
     name: &str,
     timeout: Option<std::time::Duration>,
+    json: bool,
     cmd: Vec<String>,
 ) -> Result<()> {
     if cmd.is_empty() {
@@ -832,70 +912,129 @@ fn cmd_exec(
     let _guard = Heartbeat::new(ws_path).start_refresher();
 
     ignore_ctrl_c();
-    let status = match timeout {
-        None => command.status(),
-        Some(limit) => run_with_timeout(&mut command, limit, &cmd[0]),
+    let (status, stdout, stderr) = run_command(&mut command, timeout, &cmd[0], json)
+        .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
+    // A timeout is 124, as with timeout(1); a stopped process has no status.
+    let code = status.map_or(124, |s| s.code().unwrap_or(1));
+    if json {
+        let (stdout, cut_out) = tail_text(&stdout);
+        let (stderr, cut_err) = tail_text(&stderr);
+        println!(
+            "{}",
+            json!({"exit_code": code, "stdout": stdout, "stderr": stderr, "timed_out": status.is_none(), "truncated": cut_out || cut_err})
+        );
     }
-    .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+    if code != 0 {
+        std::process::exit(code);
     }
     Ok(())
 }
 
-/// Run `command`; past `limit`, stop its whole process tree and exit 124 like `timeout(1)`.
-fn run_with_timeout(
+/// The last 20000 characters of a captured stream, and whether anything was cut.
+fn tail_text(bytes: &[u8]) -> (String, bool) {
+    const KEEP: usize = 20_000;
+    let text = String::from_utf8_lossy(bytes);
+    let count = text.chars().count();
+    if count <= KEEP {
+        return (text.into_owned(), false);
+    }
+    (text.chars().skip(count - KEEP).collect(), true)
+}
+
+/// Read a child's pipe on its own thread, so a full pipe never stalls the wait.
+fn read_all(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
+        bytes
+    })
+}
+
+/// Run `command` and wait for it. Past `limit`, its whole process tree is stopped and the
+/// status is `None`. With `capture`, its stdout and stderr are returned instead of shown.
+fn run_command(
     command: &mut std::process::Command,
-    limit: std::time::Duration,
+    limit: Option<std::time::Duration>,
     program: &str,
-) -> std::io::Result<std::process::ExitStatus> {
+    capture: bool,
+) -> std::io::Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
+    if limit.is_none() && !capture {
+        return Ok((Some(command.status()?), Vec::new(), Vec::new()));
+    }
     // Its own group lets the kill reach its children, but takes it out of reach of
     // Ctrl-C, so only when nobody is at the terminal.
     // shortcut: at a terminal only the command itself is stopped, not what it started.
-    let group = cfg!(unix) && !std::io::stdin().is_terminal();
+    let group = cfg!(unix) && limit.is_some() && !std::io::stdin().is_terminal();
     #[cfg(unix)]
     if group {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    if capture {
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+    }
     let mut child = command.spawn()?;
-    let start = std::time::Instant::now();
-    while start.elapsed() < limit {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+    let out = child.stdout.take().map(read_all);
+    let err = child.stderr.take().map(read_all);
+    let mut status = None;
+    if let Some(limit) = limit {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(s) = child.try_wait()? {
+                status = Some(s);
+                break;
+            }
+            if start.elapsed() >= limit {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    if let Some(status) = child.try_wait()? {
-        return Ok(status);
-    }
-    let pid = child.id().to_string();
-    let mut killer = if cfg!(windows) {
-        let mut k = std::process::Command::new("taskkill");
-        k.args(["/T", "/F", "/PID", &pid]);
-        k
     } else {
-        let mut k = std::process::Command::new("kill");
-        match group {
-            true => k.args(["-KILL", "--", &format!("-{pid}")]),
-            false => k.args(["-KILL", &pid]),
+        status = Some(child.wait()?);
+    }
+    if status.is_none() {
+        let pid = child.id().to_string();
+        let mut killer = if cfg!(windows) {
+            let mut k = std::process::Command::new("taskkill");
+            k.args(["/T", "/F", "/PID", &pid]);
+            k
+        } else {
+            let mut k = std::process::Command::new("kill");
+            match group {
+                true => k.args(["-KILL", "--", &format!("-{pid}")]),
+                false => k.args(["-KILL", &pid]),
+            };
+            k
         };
-        k
-    };
-    let _ = killer
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    child.wait()?;
-    eprintln!(
-        "'{program}' did not finish within {}s and was stopped",
-        limit.as_secs()
-    );
-    std::process::exit(124);
+        let _ = killer
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        child.wait()?;
+        if let Some(limit) = limit {
+            eprintln!(
+                "'{program}' did not finish within {}s and was stopped",
+                limit.as_secs()
+            );
+        }
+    }
+    let text =
+        |h: Option<std::thread::JoinHandle<Vec<u8>>>| h.map(|h| h.join().unwrap_or_default());
+    Ok((
+        status,
+        text(out).unwrap_or_default(),
+        text(err).unwrap_or_default(),
+    ))
 }
 
-fn cmd_commit(engine: &Engine, cwd: &std::path::Path, message: &str) -> Result<()> {
+fn cmd_commit(engine: &Engine, cwd: &std::path::Path, message: &str, json: bool) -> Result<()> {
     let commit = engine.commit(cwd, message)?;
+    if json {
+        println!("{}", json!({"id": commit.id, "message": message}));
+        return Ok(());
+    }
     println!(
         "{} checkpoint {} {}",
         "✓".green(),
@@ -943,8 +1082,12 @@ fn cmd_log(engine: &Engine, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_restore(engine: &Engine, checkpoint: &str) -> Result<()> {
+fn cmd_restore(engine: &Engine, checkpoint: &str, json: bool) -> Result<()> {
     let commit = engine.restore(checkpoint)?;
+    if json {
+        println!("{}", json!({"id": commit.id, "message": commit.message}));
+        return Ok(());
+    }
     println!(
         "{} restored checkpoint {} {}",
         "✓".green(),
@@ -998,7 +1141,10 @@ fn cmd_merge(
                 "usage: shadow merge <ws> --abort | shadow merge <ws1> <ws2> --out <new> --abort"
             ),
         };
-        if crate::merger::conflicts::abort(engine, &key)? {
+        let aborted = crate::merger::conflicts::abort(engine, &key)?;
+        if json {
+            println!("{}", json!({"merge": key, "aborted": aborted}));
+        } else if aborted {
             println!(
                 "{} aborted the merge of '{key}'; nothing was changed",
                 "✓".green()
@@ -1046,6 +1192,10 @@ fn cmd_merge(
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
+        // The report already says what conflicted; a second error object would not be one value.
+        if !report.clean {
+            std::process::exit(1);
+        }
     }
     let verb = report.kind.as_str();
     if dry_run {
@@ -1177,20 +1327,34 @@ fn cmd_sync(engine: &Engine, name: &str, json: bool) -> Result<()> {
     if report.conflicts.is_empty() {
         return Ok(());
     }
+    if json {
+        std::process::exit(1);
+    }
     anyhow::bail!(
         "sync left {} conflicted file(s); resolve them, then merge",
         report.conflicts.len()
     )
 }
 
-fn cmd_drop(engine: &Engine, name: &str) -> Result<()> {
+fn cmd_drop(engine: &Engine, name: &str, json: bool) -> Result<()> {
     engine.drop(name)?;
-    println!("{} dropped '{}'", "✓".green(), name);
+    if json {
+        println!("{}", json!({"name": name}));
+    } else {
+        println!("{} dropped '{}'", "✓".green(), name);
+    }
     Ok(())
 }
 
-fn cmd_undo(engine: &Engine) -> Result<()> {
+fn cmd_undo(engine: &Engine, json: bool) -> Result<()> {
     let op = engine.undo()?;
+    if json {
+        println!(
+            "{}",
+            json!({"operation": op.operation, "details": op.details})
+        );
+        return Ok(());
+    }
     println!(
         "{} undid: {}",
         "↶".yellow(),
