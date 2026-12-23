@@ -20,7 +20,10 @@ shadow init --agents           # makes .shadow/ and adds the agent guide to AGEN
 - **Reviewer**: claims a task in review, tests it in a private copy, approves or sends it back.
 
 Add one MCP server per agent to Claude Code. `--agent` is that agent's name
-(letters, digits, `.`, `-`, `_`). Put this in `.mcp.json` in the project:
+(letters, digits, `.`, `-`, `_`). Save each agent's server to its own file
+(`lead.mcp.json`, `w1.mcp.json`, `r1.mcp.json`) and start that agent with
+`claude --mcp-config w1.mcp.json`. One shared `.mcp.json` would give every
+session every server. The lead's file:
 
 ```json
 {
@@ -33,13 +36,13 @@ Add one MCP server per agent to Claude Code. `--agent` is that agent's name
 }
 ```
 
-Worker (one file per worker, each with its own name):
+Worker (`w1.mcp.json`; each further worker gets its own file and name):
 
 ```json
 { "mcpServers": { "shadow": { "command": "shadow", "args": ["mcp", "--worker", "--agent", "w1"] } } }
 ```
 
-Reviewer:
+Reviewer (`r1.mcp.json`):
 
 ```json
 { "mcpServers": { "shadow": { "command": "shadow", "args": ["mcp", "--reviewer", "--agent", "r1"] } } }

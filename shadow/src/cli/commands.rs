@@ -381,7 +381,10 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             take,
             json,
         } => {
-            check_lead_or_owner(&engine.find(&name)?, agent, chief)?;
+            // A merge of two workspaces is keyed `a+b`.
+            for part in name.split('+') {
+                check_lead_or_owner(&engine.find(part)?, agent, chief)?;
+            }
             crate::merger::conflicts::take_side(&engine, &name, &path, &take)?;
             if json {
                 println!("{}", json!({"name": name, "path": path, "take": take}));

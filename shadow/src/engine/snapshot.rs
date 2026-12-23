@@ -340,6 +340,8 @@ fn cached(known: Option<&Manifest>, rel: &str, path: &Path) -> Option<FileEntry>
     let fresh = old.kind != Kind::Symlink
         && md.is_file()
         && md.len() == old.size
+        // `chmod` leaves size and mtime alone.
+        && (mode_of(&md) & 0o100 != 0) == (old.kind == Kind::Executable)
         && old.mtime.is_some()
         && mtime_ns(md) == old.mtime;
     fresh.then(|| old.clone())

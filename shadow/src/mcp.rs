@@ -213,15 +213,14 @@ fn need<'a>(a: &'a Value, k: &str) -> Result<&'a str, String> {
 }
 
 fn list(a: &Value, k: &str) -> Result<Vec<String>, String> {
-    let Some(v) = a.get(k).and_then(Value::as_array) else {
+    let Some(v) = a.get(k).filter(|v| !v.is_null()) else {
         return Ok(vec![]);
     };
-    v.iter()
-        .map(|x| {
-            x.as_str()
-                .map(String::from)
-                .ok_or_else(|| format!("'{k}' must be a list of strings"))
-        })
+    let bad = || format!("'{k}' must be a list of strings");
+    v.as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|x| x.as_str().map(String::from).ok_or_else(bad))
         .collect()
 }
 
@@ -607,7 +606,7 @@ impl Session {
                 let tasks = a.get("tasks").and_then(Value::as_array).ok_or(
                     "missing argument 'tasks': pass an array of {name, brief, owner, reviews, tags}",
                 )?;
-                // Every item is checked first, so a bad one creates nothing.
+                // Argument types are checked first; the CLI checks names and tags as it goes.
                 let argv = tasks
                     .iter()
                     .map(|t| new_args(w, t))
@@ -875,6 +874,16 @@ impl Session {
 
     /// Claims a task for `role` and says what it holds, in one result.
     fn claim(&mut self, role: &str, a: &Value) -> Reply {
+        // A misspelled argument must not fall back to "any task".
+        let mut keys = a.as_object().into_iter().flat_map(|o| o.keys());
+        if let Some(k) = keys.find(|k| !["workspace", "timeout"].contains(&k.as_str())) {
+            return Err(format!("unknown argument '{k}': claim takes 'workspace'"));
+        }
+        if a.get("workspace")
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            return Err("'workspace' must be a string".into());
+        }
         let w = &self.who;
         let mut v = w.args("claim");
         v.push("--role".into());
@@ -953,7 +962,10 @@ fn new_args(w: &Who, t: &Value) -> Result<Vec<String>, String> {
         plain(o, "owner")?;
         v.push(format!("--owner={o}"));
     }
-    if let Some(n) = t.get("reviews").and_then(Value::as_u64) {
+    if let Some(r) = t.get("reviews").filter(|r| !r.is_null()) {
+        let n = r
+            .as_u64()
+            .ok_or("'reviews' must be a whole number, e.g. 2")?;
         v.push(format!("--reviews={n}"));
     }
     for tag in lists(t, "tags")? {

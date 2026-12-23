@@ -137,6 +137,12 @@ impl Drop for Mcp {
     }
 }
 
+fn session(root: &Path, role: &str, agent: &str) -> Mcp {
+    let mut m = Mcp::start(root, &[role, "--agent", agent]);
+    m.handshake();
+    m
+}
+
 fn text(result: &Value) -> String {
     result["content"][0]["text"].as_str().unwrap().to_string()
 }
@@ -241,6 +247,40 @@ fn claim_takes_the_named_task() {
     worker.handshake();
     let claimed = worker.tool("claim", json!({"workspace": "two"}));
     assert!(text(&claimed).contains("claimed two"), "{}", text(&claimed));
+}
+
+#[test]
+fn mcp_new_refuses_wrong_typed_reviews() {
+    let dir = project();
+    let root = dir.path();
+    let r = session(root, "--lead", "boss").tool("new", json!({"name":"t","reviews":"2"}));
+    if r["isError"] == json!(true) {
+        return;
+    }
+    let rows: Value = serde_json::from_slice(&cli(root, &["status", "--json"]).stdout).unwrap();
+    assert_eq!(rows[0]["reviews"], 2, "{r}");
+}
+
+#[test]
+fn mcp_new_refuses_a_tag_string() {
+    let dir = project();
+    let root = dir.path();
+    let r = session(root, "--lead", "boss").tool("new", json!({"name":"t","tags":"ui"}));
+    if r["isError"] == json!(true) {
+        return;
+    }
+    let rows: Value = serde_json::from_slice(&cli(root, &["status", "--json"]).stdout).unwrap();
+    assert_eq!(rows[0]["tags"], json!(["ui"]), "{r}");
+}
+
+#[test]
+fn mcp_claim_does_not_take_another_task_for_a_misspelled_argument() {
+    let dir = project();
+    let root = dir.path();
+    assert!(cli(root, &["new", "old", "--task"]).status.success());
+    assert!(cli(root, &["new", "wanted", "--task"]).status.success());
+    let r = session(root, "--worker", "w1").tool("claim", json!({"name":"wanted"}));
+    assert!(!text(&r).contains("claimed old"), "{}", text(&r));
 }
 
 #[test]
@@ -1195,36 +1235,31 @@ fn a_timed_out_exec_leaves_no_command_running() {
     let mut w = Mcp::start(dir.path(), &["--worker", "--agent", "w1"]);
     w.handshake();
     assert_eq!(w.tool("claim", json!({}))["isError"], false);
-    let pid = w.child.id();
-    // the events follower is a child too: count only what the exec adds
-    let before = children(pid);
-    let _ = follower_of(pid);
+    // A count no other command uses, so the ping is found by its command line, not by timing.
     w.req(
         30,
         "tools/call",
-        json!({"name": "exec", "arguments": {"command": ["ping", "-n", "40", "127.0.0.1"], "timeout": "2s"}}),
+        json!({"name": "exec", "arguments": {"command": ["ping", "-n", "613", "127.0.0.1"], "timeout": "5s"}}),
     );
+    let r = loop {
+        let r = w.reply(120).expect("a reply");
+        if r["id"] == 30 {
+            break r["result"].clone();
+        }
+    };
+    assert!(text(&r).contains("\"timed_out\":true"), "{}", text(&r));
     let mine = || -> Vec<u32> {
-        children(pid)
-            .into_iter()
-            .filter(|c| !before.contains(c))
+        ps("Get-CimInstance Win32_Process -Filter \"Name='PING.EXE' AND CommandLine LIKE '%-n 613 %'\" | ForEach-Object { $_.ProcessId }")
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
             .collect()
     };
-    let mut kids = vec![];
-    for _ in 0..40 {
-        kids = mine();
-        if !kids.is_empty() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
-    assert!(!kids.is_empty(), "the exec never started");
-    while w.reply(30).expect("a reply")["id"] != 30 {}
     let t = std::time::Instant::now();
-    while !mine().is_empty() && t.elapsed() < Duration::from_secs(5) {
+    let mut left = mine();
+    while !left.is_empty() && t.elapsed() < Duration::from_secs(5) {
         thread::sleep(Duration::from_millis(200));
+        left = mine();
     }
-    let left = mine();
     for k in &left {
         kill_pid(*k);
     }

@@ -2742,6 +2742,31 @@ fn resolve_takes_only_a_source_when_combining_workspaces() {
 }
 
 #[test]
+fn resolve_accepts_the_key_of_a_two_workspace_merge() {
+    let dir = project(&[("a.txt", "one\n")]);
+    let root = dir.path();
+    assert!(shadow(root, &["init"]).status().unwrap().success());
+    for (ws, body) in [("a", "from a\n"), ("b", "from b\n")] {
+        assert!(shadow(root, &["new", ws]).status().unwrap().success());
+        fs::write(file(&dev_named(root, ws), "a.txt"), body).unwrap();
+    }
+    assert!(
+        !shadow(root, &["merge", "a", "b", "--out", "c"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(root, &["resolve", "a+b", "a.txt", "--take", "b"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn resolve_refuses_unknown_and_escaping_paths() {
     let (proj, engine, _) = conflicted();
     drop(engine);
@@ -5218,6 +5243,35 @@ fn resolve_take_edited_keeps_the_hand_merge_and_refuses_markers() {
 }
 
 #[test]
+fn take_edited_does_not_report_success_for_an_untouched_binary_conflict() {
+    let dir = project(&[("a.txt", "one\n")]);
+    let root = dir.path();
+    assert!(shadow(root, &["init"]).status().unwrap().success());
+    fs::write(root.join("b.bin"), [0u8, 1]).unwrap();
+    assert!(shadow(root, &["new", "w"]).status().unwrap().success());
+    fs::write(file(&dev_named(root, "w"), "b.bin"), [0u8, 2]).unwrap();
+    fs::write(root.join("b.bin"), [0u8, 3]).unwrap();
+    assert!(!shadow(root, &["merge", "w"]).status().unwrap().success());
+    let out = shadow(root, &["resolve", "w", "b.bin", "--take", "edited"])
+        .output()
+        .unwrap();
+    if out.status.success() {
+        let merge = shadow(root, &["merge", "w"]).output().unwrap();
+        assert!(
+            merge.status.success(),
+            "resolve said '{}' but: {}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&merge.stderr)
+        );
+    }
+    // The staged file already holds w's version: taking it must still settle the conflict.
+    let take = ["resolve", "w", "b.bin", "--take", "w"];
+    assert!(shadow(root, &take).status().unwrap().success());
+    assert!(shadow(root, &["merge", "w"]).status().unwrap().success());
+    assert_eq!(fs::read(root.join("b.bin")).unwrap(), [0u8, 2]);
+}
+
+#[test]
 fn undoing_a_revert_does_not_bring_back_its_copy() {
     let proj = project(&[("a.txt", "a\n")]);
     let p = proj.path();
@@ -6403,4 +6457,120 @@ fn a_file_held_open_for_writing_stops_the_merge_instead_of_losing_writes() {
     assert_eq!(read(p.join("log.txt")), "head\nmore\n");
     assert!(shadow(p, &["merge", "t"]).status().unwrap().success());
     assert_eq!(read(p.join("log.txt")), "HEAD\nmore\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn undo_refuses_a_file_held_open_for_writing() {
+    let proj = project(&[("log.txt", "head\n")]);
+    let p = proj.path();
+    let w = new_ws(p, "t");
+    fs::write(w.join("log.txt"), "HEAD\n").unwrap();
+    assert!(shadow(p, &["merge", "t"]).status().unwrap().success());
+    let mut held = fs::OpenOptions::new()
+        .append(true)
+        .open(p.join("log.txt"))
+        .unwrap();
+    let out = shadow(p, &["undo"]).output().unwrap();
+    std::io::Write::write_all(&mut held, b"more\n").unwrap();
+    drop(held);
+    assert!(
+        !out.status.success(),
+        "undo replaced an open file; the project now reads {:?}",
+        read(p.join("log.txt"))
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn merge_refuses_to_delete_a_file_held_open_for_writing() {
+    let proj = project(&[("log.txt", "head\n")]);
+    let p = proj.path();
+    let w = new_ws(p, "t");
+    fs::remove_file(w.join("log.txt")).unwrap();
+    let held = fs::OpenOptions::new()
+        .append(true)
+        .open(p.join("log.txt"))
+        .unwrap();
+    let out = shadow(p, &["merge", "t"]).output().unwrap();
+    drop(held);
+    assert!(!out.status.success(), "merge deleted a file being written");
+}
+
+#[test]
+fn revert_sync_does_not_touch_a_new_workspace_with_an_old_name() {
+    let proj = project(&[("a.txt", "old\n")]);
+    let p = proj.path();
+    new_ws(p, "dev");
+    fs::write(p.join("a.txt"), "new\n").unwrap();
+    assert!(shadow(p, &["sync", "dev"]).status().unwrap().success());
+    assert!(shadow(p, &["drop", "dev"]).status().unwrap().success());
+    let fresh = new_ws(p, "dev");
+    let out = shadow(p, &["revert", "dev", "--sync"]).output().unwrap();
+    assert_eq!(read(fresh.join("a.txt")), "new\n");
+    assert!(!out.status.success());
+    let ops = json_out(p, &["log", "--ops", "--json"], 0);
+    let sync = ops.as_array().unwrap().iter();
+    let id = sync.into_iter().find(|o| o["operation"] == "sync").unwrap()["id"].clone();
+    let out = shadow(p, &["revert", "--op", id.as_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(read(fresh.join("a.txt")), "new\n");
+    assert!(!out.status.success());
+}
+
+#[test]
+fn revert_sync_refuses_a_task_in_review() {
+    let proj = project(&[("a.txt", "old\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "t", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(p, &["path", "t"]).output().unwrap();
+    let w = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    fs::write(p.join("a.txt"), "new\n").unwrap();
+    assert!(shadow(p, &["sync", "t"]).status().unwrap().success());
+    fs::write(w.join("b.txt"), "work\n").unwrap();
+    assert!(
+        shadow(p, &["promote", "t", "-m", "done"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(p, &["revert", "t", "--sync"]).output().unwrap();
+    assert_eq!(read(w.join("a.txt")), "new\n", "changed under review");
+    assert!(!out.status.success());
+}
+
+#[test]
+fn revert_sync_refuses_while_exec_runs_in_the_workspace() {
+    let proj = project(&[("a.txt", "old\n")]);
+    let p = proj.path();
+    let w = new_ws(p, "dev");
+    fs::write(p.join("a.txt"), "new\n").unwrap();
+    assert!(shadow(p, &["sync", "dev"]).status().unwrap().success());
+    let out = shadow(p, &["exec", "dev", "--", BIN, "revert", "dev", "--sync"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        read(w.join("a.txt")),
+        "new\n",
+        "changed under a running exec"
+    );
+    assert!(!out.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn status_counts_a_chmod_only_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let proj = project(&[("run.sh", "#!/bin/sh\n")]);
+    let p = proj.path();
+    let w = new_ws(p, "t");
+    fs::set_permissions(w.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    let rows = json_out(p, &["status", "--json", "--full"], 0);
+    assert!(rows.to_string().contains("\"changed_files\":1"), "{rows}");
 }

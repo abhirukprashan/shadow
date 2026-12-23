@@ -1776,7 +1776,7 @@ impl Engine {
                     .with_context(|| format!("saving the merged '{rel}'"))?;
             }
         }
-        merger::check_not_open(&self.root, writes)?;
+        merger::check_not_open(&self.root, &[writes, deletes].concat())?;
         // Something saved since the merge read the project would be lost.
         for rel in writes.iter().chain(deletes) {
             let now = match merger::occupied(&self.root, rel) {
@@ -1883,10 +1883,16 @@ impl Engine {
                 );
             }
         }
-        let (restore, remove): (Vec<String>, Vec<String>) = written
-            .keys()
-            .chain(deleted)
-            .cloned()
+        // Only what differs from the backup: a rollback must not stop at a file it never changed.
+        let mut changed = Vec::new();
+        for rel in written.keys().chain(deleted) {
+            if current(&self.root, rel)? != current(&backup, rel)? {
+                changed.push(rel.clone());
+            }
+        }
+        merger::check_not_open(&self.root, &changed)?;
+        let (restore, remove): (Vec<String>, Vec<String>) = changed
+            .into_iter()
             .partition(|rel| merger::occupied(&backup, rel));
         // `apply` moves files, so work from a copy: the backup must survive an interruption.
         let spare = self.undo_dir(op).join("restore");
@@ -1915,15 +1921,15 @@ impl Engine {
         Ok(self.db.operations()?.into_iter().rev().find_map(pick))
     }
 
-    /// The newest sync of `name`: its operation id and the synced paths.
-    pub fn latest_sync_of(&self, name: &str) -> Result<(Uuid, Vec<String>)> {
+    /// The newest sync of `ws`: its operation id and the synced paths.
+    pub fn latest_sync_of(&self, ws: &Workspace) -> Result<(Uuid, Vec<String>)> {
         self.latest_op(|op| match op.undo {
             Some(Undo::Sync {
                 workspace, paths, ..
-            }) if workspace.name == name => Some((op.id, paths)),
+            }) if workspace.id == ws.id => Some((op.id, paths)),
             _ => None,
         })?
-        .ok_or_else(|| anyhow::anyhow!("'{name}' has no sync to revert"))
+        .ok_or_else(|| anyhow::anyhow!("'{}' has no sync to revert", ws.name))
     }
 
     /// The newest merge of several workspaces into `name` (`merge --out`), as an operation id.

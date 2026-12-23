@@ -33,7 +33,7 @@ use uuid::Uuid;
 use crate::co_w::{cow, fs_utils};
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{self, Blob, FileEntry, Kind, Manifest, sha256};
-use crate::engine::workspace::{BASELINE_DIR, BASELINE_FILE, Engine};
+use crate::engine::workspace::{BASELINE_DIR, BASELINE_FILE, Engine, check_unfrozen};
 use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
 use crate::merger::merger;
 use crate::storage::models::{Details, OperationLog, Undo, Workspace};
@@ -701,7 +701,8 @@ pub fn revert(engine: &Engine, name: &str, check: Option<&Check>) -> Result<Merg
 /// Take back the newest sync of `name` inside that workspace (`revert --sync`).
 pub fn revert_sync(engine: &Engine, name: &str) -> Result<MergeReport> {
     crate::engine::workspace::validate_workspace_name(name)?;
-    let (id, paths) = engine.latest_sync_of(name)?;
+    let _turn = engine.merge_turn()?;
+    let (id, paths) = engine.latest_sync_of(&engine.find(name)?)?;
     in_place(engine, id, name, &paths, Before::Workspace)
 }
 
@@ -728,7 +729,14 @@ pub fn revert_op(engine: &Engine, prefix: &str, check: Option<&Check>) -> Result
         }) => revert_merge(engine, op.id, &workspace.name, &written, &deleted, check),
         Some(Undo::Sync {
             workspace, paths, ..
-        }) => in_place(engine, op.id, &workspace.name, &paths, Before::Workspace),
+        }) => {
+            anyhow::ensure!(
+                engine.find(&workspace.name)?.id == workspace.id,
+                "that sync was of an earlier workspace named '{}'",
+                workspace.name
+            );
+            in_place(engine, op.id, &workspace.name, &paths, Before::Workspace)
+        }
         Some(Undo::Create {
             name,
             merged: Some(_),
@@ -766,6 +774,8 @@ fn in_place(
     before: Before,
 ) -> Result<MergeReport> {
     let ws = engine.find(name)?;
+    check_unfrozen(&ws)?;
+    engine.check_idle(&ws)?;
     let dir = engine.undo_dir(id);
     let theirs = dir.join(match before {
         Before::Workspace => "ws",
@@ -1564,7 +1574,18 @@ pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<(
     // A merge conflict is edited in staging, not in the workspace.
     if side == "edited" {
         let staged = engine.staging_dir(key).join(snapshot::rel_path(path));
-        return check_edited(&staged, path);
+        check_edited(&staged, path)?;
+        // An untouched file is not saved, so the next merge would conflict again.
+        let now = Blob::read(&engine.staging_dir(key), path)?.map(|b| sha256(&b.bytes));
+        anyhow::ensure!(
+            !manifest
+                .conflicts
+                .iter()
+                .any(|c| c.path == path && c.staged_hash == now),
+            "'{path}' was not edited; change {} or take a side by name",
+            staged.display()
+        );
+        return Ok(());
     }
     anyhow::ensure!(
         side != "project" || manifest.kind != MergeKind::Integration.as_str(),
@@ -1586,6 +1607,12 @@ pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<(
             "'{side}' has no file '{path}' (it was deleted there); edit the staged file instead"
         )
     })?;
+    // Saved here too: the next merge cannot tell a side that equals the staged file from no edit.
+    for c in manifest.conflicts.iter().filter(|c| c.path == path) {
+        if is_fingerprint(&c.fingerprint) {
+            blob.write(&engine.resolutions_dir().join(&c.fingerprint), path)?;
+        }
+    }
     blob.write(&engine.staging_dir(key), path)
 }
 
@@ -1660,11 +1687,8 @@ pub struct SyncReport {
 
 /// The sync conflicts of `ws` whose files still have conflict markers.
 fn unresolved_sync_conflicts(ws: &Workspace) -> Result<Vec<String>> {
-    let Ok(raw) = fs::read(Path::new(&ws.path).join(SYNC_CONFLICTS)) else {
-        return Ok(Vec::new());
-    };
     let mut left = Vec::new();
-    for rel in serde_json::from_slice::<Vec<String>>(&raw)? {
+    for rel in sync_listing(ws)? {
         merger::sanitize_rel(&rel)?;
         let file = Path::new(&ws.path).join(snapshot::rel_path(&rel));
         if fs::read(file).is_ok_and(|b| has_marker_line(&b)) {

@@ -188,7 +188,7 @@ pub fn check_not_open(root: &Path, writes: &[String]) -> Result<()> {
             .open(&target);
         if open.is_err_and(|e| e.raw_os_error() == Some(32)) {
             anyhow::bail!(
-                "'{rel}' is open for writing in another program; nothing was merged, try again"
+                "'{rel}' is open for writing in another program; nothing was changed, try again"
             );
         }
     }
