@@ -356,7 +356,15 @@ pub(super) fn drive_queue(
             pop(engine, queue)?;
             continue;
         }
-        let report = conflicts::promote_checked(engine, &name, false, check)?;
+        let report = conflicts::promote_checked(engine, &name, false, check, &|| {
+            check_merge_names(
+                engine,
+                std::slice::from_ref(&name),
+                queue.force,
+                agent,
+                chief,
+            )
+        })?;
         if let Some(result) = &report.check {
             run.checks.push(check_row(&name, result));
         }
@@ -408,6 +416,11 @@ pub(super) fn pop(engine: &Engine, queue: &mut Queue) -> Result<()> {
 }
 
 pub(super) fn abort_queue(engine: &Engine, queue: Queue, json: bool) -> Result<()> {
+    // The running queue saves its file after every task, so removing it would not stop it.
+    anyhow::ensure!(
+        !queue_running(engine)?,
+        "a queue is running now; wait for it to stop"
+    );
     let first = queue.remaining.first().cloned();
     if let Some(name) = &first
         && let Err(e) = conflicts::abort(engine, name)

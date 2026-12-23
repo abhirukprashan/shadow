@@ -617,18 +617,20 @@ fn apply_saved_edit(
 
 /// Promotion merge: squash a workspace's HEAD into the project root.
 pub fn promote(engine: &Engine, name: &str, dry_run: bool) -> Result<MergeReport> {
-    promote_checked(engine, name, dry_run, None)
+    promote_checked(engine, name, dry_run, None, &|| Ok(()))
 }
 
 /// [`promote`] that first runs `check` on the merged result; a failing check applies nothing.
+/// `gate` is asked again once the merge has its turn, since the wait can be long.
 pub fn promote_checked(
     engine: &Engine,
     name: &str,
     dry_run: bool,
     check: Option<&Check>,
+    gate: &dyn Fn() -> Result<()>,
 ) -> Result<MergeReport> {
     let ws = engine.find(name)?;
-    merge_into_project(engine, &ws, dry_run, check)
+    merge_into_project(engine, &ws, dry_run, check, gate)
 }
 
 fn merge_into_project(
@@ -636,10 +638,14 @@ fn merge_into_project(
     ws: &Workspace,
     dry_run: bool,
     check: Option<&Check>,
+    gate: &dyn Fn() -> Result<()>,
 ) -> Result<MergeReport> {
     crate::engine::workspace::check_not_copy(ws)?;
     // Held until the merge is applied, so a checked merge reads the project it applies to.
     let _turn = (!dry_run).then(|| engine.merge_turn()).transpose()?;
+    if !dry_run {
+        gate().context("changed while waiting for another merge; run the merge again")?;
+    }
     merge_held(engine, ws, dry_run, check)
 }
 
@@ -779,6 +785,10 @@ fn in_place(
         "cannot revert in '{name}': {} changed since; nothing was changed",
         overlaps.join(", ")
     );
+    // The baseline goes back too, or the next merge would write the old files over the project.
+    if matches!(before, Before::Workspace) {
+        engine.restore_baseline(id, &ws, paths)?;
+    }
     Ok(MergeReport {
         kind: MergeKind::Promotion,
         clean: true,
@@ -869,50 +879,28 @@ fn revert_merge(
     deleted: &[String],
     check: Option<&Check>,
 ) -> Result<MergeReport> {
-    // A merge that kept its merged files reverts three-way; an older one refuses changed files.
     let merged_dir = engine.undo_dir(id).join("merged");
-    let three_way = merged_dir.exists();
-    let plan = match three_way {
-        true => None,
-        false => {
-            let (latest, _, _) = engine.latest_merge_of(name)?;
-            anyhow::ensure!(
-                latest == id,
-                "only the newest merge of '{name}' can be reverted: this one has no merged files"
-            );
-            Some(engine.revert_plan(name)?)
-        }
-    };
+    anyhow::ensure!(
+        merged_dir.exists(),
+        "that merge kept no merged files; revert is not possible"
+    );
     let backup = engine.undo_dir(id).join("root");
     let touched: Vec<String> = written.keys().chain(deleted).cloned().collect();
     let copy = copy_name(engine, name)?;
     let details = crate::storage::models::Details {
         internal: true,
+        bare: true,
         ..Details::default()
     };
     let ws = engine.create_unrecorded(&copy, None, &details, |path| {
-        if let Some((restore, remove, backup)) = &plan {
-            for rel in restore {
-                // A saved link is copied as a link, not followed.
-                cow::clone_entry(
-                    &backup.join(snapshot::rel_path(rel)),
-                    &path.join(snapshot::rel_path(rel)),
-                )
-                .with_context(|| format!("copying '{rel}' back"))?;
-            }
-            for rel in remove {
-                let _ = fs::remove_file(path.join(snapshot::rel_path(rel)));
-            }
-        }
-        if three_way {
-            three_way_inputs(path, &backup, &merged_dir, &touched)?;
-        }
-        Ok(())
+        three_way_inputs(path, &backup, &merged_dir, &touched)
     })?;
+    // The merge below can take long, and other commands remove copies that look dead.
+    let _alive = Heartbeat::new(Path::new(&ws.path)).start_refresher();
     let merged = merge_held(engine, &ws, false, check);
     // A conflict of an old merge would be listed forever with no copy to resolve it in;
     // a three-way revert keeps its copy, so that `resolve` and `merge` can settle it.
-    let keep = three_way && matches!(&merged, Ok(report) if !report.conflicts.is_empty());
+    let keep = matches!(&merged, Ok(report) if !report.conflicts.is_empty());
     if !keep && matches!(&merged, Ok(report) if !report.clean) {
         abort(engine, &ws.name)?;
     }
@@ -962,16 +950,19 @@ fn three_way_inputs(path: &Path, backup: &Path, merged: &Path, touched: &[String
     let base_file = path.join(BASELINE_FILE);
     let mut base: snapshot::Manifest = serde_json::from_slice(&fs::read(&base_file)?)?;
     let base_dir = path.join(BASELINE_DIR);
+    // Remove all first: on Windows `Foo` and `foo` are one file, and an add must survive a later remove.
+    for rel in touched {
+        remove_entry(path, rel)?;
+        remove_entry(&base_dir, rel)?;
+        base.remove(rel);
+    }
     for rel in touched {
         let rp = snapshot::rel_path(rel);
-        remove_entry(path, rel)?;
         if merger::occupied(backup, rel) {
             cow::clone_entry(&backup.join(&rp), &path.join(&rp))
                 .with_context(|| format!("copying '{rel}' back"))?;
         }
-        remove_entry(&base_dir, rel)?;
-        base.remove(rel);
-        if merged.join(&rp).symlink_metadata().is_ok() {
+        if merger::occupied(merged, rel) {
             cow::clone_entry(&merged.join(&rp), &base_dir.join(&rp))
                 .with_context(|| format!("saving the base of '{rel}'"))?;
             let entry = snapshot::entry(&base_dir.join(&rp), rel)?
@@ -1128,10 +1119,17 @@ fn finalize(
             .iter()
             .map(|s| snapshot::compute(Path::new(&s.path)))
             .collect::<Result<_>>()?;
-        let before: Vec<_> = sources
-            .iter()
-            .map(|s| engine.find(&s.name).map(|w| w.state))
-            .collect::<Result<_>>()?;
+        // By id: a revert copy is internal, so `find` would not see it.
+        let states = || {
+            sources
+                .iter()
+                .map(|s| {
+                    let all = engine.db().workspaces()?;
+                    Ok(all.into_iter().find(|w| w.id == s.id).map(|w| w.state))
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let before = states()?;
         let result = run_check(
             engine,
             check,
@@ -1162,13 +1160,7 @@ fn finalize(
             }
         }
         // The database was let go during the check: other agents may have acted.
-        let after: Vec<_> = sources
-            .iter()
-            .map(|s| engine.find(&s.name).map(|w| w.state).ok())
-            .collect();
-        if snapshot::compute(engine.root())? != seen
-            || after.into_iter().ne(before.into_iter().map(Some))
-        {
+        if snapshot::compute(engine.root())? != seen || states()? != before {
             let _ = std::fs::remove_dir_all(&staging);
             anyhow::bail!(
                 "the project or the workspace changed during the check; run the merge again"

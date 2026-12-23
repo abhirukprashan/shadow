@@ -142,6 +142,8 @@ pub struct Details {
     pub review_of: Option<Uuid>,
     /// A `merge --check` copy: see [`Workspace::internal`].
     pub internal: bool,
+    /// Start with no project files: the caller adds the few it needs (a revert copy).
+    pub bare: bool,
     pub leader: Option<String>,
     pub tags: Vec<String>,
 }

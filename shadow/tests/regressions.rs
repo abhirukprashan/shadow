@@ -3077,22 +3077,6 @@ fn revert_takes_back_one_merge_and_keeps_the_others() {
 }
 
 #[test]
-fn revert_is_refused_when_the_project_changed_the_file_since() {
-    let proj = project(&[("f.txt", "one\ntwo\nthree\n")]);
-    let p = proj.path();
-    assert!(shadow(p, &["new", "a"]).status().unwrap().success());
-    fs::write(file(&dev_named(p, "a"), "f.txt"), "ONE\ntwo\nthree\n").unwrap();
-    assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
-    forget_merged_files(p);
-    fs::write(p.join("f.txt"), "again\n").unwrap();
-
-    let out = shadow(p, &["revert", "a"]).output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("f.txt changed in the project"));
-    assert_eq!(read(p.join("f.txt")), "again\n");
-}
-
-#[test]
 fn undo_right_after_a_revert_brings_the_merge_back() {
     let proj = project(&[("f.txt", "one\ntwo\nthree\n")]);
     let p = proj.path();
@@ -4758,7 +4742,7 @@ fn revert_is_refused_when_the_undo_data_is_gone() {
 
     let out = shadow(p, &["revert", "a"]).output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("the undo data of that merge is gone"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("kept no merged files"));
     assert_eq!(read(p.join("f.txt")), "ONE\n");
     assert_eq!(read(p.join("new.txt")), "n\n");
 }
@@ -5255,14 +5239,15 @@ fn a_claim_succeeds_when_the_event_number_cannot_be_published() {
 }
 
 #[test]
-fn a_conflicting_revert_leaves_no_conflict_behind() {
+fn a_merge_without_merged_files_cannot_be_reverted() {
     let proj = project(&[("f.txt", "base\n")]);
     let p = proj.path();
     fs::write(new_ws(p, "x").join("f.txt"), "T1\n").unwrap();
     assert!(shadow(p, &["merge", "x"]).status().unwrap().success());
     forget_merged_files(p);
     fs::write(p.join("f.txt"), "ROOT\n").unwrap();
-    let _ = shadow(p, &["revert", "x"]).output().unwrap();
+    let out = shadow(p, &["revert", "x"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("kept no merged files"));
     let leftover = |dir: &str| {
         fs::read_dir(p.join(dir)).is_ok_and(|d| {
             d.flatten()
@@ -5824,4 +5809,313 @@ fn a_conflicting_revert_names_its_copy_in_json() {
     assert_eq!(out.status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["conflict_workspace"], "revert-x");
+}
+
+#[test]
+fn case_only_rename_reverts() {
+    let proj = project(&[("Foo.txt", "foo\n"), ("o.txt", "o\n")]);
+    let p = proj.path();
+    let w = new_ws(p, "t");
+    fs::rename(w.join("Foo.txt"), w.join("foo_tmp")).unwrap();
+    fs::rename(w.join("foo_tmp"), w.join("foo.txt")).unwrap();
+    assert!(shadow(p, &["merge", "t"]).status().unwrap().success());
+    let names = || {
+        let mut v: Vec<String> = fs::read_dir(p)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.to_lowercase() == "foo.txt")
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(), ["foo.txt"], "merge");
+    assert!(shadow(p, &["revert", "t"]).status().unwrap().success());
+    assert_eq!(names(), ["Foo.txt"], "revert");
+    assert_eq!(read(p.join("Foo.txt")), "foo\n");
+}
+
+#[test]
+fn an_exact_name_beats_a_folder_name_split() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    new_ws(p, "dup");
+    new_ws(p, "dup_0f0f0f0f-1111-2222-3333-444444444444");
+    let out = shadow(p, &["path", "dup_0f0f0f0f-1111-2222-3333-444444444444"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn the_not_found_hint_hides_internal_copies() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    new_ws(p, "chocolate");
+    let w = new_ws(p, "t");
+    fs::write(w.join("a.txt"), "b\n").unwrap();
+    #[cfg(windows)]
+    let slow = "ping -n 6 127.0.0.1 > nul";
+    #[cfg(not(windows))]
+    let slow = "sleep 5";
+    let mut m = shadow(p, &["merge", "t", "--check", slow]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let out = shadow(p, &["diff", "che"]).output().unwrap();
+    let _ = m.wait();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("check-"));
+}
+
+fn review_task(p: &Path) {
+    let run = |args: &[&str]| {
+        let o = shadow(p, args).output().unwrap();
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    run(&["new", "t", "--task", "--agent", "boss"]);
+    let o = shadow(p, &["path", "t"]).output().unwrap();
+    let w = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    fs::write(Path::new(&w).join("a.txt"), "changed\n").unwrap();
+    run(&["promote", "t", "-m", "m", "--agent", "w1"]);
+    run(&["claim", "--agent", "r1", "--role", "reviewer"]);
+}
+
+#[test]
+fn another_agent_cannot_use_a_review_copy_by_name() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    review_task(p);
+    for args in [
+        vec![
+            "exec",
+            "t.review-r1",
+            "--agent",
+            "r2",
+            "--",
+            BIN,
+            "--version",
+        ],
+        vec!["drop", "t.review-r1", "--agent", "r2"],
+        vec!["merge", "t.review-r1", "--agent", "r2"],
+        vec!["sync", "t.review-r1", "--agent", "r2"],
+        vec!["diff", "t.review-r1", "--agent", "r2"],
+        vec!["path", "t.review-r1", "--agent", "r2"],
+    ] {
+        assert!(!shadow(p, &args).status().unwrap().success(), "{args:?}");
+    }
+    // its reviewer and a person with no agent can
+    for agent in [&["--agent", "r1"][..], &[]] {
+        let mut args = vec!["path", "t.review-r1"];
+        args.extend(agent);
+        assert!(shadow(p, &args).status().unwrap().success(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_reviewer_whose_copy_is_gone_is_told_so() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    review_task(p);
+    assert!(
+        shadow(p, &["drop", "t.review-r1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(p, &["exec", "t", "--agent", "r1", "--", BIN, "--version"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("review copy is gone"));
+}
+
+#[test]
+fn aborting_a_conflicted_revert_drops_its_copy() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "t").join("n.txt"), "n\n").unwrap();
+    assert!(shadow(p, &["merge", "t"]).status().unwrap().success());
+    fs::write(p.join("n.txt"), "late\n").unwrap();
+    let out = shadow(p, &["revert", "t"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        shadow(p, &["merge", "revert-t", "--abort"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let st = shadow(p, &["status"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&st.stdout).contains("revert-t"));
+}
+
+#[test]
+fn a_task_demoted_while_its_merge_waits_is_not_merged() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    promoted_task(p, "t", "a.txt", "T\n");
+    approve_task(p, "t");
+    let holder = fs::File::create(p.join(".shadow/merge.lock")).unwrap();
+    holder.lock().unwrap();
+    let child = shadow(p, &["merge", "t"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(
+        as_agent(p, "carol", &["demote", "t", "-m", "no"])
+            .status
+            .success()
+    );
+    drop(holder);
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("while waiting for another merge"));
+    assert_eq!(read(p.join("a.txt")), "a\n");
+}
+
+const SEVEN: &str = "1\n2\n3\n4\n5\n6\n7\n";
+
+#[test]
+fn reverting_a_sync_keeps_the_project_changes_at_the_next_merge() {
+    let proj = project(&[("a.txt", SEVEN), ("w.txt", "w\n")]);
+    let p = proj.path();
+    let w = new_ws(p, "t");
+    fs::write(p.join("a.txt"), "ROOT\n2\n3\n4\n5\n6\n7\n").unwrap();
+    assert!(shadow(p, &["sync", "t"]).status().unwrap().success());
+    assert!(
+        shadow(p, &["revert", "t", "--sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(w.join("a.txt")), SEVEN);
+    fs::write(w.join("w.txt"), "worker\n").unwrap();
+    assert!(shadow(p, &["merge", "t"]).status().unwrap().success());
+    assert_eq!(read(p.join("a.txt")), "ROOT\n2\n3\n4\n5\n6\n7\n");
+    assert_eq!(read(p.join("w.txt")), "worker\n");
+}
+
+#[test]
+fn syncs_and_merges_out_can_be_reverted_after_other_operations() {
+    let proj = project(&[("a.txt", SEVEN), ("b.txt", "b\n")]);
+    let p = proj.path();
+    let s = new_ws(p, "s");
+    fs::write(p.join("a.txt"), "R\n2\n3\n4\n5\n6\n7\n").unwrap();
+    assert!(shadow(p, &["sync", "s"]).status().unwrap().success());
+    fs::write(new_ws(p, "x").join("b.txt"), "X\n").unwrap();
+    new_ws(p, "y");
+    assert!(
+        shadow(p, &["merge", "x", "y", "--out", "o"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for later in ["l1", "l2"] {
+        new_ws(p, later);
+    }
+    assert!(
+        shadow(p, &["revert", "s", "--sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(s.join("a.txt")), SEVEN);
+    assert!(shadow(p, &["revert", "o"]).status().unwrap().success());
+}
+
+#[test]
+fn a_conflicting_revert_copy_holds_only_the_touched_files() {
+    let proj = project(&[("a.txt", "a\n"), ("keep.txt", "k\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "t").join("n.txt"), "n\n").unwrap();
+    assert!(shadow(p, &["merge", "t"]).status().unwrap().success());
+    fs::write(p.join("n.txt"), "late\n").unwrap();
+    assert!(!shadow(p, &["revert", "t"]).status().unwrap().success());
+    let copy = json_out(p, &["path", "revert-t", "--json"], 0);
+    let dir = Path::new(copy["path"].as_str().unwrap());
+    assert!(!dir.join("keep.txt").exists() && !dir.join("a.txt").exists());
+}
+
+#[test]
+fn a_slow_revert_check_keeps_its_copy_alive() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "t").join("a.txt"), "T\n").unwrap();
+    assert!(shadow(p, &["merge", "t"]).status().unwrap().success());
+    #[cfg(windows)]
+    let slow = "ping -n 96 127.0.0.1 > nul";
+    #[cfg(not(windows))]
+    let slow = "sleep 95";
+    let mut child = shadow(p, &["revert", "t", "--check", slow])
+        .spawn()
+        .unwrap();
+    // Every command cleans up copies whose heartbeat is older than 90 s.
+    std::thread::sleep(std::time::Duration::from_secs(93));
+    assert!(shadow(p, &["status"]).status().unwrap().success());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(read(p.join("a.txt")), "a\n");
+}
+
+#[test]
+fn a_reviewers_diff_shows_what_the_task_changed() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    review_task(p);
+    let out = shadow(p, &["diff", "t", "--agent", "r1"]).output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("a.txt"));
+}
+
+#[test]
+fn a_running_queue_cannot_be_aborted() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    for (n, f) in [("q1", "q1.txt"), ("q2", "q2.txt")] {
+        promoted_task(p, n, f, "x\n");
+        approve_task(p, n);
+    }
+    #[cfg(windows)]
+    let slow = "ping -n 5 127.0.0.1 > nul";
+    #[cfg(not(windows))]
+    let slow = "sleep 4";
+    let mut queue = shadow(p, &["merge", "--approved", "--check", slow])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let out = shadow(p, &["merge", "--approved", "--abort"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a queue is running now"));
+    assert!(queue.wait().unwrap().success());
+    assert_eq!(read(p.join("q2.txt")), "x\n");
+}
+
+#[test]
+fn killed_writes_of_the_event_and_queue_files_are_cleaned_up() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    new_ws(p, "t");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+    let junk: Vec<PathBuf> = ["events.seq.99.0.tmp", "merge-queue.json.99.0.tmp"]
+        .iter()
+        .map(|n| p.join(".shadow").join(n))
+        .collect();
+    for j in &junk {
+        fs::write(j, "x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(j)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+    assert!(shadow(p, &["status"]).status().unwrap().success());
+    assert!(junk.iter().all(|j| !j.exists()));
 }

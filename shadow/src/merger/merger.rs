@@ -216,6 +216,13 @@ pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String])
         retry_busy(|| fs::rename(&staged, &target))
             .with_context(|| format!("moving '{rel}' into place"))?;
     }
+    for rel in writes {
+        let target = root.join(rel_path(rel));
+        anyhow::ensure!(
+            target.symlink_metadata().is_ok(),
+            "'{rel}' is missing after the merge"
+        );
+    }
     Ok(())
 }
 

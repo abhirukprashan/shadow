@@ -422,7 +422,7 @@ impl Engine {
         let alive = Heartbeat::new(&ws_path).start_refresher();
         self.db.release()?;
         if let Err(e) = self
-            .fill(name, &base_dir, &ws_path)
+            .fill(name, &base_dir, &ws_path, details.bare)
             .and_then(|()| extra(&ws_path))
             .and_then(|()| self.check_new_name(name))
         {
@@ -466,15 +466,23 @@ impl Engine {
     }
 
     /// Fill a new workspace directory from `base_dir`.
-    fn fill(&self, name: &str, base_dir: &Path, ws_path: &Path) -> Result<()> {
+    fn fill(&self, name: &str, base_dir: &Path, ws_path: &Path, bare: bool) -> Result<()> {
         let baseline = ws_path.join(BASELINE_DIR);
-        let manifest = cow::materialize(base_dir, &baseline, ws_path)
-            .with_context(|| format!("copying '{name}' from base"))?;
-
-        // Always the project's packages, even for a stacked workspace: links to
-        // a parent's would break once the parent is merged or dropped.
-        cow::link_packages(&self.root, ws_path)
-            .with_context(|| format!("linking installed packages into '{name}'"))?;
+        let manifest = match bare {
+            true => {
+                fs::create_dir_all(&baseline)?;
+                Manifest::new()
+            }
+            false => {
+                let manifest = cow::materialize(base_dir, &baseline, ws_path)
+                    .with_context(|| format!("copying '{name}' from base"))?;
+                // Always the project's packages, even for a stacked workspace: links to
+                // a parent's would break once the parent is merged or dropped.
+                cow::link_packages(&self.root, ws_path)
+                    .with_context(|| format!("linking installed packages into '{name}'"))?;
+                manifest
+            }
+        };
 
         // Git run in here finds no repository instead of acting on the project.
         fs::write(
@@ -501,24 +509,40 @@ impl Engine {
 
     pub fn find(&self, name: &str) -> Result<Workspace> {
         // Every name-based command lands here, so checking up front covers
-        // them all in one place. A folder name `<name>_<uuid>` (as in the path) is accepted too.
-        let (base, id) = match name.rsplit_once('_').map(|(b, t)| (b, Uuid::parse_str(t))) {
-            Some((b, Ok(id))) if !b.is_empty() => (b, Some(id)),
-            _ => (name, None),
-        };
-        validate_workspace_name(base)?;
+        // them all in one place. A folder name `<name>_<uuid>` (as in the path) is accepted too,
+        // but only when no workspace has the exact name.
         let all = self.list()?;
-        let found = all
+        let active = |w: &&Workspace| w.status == WorkspaceStatus::Active;
+        let exact = all
             .iter()
-            .filter(|w| w.name == base && w.status == WorkspaceStatus::Active)
-            .filter(|w| id.is_none_or(|id| w.id == id))
+            .filter(active)
+            .filter(|w| w.name == name)
             .max_by_key(|w| w.created_at);
+        let (base, found) = match exact {
+            Some(ws) => (name, Some(ws)),
+            None => {
+                let (base, id) = match name.rsplit_once('_').map(|(b, t)| (b, Uuid::parse_str(t))) {
+                    Some((b, Ok(id))) if !b.is_empty() => (b, Some(id)),
+                    _ => (name, None),
+                };
+                validate_workspace_name(base)?;
+                let found = all
+                    .iter()
+                    .filter(active)
+                    .filter(|w| w.name == base)
+                    .filter(|w| id.is_none_or(|id| w.id == id))
+                    .max_by_key(|w| w.created_at);
+                (base, found)
+            }
+        };
         match found {
-            Some(ws) => Ok(ws.clone()),
+            Some(ws) if self.may_use(ws) => Ok(ws.clone()),
+            Some(ws) => anyhow::bail!("'{}' is the review copy of another agent", ws.name),
             None => {
                 let mut similar: Vec<&str> = all
                     .iter()
-                    .filter(|w| w.status == WorkspaceStatus::Active)
+                    .filter(|w| w.status == WorkspaceStatus::Active && w.name != name)
+                    .filter(|w| w.review_of.is_none() || self.may_use(w))
                     .map(|w| w.name.as_str())
                     .filter(|n| n.contains(base) || base.contains(n) || n.get(..3) == base.get(..3))
                     .collect();
@@ -540,9 +564,26 @@ impl Engine {
             Some(agent)
                 if same(ws.reviewer.as_deref(), agent) && ws.state == Some(TaskState::Review) =>
             {
-                self.find(&review_copy_name(&ws.name, agent))
+                let copy = review_copy_name(&ws.name, agent);
+                self.find(&copy).map_err(|_| {
+                    anyhow::anyhow!(
+                        "your review copy is gone: run `shadow claim --role reviewer` again"
+                    )
+                })
             }
             _ => Ok(ws),
+        }
+    }
+
+    /// A review copy is used by its reviewer, or by the chief, or with no agent named.
+    fn may_use(&self, ws: &Workspace) -> bool {
+        match (ws.review_of, self.actor.as_deref()) {
+            (None, _) | (_, None) => true,
+            _ if self.chief => true,
+            (Some(_), Some(agent)) => ws
+                .name
+                .to_ascii_lowercase()
+                .ends_with(&format!(".review-{}", agent.to_ascii_lowercase())),
         }
     }
 
@@ -1461,7 +1502,11 @@ impl Engine {
         let merges: Vec<Uuid> = ops
             .iter()
             .rev()
-            .filter(|op| matches!(op.undo, Some(Undo::Promote { .. })))
+            .filter(|op| match &op.undo {
+                Some(Undo::Promote { .. } | Undo::Sync { .. }) => true,
+                Some(Undo::Create { merged, .. }) => merged.is_some(),
+                _ => false,
+            })
             .take(KEEP_MERGE_FILES)
             .map(|op| op.id)
             .collect();
@@ -1846,35 +1891,32 @@ impl Engine {
         self.db.put_workspace(ws)
     }
 
+    /// What `pick` makes of the newest operation it accepts.
+    fn latest_op<T>(&self, pick: impl Fn(OperationLog) -> Option<T>) -> Result<Option<T>> {
+        Ok(self.db.operations()?.into_iter().rev().find_map(pick))
+    }
+
     /// The newest sync of `name`: its operation id and the synced paths.
     pub fn latest_sync_of(&self, name: &str) -> Result<(Uuid, Vec<String>)> {
-        self.db
-            .operations()?
-            .into_iter()
-            .rev()
-            .find_map(|op| match op.undo {
-                Some(Undo::Sync {
-                    workspace, paths, ..
-                }) if workspace.name == name => Some((op.id, paths)),
-                _ => None,
-            })
-            .ok_or_else(|| anyhow::anyhow!("'{name}' has no sync to revert"))
+        self.latest_op(|op| match op.undo {
+            Some(Undo::Sync {
+                workspace, paths, ..
+            }) if workspace.name == name => Some((op.id, paths)),
+            _ => None,
+        })?
+        .ok_or_else(|| anyhow::anyhow!("'{name}' has no sync to revert"))
     }
 
     /// The newest merge of several workspaces into `name` (`merge --out`), as an operation id.
     pub fn latest_integration_of(&self, name: &str) -> Result<Uuid> {
-        self.db
-            .operations()?
-            .into_iter()
-            .rev()
-            .find_map(|op| match op.undo {
-                Some(Undo::Create {
-                    name: out,
-                    merged: Some(_),
-                }) if out == name => Some(op.id),
-                _ => None,
-            })
-            .ok_or_else(|| anyhow::anyhow!("'{name}' has no merge to revert"))
+        self.latest_op(|op| match op.undo {
+            Some(Undo::Create {
+                name: out,
+                merged: Some(_),
+            }) if out == name => Some(op.id),
+            _ => None,
+        })?
+        .ok_or_else(|| anyhow::anyhow!("'{name}' has no merge to revert"))
     }
 
     /// The operation whose id starts with `prefix` (the id, or its first characters).
@@ -1894,56 +1936,41 @@ impl Engine {
 
     /// The operation id, written files and deleted files of the latest merge of `name`.
     pub fn latest_merge_of(&self, name: &str) -> Result<(Uuid, Manifest, Vec<String>)> {
-        let latest = self
-            .db
-            .operations()?
-            .into_iter()
-            .rev()
-            .find_map(|op| match op.undo {
-                Some(Undo::Promote {
-                    workspace,
-                    written,
-                    deleted,
-                    ..
-                }) if workspace.name == name => Some((op.id, written, deleted)),
-                _ => None,
-            });
-        latest.ok_or_else(|| anyhow::anyhow!("'{name}' has no merge to revert"))
+        self.latest_op(|op| match op.undo {
+            Some(Undo::Promote {
+                workspace,
+                written,
+                deleted,
+                ..
+            }) if workspace.name == name => Some((op.id, written, deleted)),
+            _ => None,
+        })?
+        .ok_or_else(|| anyhow::anyhow!("'{name}' has no merge to revert"))
     }
 
-    /// The files the latest merge of `ws` changed: those to bring back from before it (`restore`)
-    /// and those it created (`remove`), with the folder holding the old files. Refused, and nothing
-    /// changes, when the project changed one of them since the merge.
-    pub fn revert_plan(&self, name: &str) -> Result<(Vec<String>, Vec<String>, PathBuf)> {
-        let (id, written, deleted) = self.latest_merge_of(name)?;
-        let backup = self.undo_dir(id).join("root");
-        // Without the saved files, a missing backup cannot tell a created file from an old one.
-        anyhow::ensure!(
-            self.undo_dir(id).exists() && deleted.iter().all(|rel| merger::occupied(&backup, rel)),
-            "the undo data of that merge is gone; revert is not possible"
-        );
-        let (mut restore, mut remove, mut changed) = (Vec::new(), Vec::new(), Vec::new());
-        for rel in written.keys().chain(&deleted) {
-            let now = match merger::occupied(&self.root, rel) {
-                true => snapshot::entry(&self.root.join(snapshot::rel_path(rel)), rel)?,
-                false => None,
+    /// Put back the baseline entries of `paths` that sync `op` of `ws` moved (`revert --sync`).
+    pub fn restore_baseline(&self, op: Uuid, ws: &Workspace, paths: &[String]) -> Result<()> {
+        let Some(Undo::Sync { baseline, .. }) = self.operation(&op.to_string())?.undo else {
+            anyhow::bail!("operation {op} is not a sync");
+        };
+        let ws_dir = PathBuf::from(&self.locate(ws.clone()).path);
+        let file = ws_dir.join(BASELINE_FILE);
+        let mut current: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
+        for rel in paths {
+            put_back(
+                &self.undo_dir(op).join("base"),
+                &ws_dir.join(BASELINE_DIR),
+                rel,
+            )?;
+            match baseline.get(rel) {
+                Some(entry) => current.insert(rel.clone(), entry.clone()),
+                None => current.remove(rel),
             };
-            if now.as_ref() != written.get(rel) {
-                changed.push(rel.clone());
-            } else if merger::occupied(&backup, rel) {
-                restore.push(rel.clone());
-            } else {
-                remove.push(rel.clone());
-            }
         }
-        if !changed.is_empty() {
-            anyhow::bail!(
-                "cannot revert the merge of '{}': {} changed in the project since it; nothing was changed",
-                name,
-                changed.join(", ")
-            );
-        }
-        Ok((restore, remove, backup))
+        Ok(crate::co_w::fs_utils::write_atomic(
+            &file,
+            &serde_json::to_vec(&current)?,
+        )?)
     }
 
     /// The filesystem name for this project's root (cached at open).

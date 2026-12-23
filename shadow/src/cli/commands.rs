@@ -1237,7 +1237,7 @@ fn changed_files(ws: &Workspace) -> Option<usize> {
 }
 
 fn cmd_diff(engine: Engine, name: &str, json: bool, path: Option<&str>) -> Result<()> {
-    let ws = engine.find(name).and_then(|ws| engine.for_caller(ws))?;
+    let ws = engine.find(name)?;
     // Only files are read from here on, so release the database for other commands.
     let _reading = engine.reading_lock()?;
     drop(engine);
@@ -1714,11 +1714,20 @@ fn cmd_merge(
         };
         check_leads(engine, workspaces, agent, chief)?;
         let aborted = crate::merger::conflicts::abort(engine, &key)?;
+        // A revert copy with conflicts is only for settling them: drop it with them.
+        let dropped = key.starts_with("revert-") && engine.find(&key).is_ok();
+        if dropped {
+            engine.drop(&key)?;
+        }
         if json {
-            println!("{}", json!({"merge": key, "aborted": aborted}));
-        } else if aborted {
             println!(
-                "{} aborted the merge of '{key}'; nothing was changed",
+                "{}",
+                json!({"merge": key, "aborted": aborted, "dropped": dropped})
+            );
+        } else if aborted {
+            let copy = if dropped { " and dropped its copy" } else { "" };
+            println!(
+                "{} aborted the merge of '{key}'{copy}; nothing was changed",
                 "✓".green()
             );
         } else {
@@ -1735,7 +1744,9 @@ fn cmd_merge(
                 command,
                 timeout: check_timeout,
             });
-            conflicts::promote_checked(engine, &workspaces[0], dry_run, check.as_ref())?
+            conflicts::promote_checked(engine, &workspaces[0], dry_run, check.as_ref(), &|| {
+                check_merge_names(engine, workspaces, force, agent, chief)
+            })?
         }
         (2, Some(out)) => {
             warn_if_large(engine);
@@ -1964,7 +1975,7 @@ fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<()> {
         anyhow::bail!(
             "the revert conflicts with the project in {}; nothing was reverted. Resolve them with \
              `shadow conflicts {copy}` and `shadow resolve {copy} <path> --take ...`, then \
-             `shadow merge {copy}` (or `shadow merge {copy} --abort`)",
+             `shadow merge {copy}` (or `shadow merge {copy} --abort`, which also drops the copy)",
             files.join(", ")
         );
     }

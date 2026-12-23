@@ -57,6 +57,7 @@ pub fn is_temp_leftover(name: &str) -> bool {
         && RESERVED_DIRS
             .iter()
             .chain(RESERVED_FILES)
+            .chain(&["events.seq", "merge-queue.json"])
             .any(|r| name.starts_with(&format!("{r}.")))
 }
 
