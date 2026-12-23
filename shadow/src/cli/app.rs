@@ -53,6 +53,7 @@ pub enum Commands {
     },
     /// Create a workspace: a separate copy of the project to work in.
     New {
+        /// The workspace name.
         name: String,
         /// Start from another workspace instead of the project.
         #[arg(long)]
@@ -78,6 +79,7 @@ pub enum Commands {
         /// Tag the workspace (repeatable): `claim --tag` and `status --tag` select by tags.
         #[arg(long = "tag", value_name = "TAG")]
         tags: Vec<String>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -85,7 +87,9 @@ pub enum Commands {
     ///
     /// Without a name, the workspace containing the current folder is used.
     Promote {
+        /// The workspace; the current folder if omitted.
         name: Option<String>,
+        /// A one-line message saying why.
         #[arg(short, long)]
         message: String,
         /// Print the result as JSON.
@@ -96,7 +100,9 @@ pub enum Commands {
     ///
     /// Once enough reviewers approve, the task is approved and can merge.
     Approve {
+        /// The workspace name.
         name: String,
+        /// A one-line message saying why.
         #[arg(short, long)]
         message: String,
         /// Print the result as JSON.
@@ -105,7 +111,9 @@ pub enum Commands {
     },
     /// Send a task in review back to working, with the reviewer's findings.
     Demote {
+        /// The workspace name.
         name: String,
+        /// A one-line message saying why.
         #[arg(short, long)]
         message: String,
         /// Print the result as JSON.
@@ -114,7 +122,9 @@ pub enum Commands {
     },
     /// Mark a task as failed. Only its owner may. Without a name, uses the current folder.
     Fail {
+        /// The workspace; the current folder if omitted.
         name: Option<String>,
+        /// A one-line message saying why.
         #[arg(short, long)]
         message: String,
         /// Print the result as JSON.
@@ -125,17 +135,21 @@ pub enum Commands {
     ///
     /// Exit 3 when there is nothing to claim. A reviewer gets a copy to test in.
     Claim {
+        /// Claim as a `worker` (a task needing an owner) or a `reviewer` (a task in review).
         #[arg(long, value_parser = ["worker", "reviewer"], default_value = "worker")]
         role: String,
         /// Only a task with all of these tags (repeatable).
         #[arg(long = "tag", value_name = "TAG")]
         tags: Vec<String>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Give a claimed task back to the queue (its owner, or the reviewer it is reserved for).
     Release {
+        /// The workspace name.
         name: String,
+        /// A one-line message saying why.
         #[arg(short, long)]
         message: String,
         /// Print the result as JSON.
@@ -144,6 +158,7 @@ pub enum Commands {
     },
     /// Give a task to another agent, who becomes its owner. The leader only.
     Reassign {
+        /// The task.
         name: String,
         /// The agent that takes the task over.
         to: String,
@@ -156,7 +171,9 @@ pub enum Commands {
     },
     /// Show a task's brief, state and notes; with `--agent` and no name, that agent's tasks.
     Task {
+        /// The task; with `--agent`, that agent's tasks if omitted.
         name: Option<String>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -165,6 +182,7 @@ pub enum Commands {
     /// Without names, waits for every active workspace that has a task state.
     /// Exit 124 when the timeout passes first.
     Wait {
+        /// The workspaces to wait for; all active tasks when none.
         names: Vec<String>,
         /// Stop waiting after this long: a number with s, m or h (e.g. 90, 5m).
         #[arg(long, value_parser = parse_duration)]
@@ -175,6 +193,7 @@ pub enum Commands {
         /// Only tasks with all of these tags (repeatable), when no names are given.
         #[arg(long = "tag", value_name = "TAG")]
         tags: Vec<String>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -202,32 +221,44 @@ pub enum Commands {
         /// With --follow: stop when this process ends (used by `shadow mcp`).
         #[arg(long, hide = true, value_name = "PID")]
         exit_with: Option<u32>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Set or remove the tags of a workspace (`--add` and `--remove`, repeatable).
     Tag {
+        /// The workspace name.
         name: String,
+        /// A tag to add (repeatable).
         #[arg(long, value_name = "TAG")]
         add: Vec<String>,
+        /// A tag to remove (repeatable).
         #[arg(long, value_name = "TAG")]
         remove: Vec<String>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Open a shell in a workspace. Scripts get its path printed instead.
-    Checkout { name: String },
+    Checkout {
+        /// The workspace to enter.
+        name: String,
+    },
     /// Print the workspace directory path (keep-alive: refreshes its heartbeat).
     ///
     /// Intended for scripts and agents: `cd "$(shadow path <name>)"`.
     Path {
+        /// The workspace name.
         name: String,
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Refresh a workspace's heartbeat without entering it.
-    Touch { name: String },
+    Touch {
+        /// The workspace to keep alive.
+        name: String,
+    },
     /// List the workspaces and how many files each has changed.
     #[command(alias = "list")]
     Status {
@@ -237,6 +268,7 @@ pub enum Commands {
         /// Only tasks led by this leader.
         #[arg(long, value_name = "LEADER")]
         leader: Option<String>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
         /// With `--json`: also the brief and the notes of each task.
@@ -245,6 +277,7 @@ pub enum Commands {
     },
     /// Show what a workspace changed since it was created.
     Diff {
+        /// The workspace name.
         name: String,
         /// Print only the changed paths, as JSON.
         #[arg(long)]
@@ -255,6 +288,7 @@ pub enum Commands {
     },
     /// Run a command in a workspace: `shadow exec <name> -- <command>`.
     Exec {
+        /// The workspace name.
         name: String,
         /// Stop the command after this long: a number with s, m or h (e.g. 90, 5m).
         #[arg(long, value_parser = parse_duration)]
@@ -265,12 +299,15 @@ pub enum Commands {
         /// Stop the command when this process ends (used by `shadow mcp`).
         #[arg(long, hide = true, value_name = "PID")]
         exit_with: Option<u32>,
+        /// The command and its arguments, after `--`.
         #[arg(last = true)]
         cmd: Vec<String>,
     },
     /// Save the current files of the workspace (named, or the one you are in) as a checkpoint.
     Commit {
+        /// The workspace; the current folder if omitted.
         name: Option<String>,
+        /// What this checkpoint holds.
         #[arg(short, long)]
         message: String,
         /// Print the result as JSON.
@@ -279,8 +316,10 @@ pub enum Commands {
     },
     /// List checkpoints, or with `--ops` the operations (their ids are for `revert --op`).
     Log {
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
+        /// List operations instead of checkpoints.
         #[arg(long)]
         ops: bool,
     },
@@ -288,6 +327,7 @@ pub enum Commands {
     ///
     /// The current files are saved as a checkpoint first.
     Restore {
+        /// The checkpoint id, or a prefix of it.
         checkpoint: String,
         /// Print the result as JSON.
         #[arg(long)]
@@ -305,6 +345,7 @@ pub enum Commands {
         /// One workspace promotes into the root; several promote in the order
         /// given; two with `--out` integrate into a new workspace.
         workspaces: Vec<String>,
+        /// Name of the new workspace that two merged workspaces make.
         #[arg(long)]
         out: Option<String>,
         /// Show what the merge would do; change nothing.
@@ -328,13 +369,16 @@ pub enum Commands {
         /// Stop the check after this long: a number with s, m or h (default 10m).
         #[arg(long, value_parser = parse_duration)]
         check_timeout: Option<Duration>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
     /// List the conflicts of pending merges (`<a>+<b>` names an integration) and the
     /// sync conflicts of workspaces (kind `sync`).
     Conflicts {
+        /// Only this workspace.
         name: Option<String>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -343,8 +387,11 @@ pub enum Commands {
     /// Overwrites the staged file; run the merge again to apply it. For a sync conflict
     /// the sides are `workspace` (its own version) or `project`.
     Resolve {
+        /// The workspace (or `<a>+<b>`) with the conflict.
         name: String,
+        /// The file, relative to the project.
         path: String,
+        /// Whose version wins: `project` or a source workspace (`workspace` for a sync conflict).
         #[arg(long)]
         take: String,
         /// Print the result as JSON.
@@ -366,6 +413,7 @@ pub enum Commands {
         /// Clean-sync every active task that is idle and not in review.
         #[arg(long, conflicts_with_all = ["name", "clean_only"])]
         all: bool,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -386,11 +434,13 @@ pub enum Commands {
         /// Stop the check after this long: a number with s, m or h (default 10m).
         #[arg(long, value_parser = parse_duration)]
         check_timeout: Option<Duration>,
+        /// Print the result as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Remove a workspace without merging it. `undo` brings it back.
     Drop {
+        /// The workspace to remove.
         name: String,
         /// Print the result as JSON.
         #[arg(long)]

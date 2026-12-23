@@ -372,7 +372,8 @@ mod tests {
         std::fs::set_permissions(&ro, perm).unwrap();
 
         let (base, ws) = (dir.path().join("base"), dir.path().join("ws"));
-        let manifest = materialize(&src, &base, &ws).unwrap();
+        let mut manifest = materialize(&src, &base, &ws).unwrap();
+        manifest.values_mut().for_each(|e| e.mtime = None);
         assert_eq!(manifest.len(), 3);
         assert_eq!(manifest, snapshot::compute(&base).unwrap());
         assert_eq!(manifest, snapshot::compute(&ws).unwrap());

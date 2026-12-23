@@ -42,6 +42,9 @@ pub struct FileEntry {
     /// Missing in baselines written by older versions.
     #[serde(default)]
     pub kind: Kind,
+    /// Modified time (ns) of the workspace copy when the baseline was made; lets `status` skip hashing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u64>,
 }
 
 /// A tracked path's content, as used while merging.
@@ -166,7 +169,12 @@ pub fn entry(path: &Path, rel: &str) -> Result<Option<FileEntry>> {
     } else {
         hash_file(path).with_context(|| format!("reading {}", path.display()))?
     };
-    Ok(Some(FileEntry { size, hash, kind }))
+    Ok(Some(FileEntry {
+        size,
+        hash,
+        kind,
+        mtime: None,
+    }))
 }
 
 /// Permission bits of the tracked file at `rel` below `dir`. Links have none of their own.
@@ -210,7 +218,13 @@ pub fn copy_entry(src: &Path, rel: &str, base: &Path, ws: &Path) -> Result<Optio
         }
         (format!("{:x}", hasher.finalize()), size)
     };
-    Ok(Some(FileEntry { size, hash, kind }))
+    let mtime = fs::metadata(ws).ok().and_then(mtime_ns);
+    Ok(Some(FileEntry {
+        size,
+        hash,
+        kind,
+        mtime,
+    }))
 }
 
 impl Blob {
@@ -310,6 +324,27 @@ pub fn rel_path(rel: &str) -> PathBuf {
     PathBuf::from(rel)
 }
 
+/// Modified time in ns since the epoch.
+fn mtime_ns(md: Metadata) -> Option<u64> {
+    let t = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(t.as_nanos()).ok()
+}
+
+fn cached(known: Option<&Manifest>, rel: &str, path: &Path) -> Option<FileEntry> {
+    let old = known?.get(rel)?;
+    let md = fs::symlink_metadata(path).ok()?;
+    let fresh = old.kind != Kind::Symlink
+        && md.is_file()
+        && md.len() == old.size
+        && old.mtime.is_some()
+        && mtime_ns(md) == old.mtime;
+    fresh.then(|| old.clone())
+}
+
 /// Compute a manifest for the tree rooted at `root`, skipping engine-internal
 /// files and directories.
 ///
@@ -317,6 +352,13 @@ pub fn rel_path(rel: &str) -> PathBuf {
 /// files in parallel across all cores. Each file is streamed through SHA-256
 /// in 64 KiB chunks, so peak memory stays constant regardless of file size.
 pub fn compute(root: &Path) -> Result<Manifest> {
+    compute_with(root, None)
+}
+
+/// Like [`compute`], but a file whose size and modified time match its entry in `known`
+/// keeps that entry unhashed.
+// shortcut: an edit that keeps size and mtime is missed, fine for a count
+fn compute_with(root: &Path, known: Option<&Manifest>) -> Result<Manifest> {
     let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
     if !root.exists() {
         return Ok(Manifest::new());
@@ -333,9 +375,11 @@ pub fn compute(root: &Path) -> Result<Manifest> {
 
     let entries = files
         .par_iter()
-        .filter_map(|(rel, path)| match entry(path, rel) {
-            Ok(found) => found.map(|e| Ok((rel.clone(), e))),
-            Err(e) => Some(Err(e)),
+        .filter_map(|(rel, path)| {
+            match cached(known, rel, path).map_or_else(|| entry(path, rel), |e| Ok(Some(e))) {
+                Ok(found) => found.map(|e| Ok((rel.clone(), e))),
+                Err(e) => Some(Err(e)),
+            }
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -405,6 +449,12 @@ pub fn baseline(ws_dir: &Path) -> Result<Manifest> {
 /// What a workspace changed since its baseline, read from its files alone.
 pub fn workspace_changes(ws_dir: &Path) -> Result<Vec<Change>> {
     Ok(diff(&baseline(ws_dir)?, &compute(ws_dir)?))
+}
+
+/// Like [`workspace_changes`], but skips hashing files that kept their size and modified time.
+pub fn workspace_changes_quick(ws_dir: &Path) -> Result<Vec<Change>> {
+    let base = baseline(ws_dir)?;
+    Ok(diff(&base, &compute_with(ws_dir, Some(&base))?))
 }
 
 #[cfg(test)]

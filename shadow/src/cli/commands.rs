@@ -8,7 +8,7 @@ use crate::cli::process::{
 use crate::cli::queue::*;
 use crate::co_w::cargo::reuse_dependencies;
 use crate::engine::heartbeat::Heartbeat;
-use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes};
+use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes, workspace_changes_quick};
 use crate::engine::workspace::{
     BASELINE_DIR, Engine, MAX_TAGS, agent_name, check_lead, check_lead_or_owner, check_unfrozen,
     review_copy_name, same, validate_tag,
@@ -1240,7 +1240,7 @@ fn changed_files(ws: &Workspace) -> Option<usize> {
     if gone(ws) {
         return None;
     }
-    Some(workspace_changes(Path::new(&ws.path)).ok()?.len())
+    Some(workspace_changes_quick(Path::new(&ws.path)).ok()?.len())
 }
 
 fn cmd_diff(engine: Engine, name: &str, json: bool, path: Option<&str>) -> Result<()> {

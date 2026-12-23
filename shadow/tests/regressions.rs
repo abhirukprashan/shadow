@@ -6049,15 +6049,22 @@ fn a_slow_revert_check_keeps_its_copy_alive() {
     fs::write(new_ws(p, "t").join("a.txt"), "T\n").unwrap();
     assert!(shadow(p, &["merge", "t"]).status().unwrap().success());
     #[cfg(windows)]
-    let slow = "ping -n 96 127.0.0.1 > nul";
+    let slow = "ping -n 7 127.0.0.1 > nul";
     #[cfg(not(windows))]
-    let slow = "sleep 95";
+    let slow = "sleep 6";
     let mut child = shadow(p, &["revert", "t", "--check", slow])
+        .env("SHADOW_STALE_SECS", "4")
         .spawn()
         .unwrap();
-    // Every command cleans up copies whose heartbeat is older than 90 s.
-    std::thread::sleep(std::time::Duration::from_secs(93));
-    assert!(shadow(p, &["status"]).status().unwrap().success());
+    // Every command cleans up copies whose heartbeat is older than 4 s here.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert!(
+        shadow(p, &["status"])
+            .env("SHADOW_STALE_SECS", "4")
+            .status()
+            .unwrap()
+            .success()
+    );
     assert!(child.wait().unwrap().success());
     assert_eq!(read(p.join("a.txt")), "a\n");
 }
@@ -6118,4 +6125,76 @@ fn killed_writes_of_the_event_and_queue_files_are_cleaned_up() {
     }
     assert!(shadow(p, &["status"]).status().unwrap().success());
     assert!(junk.iter().all(|j| !j.exists()));
+}
+
+#[test]
+fn every_command_flag_and_argument_has_help_text() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let text = |args: &[&str]| {
+        let out = shadow(p, args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let top = text(&["--help"]);
+    let cmds = top
+        .lines()
+        .skip_while(|l| !l.starts_with("Commands:"))
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .filter(|c| c != "help");
+    let mut seen = 0;
+    for cmd in cmds {
+        seen += 1;
+        let help = text(&[cmd.as_str(), "--help"]);
+        let lines: Vec<&str> = help.lines().collect();
+        for (i, line) in lines.iter().enumerate() {
+            // Help may wrap to the next line; none leaves the next line empty or another flag.
+            let next = lines.get(i + 1).map_or("", |l| l.trim());
+            let t = line.trim();
+            let bare = (t.starts_with('-') || t.starts_with('<'))
+                && !t.contains("  ")
+                && (next.is_empty() || next.starts_with('-') || next.starts_with('<'))
+                && !t.starts_with("-h,");
+            assert!(!bare, "`{cmd} --help` has no help for: {t}");
+        }
+    }
+    assert!(seen >= 25);
+}
+
+fn changed_count(p: &Path) -> i64 {
+    json_out(p, &["status", "--json"], 0)[0]["changed_files"]
+        .as_i64()
+        .unwrap()
+}
+
+#[test]
+fn status_counts_edited_added_and_deleted_files() {
+    let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let p = proj.path();
+    let ws = new_ws(p, "t");
+    assert_eq!(changed_count(p), 0);
+    // Same size, so only the modified time or content tells.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(ws.join("a.txt"), "X\n").unwrap();
+    fs::remove_file(ws.join("b.txt")).unwrap();
+    fs::write(ws.join("d.txt"), "d\n").unwrap();
+    assert_eq!(changed_count(p), 3);
+}
+
+#[test]
+fn status_works_on_a_baseline_without_modified_times() {
+    let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let p = proj.path();
+    let ws = new_ws(p, "t");
+    let file = ws.join(".shadow-baseline.json");
+    let raw = read(&file);
+    assert!(raw.contains("mtime"));
+    let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    for entry in json.as_object_mut().unwrap().values_mut() {
+        entry.as_object_mut().unwrap().remove("mtime");
+    }
+    fs::write(&file, json.to_string()).unwrap();
+    fs::write(ws.join("a.txt"), "X\n").unwrap();
+    assert_eq!(changed_count(p), 1);
 }

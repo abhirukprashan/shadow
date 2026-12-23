@@ -15,11 +15,21 @@ use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
-/// How often an owner is expected to refresh its heartbeat.
-pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// A heartbeat older than this marks the workspace as idle (90 s).
+pub fn heartbeat_ttl() -> Duration {
+    // test hook
+    let secs = std::env::var("SHADOW_STALE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&n| n >= 3)
+        .unwrap_or(90);
+    Duration::from_secs(secs)
+}
 
-/// A heartbeat older than this marks the workspace as idle.
-pub const HEARTBEAT_TTL: Duration = Duration::from_secs(90);
+/// How often an owner is expected to refresh its heartbeat: a third of the TTL.
+pub fn heartbeat_interval() -> Duration {
+    heartbeat_ttl() / 3
+}
 
 /// Name of the per-workspace liveness file.
 pub const LOCK_FILE: &str = ".shadow-lock";
@@ -55,11 +65,12 @@ impl Heartbeat {
         Ok(())
     }
 
-    /// Whether the heartbeat exists and is younger than [`HEARTBEAT_TTL`].
+    /// Whether the heartbeat exists and is younger than [`heartbeat_ttl`].
     pub fn is_alive(&self) -> bool {
         self.last_timestamp()
             .map(|ts| {
-                Utc::now().signed_duration_since(ts).num_seconds() < HEARTBEAT_TTL.as_secs() as i64
+                Utc::now().signed_duration_since(ts).num_seconds()
+                    < heartbeat_ttl().as_secs() as i64
             })
             .unwrap_or(false)
     }
@@ -77,7 +88,7 @@ impl Heartbeat {
     }
 
     /// Start a background thread that refreshes this heartbeat every
-    /// [`HEARTBEAT_INTERVAL`] until the returned guard is dropped.
+    /// [`heartbeat_interval`] until the returned guard is dropped.
     ///
     /// Used around long-running operations (`checkout` subshells, `exec`
     /// commands) so workspaces in active use never look idle, no matter
@@ -87,7 +98,7 @@ impl Heartbeat {
         let _ = self.write();
         let (stop, stopped) = mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
-            while stopped.recv_timeout(HEARTBEAT_INTERVAL) == Err(RecvTimeoutError::Timeout) {
+            while stopped.recv_timeout(heartbeat_interval()) == Err(RecvTimeoutError::Timeout) {
                 let _ = self.write();
             }
         });
@@ -149,7 +160,7 @@ mod tests {
         let hb = Heartbeat::new(dir.path());
         let guard = hb.clone().start_refresher();
         assert!(hb.is_alive());
-        // Drop must return quickly (well under HEARTBEAT_INTERVAL).
+        // Drop must return quickly (well under the interval).
         let started = std::time::Instant::now();
         drop(guard);
         assert!(started.elapsed() < Duration::from_secs(5));

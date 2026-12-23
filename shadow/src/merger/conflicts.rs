@@ -468,6 +468,7 @@ fn merge_onto(
                         size: blob.bytes.len() as u64,
                         hash: sha256(&blob.bytes),
                         kind: blob.kind,
+                        mtime: None,
                     };
                     (Some(entry), prior_label)
                 }
