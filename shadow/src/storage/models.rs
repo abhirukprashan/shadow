@@ -168,6 +168,11 @@ pub struct Event {
     pub leader: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Owner and reviewer when the event was written, so `events --agent` still finds dropped tasks.
+    #[serde(default)]
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub reviewer: Option<String>,
 }
 
 /// An entry in the append-only operation log, used for `shadow undo`.

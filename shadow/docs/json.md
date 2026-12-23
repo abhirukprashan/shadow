@@ -40,8 +40,8 @@ Notation: `string`, `bool`, `int`, `array<T>`, `T|null`.
 - `new` → `{name: string, path: string, parent: string|null, owner: string|null, description: string|null}`
 - `promote`, `approve`, `demote`, `fail`, `release` → `{name: string, state: string|null, message: string}`
 - `reassign` → `{name: string, owner: string}`
-- `claim` → `{name: string, role: "worker"|"reviewer", path: string, brief: string|null, synced: array<string>, needs_sync: array<string>, leader: string|null, tags: array<string>}`
-  (for a reviewer, `path` is the review copy; `synced`/`needs_sync` are the catch-up with the project for a worker)
+- `claim` → `{name: string, role: "worker"|"reviewer", path: string, review: string|null, brief: string|null, synced: array<string>, needs_sync: array<string>, leader: string|null, tags: array<string>}`
+  (for a reviewer, `path` is the review copy and `review` its usable name, e.g. `t.review-r1`; `synced` are the files brought in from the project and `needs_sync` the files that conflict with it, for a worker; the text output says "brought in N change(s)" and "conflicts with the project")
 - `task <name>` → `{name, state: string|null, owner: string|null, reviewer: string|null, approvals: array<string>, reviews: int, brief: string|null, notes: array<object>, role: string|null, leader: string|null, tags: array<string>}`
 - `task` (no name, with `--agent`) → `array<{name: string, state: string|null, role: string}>`
 - `wait` → `array<{name: string, state: string, summary: string|null, changed_files: int|null}>`

@@ -7,6 +7,7 @@
 //! workspace owns a `.shadow-lock` file whose fresh timestamp marks it alive.
 //! A stale heartbeat means nobody has used the workspace for a while.
 
+use crate::co_w::fs_utils::write_atomic;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use std::fs;
@@ -50,7 +51,7 @@ impl Heartbeat {
         let data = HeartbeatData {
             timestamp: Utc::now(),
         };
-        fs::write(&self.path, serde_json::to_vec(&data)?)?;
+        write_atomic(&self.path, &serde_json::to_vec(&data)?)?;
         Ok(())
     }
 
@@ -65,13 +66,14 @@ impl Heartbeat {
 
     pub fn last_timestamp(&self) -> Option<DateTime<Utc>> {
         let raw = fs::read(&self.path).ok()?;
-        serde_json::from_slice::<HeartbeatData>(&raw)
-            .ok()
-            .map(|d| d.timestamp)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
+        match serde_json::from_slice::<HeartbeatData>(&raw) {
+            Ok(d) => Some(d.timestamp),
+            // Unparsable (e.g. read while being written): the file's own time is the next best answer.
+            Err(_) => fs::metadata(&self.path)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(DateTime::<Utc>::from),
+        }
     }
 
     /// Start a background thread that refreshes this heartbeat every
@@ -124,6 +126,14 @@ mod tests {
         hb.write().unwrap();
         assert!(hb.is_alive());
         assert!(hb.last_timestamp().is_some());
+    }
+
+    #[test]
+    fn an_empty_heartbeat_counts_by_its_modified_time() {
+        let dir = tempdir().unwrap();
+        let hb = Heartbeat::new(dir.path());
+        fs::write(&hb.path, b"").unwrap();
+        assert!(hb.is_alive());
     }
 
     #[test]

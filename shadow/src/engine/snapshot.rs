@@ -61,7 +61,7 @@ impl PartialEq for Blob {
 }
 
 pub fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[cfg(unix)]
@@ -208,7 +208,7 @@ pub fn copy_entry(src: &Path, rel: &str, base: &Path, ws: &Path) -> Result<Optio
         for file in [&a, &b] {
             file.set_permissions(md.permissions())?;
         }
-        (hex::encode(hasher.finalize()), size)
+        (format!("{:x}", hasher.finalize()), size)
     };
     Ok(Some(FileEntry { size, hash, kind }))
 }

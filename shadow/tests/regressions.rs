@@ -3083,6 +3083,7 @@ fn revert_is_refused_when_the_project_changed_the_file_since() {
     assert!(shadow(p, &["new", "a"]).status().unwrap().success());
     fs::write(file(&dev_named(p, "a"), "f.txt"), "ONE\ntwo\nthree\n").unwrap();
     assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
+    forget_merged_files(p);
     fs::write(p.join("f.txt"), "again\n").unwrap();
 
     let out = shadow(p, &["revert", "a"]).output().unwrap();
@@ -3951,6 +3952,47 @@ fn a_queue_skips_a_task_demoted_during_an_earlier_check() {
 }
 
 #[test]
+fn a_reviewer_skips_a_task_whose_review_copy_name_is_too_long() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    // 49 characters: its review copy name would be 66, past the 64 limit.
+    let long = "fix-login-redirect-for-expired-sessions-on-mobile";
+    promoted_task(p, long, "l.txt", "l\n");
+    promoted_task(p, "short", "s.txt", "s\n");
+    let claimed = as_agent(p, "reviewer1", &["claim", "--role", "reviewer", "--json"]);
+    assert!(
+        claimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+    let row: serde_json::Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    assert_eq!(row["name"], "short");
+}
+
+#[test]
+fn continue_skips_a_task_demoted_while_the_queue_was_stopped() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    promoted_task(p, "t2", "t2.txt", "2\n");
+    approve_task(p, "t2");
+    fs::write(new_ws(p, "p1").join("f.txt"), "P1\n").unwrap();
+    fs::write(p.join("f.txt"), "ROOT\n").unwrap();
+    let stopped = shadow(p, &["merge", "p1", "t2"]).output().unwrap();
+    assert_eq!(stopped.status.code(), Some(1));
+    assert!(
+        shadow(p, &["demote", "t2", "-m", "found"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(p.join(".shadow/staging/p1/f.txt"), "RESOLVED\n").unwrap();
+    let done = json_out(p, &["merge", "--continue", "--json"], 0);
+    assert_eq!(done["merged"], serde_json::json!(["p1"]));
+    assert_eq!(done["skipped"][0]["workspace"], "t2");
+    assert!(!p.join("t2.txt").exists());
+}
+
+#[test]
 fn a_check_that_changes_its_workspace_merges_nothing() {
     let proj = project(&[("a.txt", "a\n")]);
     let p = proj.path();
@@ -4814,4 +4856,972 @@ fn two_readers_see_the_same_event_sequence() {
     let second = events_of(p, &["--since", "0"]);
     assert!(!first.is_empty());
     assert_eq!(first, second);
+}
+
+#[test]
+fn events_since_the_largest_number_is_empty() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(events_of(proj.path(), &["--since", "18446744073709551615"]).is_empty());
+}
+
+#[test]
+fn a_wait_sees_a_promotion_made_by_another_process() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_named(p, "dev"), "a.txt"), "b\n").unwrap();
+    let waiting = shadow(p, &["wait", "dev", "--timeout", "120s", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "done"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = waiting.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("review"));
+}
+
+#[test]
+fn a_dropped_task_still_matches_its_owner_in_events() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "t1", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(as_agent(p, "bob", &["claim"]).status.success());
+    assert!(shadow(p, &["drop", "t1"]).status().unwrap().success());
+    let bob = events_of(p, &["--agent", "bob"]);
+    assert!(
+        bob.iter()
+            .any(|e| e["kind"] == "dropped" && e["workspace"] == "t1"),
+        "{bob:?}"
+    );
+}
+
+#[test]
+fn events_name_the_agent_that_ran_each_command() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "dev"]).status().unwrap().success());
+    assert!(shadow(p, &["new", "old"]).status().unwrap().success());
+    assert!(
+        as_agent(p, "bob", &["tag", "dev", "--add", "ui"])
+            .status
+            .success()
+    );
+    assert!(as_agent(p, "bob", &["drop", "old"]).status.success());
+    let bob = events_of(p, &["--agent", "bob"]);
+    assert!(
+        bob.iter()
+            .any(|e| e["kind"] == "tagged" && e["workspace"] == "dev"),
+        "{bob:?}"
+    );
+    assert!(
+        bob.iter()
+            .any(|e| e["kind"] == "dropped" && e["by"] == "bob"),
+        "{bob:?}"
+    );
+}
+
+#[test]
+fn event_text_is_one_line_and_at_most_2_kib() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let scratch = tempfile::tempdir().unwrap();
+    let brief = scratch.path().join("brief.md");
+    fs::write(
+        &brief,
+        format!("first\nsecond\u{1b}[31m {}", "x".repeat(60 * 1024)),
+    )
+    .unwrap();
+    let brief = brief.display().to_string();
+    assert!(
+        shadow(
+            proj.path(),
+            &["new", "dev", "--task", "--brief-file", &brief]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let created = events_of(proj.path(), &["--workspace", "dev"]);
+    let text = created[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("first second"), "{text}");
+    assert!(!text.contains('\n') && !text.contains('\u{1b}'), "{text:?}");
+    assert!(text.len() <= 2048, "{}", text.len());
+}
+
+#[test]
+fn undo_of_a_drop_and_a_tag_write_events() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "dev"]).status().unwrap().success());
+    assert!(
+        shadow(p, &["tag", "dev", "--add", "ui"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(shadow(p, &["drop", "dev"]).status().unwrap().success());
+    assert!(shadow(p, &["undo"]).status().unwrap().success());
+    let all = events_of(p, &["--workspace", "dev"]);
+    let kinds: Vec<&str> = all.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"tagged"), "{kinds:?}");
+    assert!(kinds.contains(&"dropped"), "{kinds:?}");
+    assert!(kinds.contains(&"undone"), "{kinds:?}");
+}
+
+#[test]
+fn a_queue_send_back_writes_only_sent_back() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_named(p, "dev"), "a.txt"), "b\n").unwrap();
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "wrote it"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "bob", &["approve", "dev", "-m", "fine"])
+            .status
+            .success()
+    );
+    let _ = shadow(p, &["merge", "--approved", "--check", "exit 3"])
+        .output()
+        .unwrap();
+    let kinds: Vec<String> = events_of(p, &["--workspace", "dev"])
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "sent_back").count(),
+        1,
+        "{kinds:?}"
+    );
+    assert!(!kinds.iter().any(|k| k == "demoted"), "{kinds:?}");
+}
+
+#[test]
+fn default_events_are_the_last_twenty_for_the_filter() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "dev"]).status().unwrap().success());
+    for i in 0..25 {
+        assert!(
+            shadow(p, &["new", &format!("w{i}")])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let dev = events_of(p, &["--workspace", "dev"]);
+    assert_eq!(dev.len(), 1, "{dev:?}");
+}
+
+#[test]
+fn an_empty_agent_name_is_an_error() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let out = shadow(p, &["--agent", "", "new", "x"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the agent name is empty"));
+    let out = shadow(p, &["new", "y"])
+        .env("SHADOW_AGENT", "")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the agent name is empty"));
+}
+
+#[test]
+fn undo_of_a_led_task_needs_its_leader() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "t1", "--task", "--agent", "l1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!as_agent(p, "bob", &["undo"]).status.success());
+    assert!(as_agent(p, "l1", &["undo"]).status.success());
+}
+
+#[test]
+fn sync_of_a_led_task_needs_its_leader() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "t1", "--task", "--agent", "l1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!as_agent(p, "bob", &["sync", "t1"]).status.success());
+}
+
+#[test]
+fn a_worker_syncs_and_resolves_its_own_led_task() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "t1", "--task", "--agent", "l1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(as_agent(p, "w1", &["claim"]).status.success());
+    let out = as_agent(p, "w1", &["sync", "t1"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = as_agent(p, "w1", &["resolve", "t1", "a.txt", "--take", "project"]);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("led by"));
+}
+
+#[test]
+fn tags_given_to_new_are_deduplicated_ignoring_case() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(
+            p,
+            &[
+                "new", "dev", "--task", "--tag", "ui", "--tag", "UI", "--tag", "ui"
+            ]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    assert_eq!(dev_named(p, "dev").tags, vec!["ui".to_string()]);
+}
+
+#[test]
+fn a_sync_conflict_is_listed_and_resolved_with_take() {
+    let proj = project(&[("a.txt", "base\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_named(p, "dev"), "a.txt"), "ws\n").unwrap();
+    fs::write(p.join("a.txt"), "root\n").unwrap();
+    assert!(!shadow(p, &["sync", "dev"]).status().unwrap().success());
+
+    let out = shadow(p, &["conflicts", "dev", "--json"]).output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "sync" && r["path"] == "a.txt"),
+        "{rows}"
+    );
+    assert!(
+        shadow(p, &["resolve", "dev", "a.txt", "--take", "workspace"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(file(&dev_named(p, "dev"), "a.txt")), "ws\n");
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "done"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn undoing_a_revert_does_not_bring_back_its_copy() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "dev"]).status().unwrap().success());
+    fs::write(file(&dev_named(p, "dev"), "a.txt"), "b\n").unwrap();
+    assert!(shadow(p, &["merge", "dev"]).status().unwrap().success());
+    assert!(shadow(p, &["revert", "dev"]).status().unwrap().success());
+    assert_eq!(read(p.join("a.txt")), "a\n");
+    assert!(shadow(p, &["undo"]).status().unwrap().success());
+    assert_eq!(read(p.join("a.txt")), "b\n");
+    let leftovers: Vec<String> = fs::read_dir(p.join(".shadow-workspaces"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("revert-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn status_keeps_the_name_column_to_the_name() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--tag", "ui", "--agent", "l1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(p, &["status"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    let row = lines
+        .iter()
+        .position(|l| l.starts_with("dev"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        !lines[row].contains("lead:") && !lines[row].contains("tags:"),
+        "{text}"
+    );
+    let notes = lines[row + 1];
+    assert!(notes.starts_with("  "), "{text}");
+    assert!(
+        notes.contains("lead: l1") && notes.contains("tags: ui"),
+        "{text}"
+    );
+}
+
+#[test]
+fn abort_and_resolve_of_a_led_task_need_its_leader() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "t1", "--task", "--agent", "l1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = as_agent(p, "bob", &["merge", "t1", "--abort"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("led by 'l1'"));
+    let out = as_agent(p, "bob", &["resolve", "t1", "a.txt", "--take", "project"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("led by 'l1'"));
+}
+
+#[test]
+fn a_claim_succeeds_when_the_event_number_cannot_be_published() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "t1", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // A directory where events.seq goes makes every publish fail.
+    fs::remove_file(p.join(".shadow/events.seq")).unwrap();
+    fs::create_dir(p.join(".shadow/events.seq")).unwrap();
+    let out = as_agent(p, "alice", &["claim"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(task_row(p, "t1")["owner"], "alice");
+}
+
+#[test]
+fn a_conflicting_revert_leaves_no_conflict_behind() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("f.txt"), "T1\n").unwrap();
+    assert!(shadow(p, &["merge", "x"]).status().unwrap().success());
+    forget_merged_files(p);
+    fs::write(p.join("f.txt"), "ROOT\n").unwrap();
+    let _ = shadow(p, &["revert", "x"]).output().unwrap();
+    let leftover = |dir: &str| {
+        fs::read_dir(p.join(dir)).is_ok_and(|d| {
+            d.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("revert-"))
+        })
+    };
+    assert!(!leftover(".shadow/conflicts"));
+    assert!(!leftover(".shadow/staging"));
+}
+
+#[test]
+fn a_merge_waits_for_another_merge_instead_of_failing() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("x.txt"), "x\n").unwrap();
+    let holder = fs::File::create(p.join(".shadow/merge.lock")).unwrap();
+    holder.lock().unwrap();
+    let mut child = shadow(p, &["merge", "x"]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(child.try_wait().unwrap().is_none());
+    drop(holder);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(read(p.join("x.txt")), "x\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sync_that_fails_halfway_leaves_files_and_baseline_as_they_were() {
+    use std::os::unix::fs::PermissionsExt;
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::create_dir(p.join("sub")).unwrap();
+    fs::write(p.join("sub/b.txt"), "b\n").unwrap();
+    let ws = new_ws(p, "t1");
+    fs::write(p.join("a.txt"), "A2\n").unwrap();
+    fs::write(p.join("sub/b.txt"), "B2\n").unwrap();
+    let baseline = ws.join(".shadow-baseline.json");
+    let before = fs::read(&baseline).unwrap();
+    let sub = ws.join("sub");
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = shadow(p, &["sync", "t1"]).output().unwrap();
+    fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(read(ws.join("a.txt")), "a\n");
+    assert_eq!(read(ws.join("sub/b.txt")), "b\n");
+    assert_eq!(fs::read(&baseline).unwrap(), before);
+}
+
+#[test]
+fn leftover_temp_files_are_not_project_changes() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let w = new_ws(p, "a");
+    for n in [
+        ".shadow-lock.99.0.tmp",
+        ".shadow-baseline.json.99.0.tmp",
+        ".shadow-sync-conflicts.json.99.0.tmp",
+    ] {
+        fs::write(w.join(n), "junk").unwrap();
+    }
+    fs::write(w.join("a.txt"), "A\n").unwrap();
+    let d = shadow(p, &["diff", "a"]).output().unwrap();
+    let out = String::from_utf8_lossy(&d.stdout).into_owned();
+    assert!(!out.contains(".tmp"), "tmp shows as change: {out}");
+    assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
+    assert!(!p.join(".shadow-lock.99.0.tmp").exists());
+    assert_eq!(read(p.join("a.txt")), "A\n");
+}
+
+#[test]
+fn stale_temp_leftovers_are_removed_when_the_engine_opens() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let old = p.join(".shadow-lock.99.0.tmp");
+    let fresh = p.join(".shadow-baseline.json.99.1.tmp");
+    fs::write(&old, "junk").unwrap();
+    fs::write(&fresh, "junk").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+    fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    new_ws(p, "t");
+    assert!(!old.exists(), "stale temp file survived");
+    assert!(fresh.exists(), "recent temp file was removed");
+}
+
+#[test]
+fn events_since_a_pruned_seq_say_what_was_lost() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    for n in ["t1", "t2", "t3", "t4"] {
+        new_ws(p, n);
+    }
+    let db = shadow::storage::db::Db::open(&p.join(".shadow/metadata.redb")).unwrap();
+    db.prune_events(1).unwrap();
+    drop(db);
+    let out = shadow(p, &["events", "--since", "1", "--json"])
+        .output()
+        .unwrap();
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let v: serde_json::Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(v["gap"], true, "{first}");
+    assert!(v["oldest"].as_u64().unwrap() > 2, "{first}");
+}
+
+#[test]
+fn a_single_merge_waits_for_a_running_queue() {
+    let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let p = proj.path();
+    promoted_task(p, "a", "a.txt", "A\n");
+    approve_task(p, "a");
+    promoted_task(p, "c", "c.txt", "C\n");
+    approve_task(p, "c");
+    fs::write(new_ws(p, "b").join("b.txt"), "B\n").unwrap();
+    let slow = if cfg!(windows) {
+        "ping -n 3 127.0.0.1 >nul"
+    } else {
+        "sleep 2"
+    };
+    let mut queue = shadow(p, &["merge", "--approved", "--check", slow])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    let single = shadow(p, &["merge", "b"]).output().unwrap();
+    assert!(
+        single.status.success(),
+        "{}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    assert!(queue.wait().unwrap().success());
+    assert_eq!(read(p.join("a.txt")), "A\n");
+    assert_eq!(read(p.join("b.txt")), "B\n");
+    assert_eq!(read(p.join("c.txt")), "C\n");
+}
+
+#[test]
+fn reviewer_claim_names_its_review_copy_and_exec_and_diff_use_it() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    promoted_task(p, "t", "a.txt", "T\n");
+    let claimed = as_agent(p, "r1", &["claim", "--role", "reviewer", "--json"]);
+    assert!(
+        claimed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claimed.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    assert_eq!(v["review"], "t.review-r1");
+    let path = v["path"].as_str().unwrap();
+    assert!(Path::new(path).join("a.txt").exists());
+    let ex = as_agent(p, "r1", &["exec", "t", "--", BIN, "--help"]);
+    let err = String::from_utf8_lossy(&ex.stderr).into_owned();
+    assert!(ex.status.success(), "{err}");
+    assert!(
+        err.contains(&format!("running in t.review-r1 ({path})")),
+        "{err}"
+    );
+    let d = as_agent(p, "r1", &["diff", "t"]);
+    assert!(d.status.success(), "{}", String::from_utf8_lossy(&d.stderr));
+}
+
+#[test]
+fn workspaces_are_found_by_folder_name_and_misspellings_get_hints() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let folder = new_ws(p, "t1")
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(shadow(p, &["diff", &folder]).status().unwrap().success());
+    let bad = shadow(p, &["diff", "t"]).output().unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("did you mean t1?"));
+}
+
+#[test]
+fn list_is_an_alias_of_status() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    new_ws(p, "t1");
+    assert!(shadow(p, &["list"]).status().unwrap().success());
+}
+
+#[test]
+fn promote_says_what_went_in_and_who_takes_it_next() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let made = json_out(p, &["new", "t", "--task", "--json"], 0);
+    fs::write(
+        Path::new(made["path"].as_str().unwrap()).join("t.txt"),
+        "T\n",
+    )
+    .unwrap();
+    let out = as_agent(p, "alice", &["promote", "t", "-m", "done"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains(
+            "'t' is in review: 1 file(s) (t.txt); a reviewer takes it with `shadow claim --role reviewer`"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn claim_says_what_it_brought_in_from_the_project() {
+    let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(p.join("b.txt"), "B2\n").unwrap();
+    let out = as_agent(p, "alice", &["claim"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("brought in 1 change(s) from the project: b.txt"),
+        "{text}"
+    );
+    assert!(text.contains("use `shadow diff dev`"), "{text}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_busy_workspace_folder_says_to_run_the_merge_again() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let proj = project(&[("a.txt", "a\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    fs::write(file(&ws, "a.txt"), "ws\n").unwrap();
+    let held = fs::File::options()
+        .read(true)
+        .share_mode(3)
+        .open(file(&ws, "a.txt"))
+        .unwrap();
+    let err = format!(
+        "{:#}",
+        conflicts::promote(&engine, "dev", false).unwrap_err()
+    );
+    assert!(
+        err.contains("close the program using it, then run the merge again"),
+        "{err}"
+    );
+    drop(held);
+}
+
+/// Eight lines `A1` to `H1`, with the given lines replaced.
+fn lines_with(changes: &[(usize, &str)]) -> String {
+    let mut lines: Vec<String> = "A1 B1 C1 D1 E1 F1 G1 H1"
+        .split(' ')
+        .map(String::from)
+        .collect();
+    for (i, text) in changes {
+        lines[*i] = text.to_string();
+    }
+    lines.iter().map(|l| format!("{l}\n")).collect()
+}
+
+/// Merge `a` (line A) and then `b` (line H) into the project, so `a` is an older merge.
+fn merge_a_then_b(p: &Path) {
+    promoted_task(p, "a", "calc.txt", &lines_with(&[(0, "A2")]));
+    approve_task(p, "a");
+    assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
+    promoted_task(p, "b", "calc.txt", &lines_with(&[(0, "A2"), (7, "H2")]));
+    approve_task(p, "b");
+    assert!(shadow(p, &["merge", "b"]).status().unwrap().success());
+}
+
+#[test]
+fn revert_of_an_older_merge_is_three_way_and_keeps_later_work() {
+    let base = lines_with(&[]);
+    let proj = project(&[("calc.txt", base.as_str())]);
+    let p = proj.path();
+    merge_a_then_b(p);
+    let out = shadow(p, &["revert", "a"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(read(p.join("calc.txt")), lines_with(&[(7, "H2")]));
+}
+
+#[test]
+fn revert_that_overlaps_a_later_edit_conflicts_and_changes_nothing_until_resolved() {
+    let base = lines_with(&[]);
+    let proj = project(&[("calc.txt", base.as_str())]);
+    let p = proj.path();
+    promoted_task(p, "a", "calc.txt", &lines_with(&[(0, "A2")]));
+    approve_task(p, "a");
+    assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
+    promoted_task(p, "c", "calc.txt", &lines_with(&[(0, "C")]));
+    approve_task(p, "c");
+    assert!(shadow(p, &["merge", "c"]).status().unwrap().success());
+
+    let out = shadow(p, &["revert", "a"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("conflicts with the project"), "{err}");
+    assert_eq!(read(p.join("calc.txt")), lines_with(&[(0, "C")]));
+
+    let start = err.find("shadow conflicts ").unwrap() + "shadow conflicts ".len();
+    let copy: String = err[start..].chars().take_while(|c| *c != '`').collect();
+    assert_eq!(copy, "revert-a", "{err}");
+    let take = shadow(p, &["resolve", &copy, "calc.txt", "--take", &copy])
+        .output()
+        .unwrap();
+    assert!(
+        take.status.success(),
+        "{}",
+        String::from_utf8_lossy(&take.stderr)
+    );
+    assert!(shadow(p, &["merge", &copy]).status().unwrap().success());
+    assert_eq!(read(p.join("calc.txt")), lines_with(&[]));
+}
+
+#[test]
+fn undo_right_after_a_three_way_revert_restores_the_project() {
+    let base = lines_with(&[]);
+    let proj = project(&[("calc.txt", base.as_str())]);
+    let p = proj.path();
+    merge_a_then_b(p);
+    assert!(shadow(p, &["revert", "a"]).status().unwrap().success());
+    assert!(shadow(p, &["undo"]).status().unwrap().success());
+    assert_eq!(
+        read(p.join("calc.txt")),
+        lines_with(&[(0, "A2"), (7, "H2")])
+    );
+}
+
+#[test]
+fn revert_of_queued_merges_in_reverse_order_restores_the_project() {
+    let base = lines_with(&[]);
+    let proj = project(&[("calc.txt", base.as_str())]);
+    let p = proj.path();
+    fs::write(new_ws(p, "a").join("calc.txt"), lines_with(&[(0, "A2")])).unwrap();
+    fs::write(new_ws(p, "b").join("calc.txt"), lines_with(&[(7, "H2")])).unwrap();
+    assert!(shadow(p, &["merge", "a", "b"]).status().unwrap().success());
+    assert_eq!(
+        read(p.join("calc.txt")),
+        lines_with(&[(0, "A2"), (7, "H2")])
+    );
+    assert!(shadow(p, &["revert", "b"]).status().unwrap().success());
+    assert_eq!(read(p.join("calc.txt")), lines_with(&[(0, "A2")]));
+    assert!(shadow(p, &["revert", "a"]).status().unwrap().success());
+    assert_eq!(read(p.join("calc.txt")), base);
+}
+
+#[test]
+fn revert_of_a_forced_merge_is_three_way() {
+    let base = lines_with(&[]);
+    let proj = project(&[("calc.txt", base.as_str())]);
+    let p = proj.path();
+    let made = json_out(p, &["new", "a", "--task", "--json"], 0);
+    fs::write(
+        Path::new(made["path"].as_str().unwrap()).join("calc.txt"),
+        lines_with(&[(0, "A2")]),
+    )
+    .unwrap();
+    assert!(
+        shadow(p, &["merge", "a", "--force"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        new_ws(p, "later").join("calc.txt"),
+        lines_with(&[(7, "H2")]),
+    )
+    .unwrap();
+    assert!(shadow(p, &["merge", "later"]).status().unwrap().success());
+    let out = shadow(p, &["revert", "a"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(read(p.join("calc.txt")), lines_with(&[(7, "H2")]));
+}
+
+#[test]
+fn revert_of_a_stacked_merge_is_three_way() {
+    let base = lines_with(&[]);
+    let proj = project(&[("calc.txt", base.as_str())]);
+    let p = proj.path();
+    let parent = new_ws(p, "parent");
+    let child = PathBuf::from(
+        json_out(p, &["new", "child", "--parent", "parent", "--json"], 0)["path"]
+            .as_str()
+            .unwrap(),
+    );
+    fs::write(child.join("calc.txt"), lines_with(&[(7, "H2")])).unwrap();
+    assert!(parent.exists());
+    let before = read(p.join("calc.txt"));
+    assert!(shadow(p, &["merge", "child"]).status().unwrap().success());
+    fs::write(
+        new_ws(p, "later").join("calc.txt"),
+        before.replace("B1", "B2"),
+    )
+    .unwrap();
+    assert!(shadow(p, &["merge", "later"]).status().unwrap().success());
+    assert!(shadow(p, &["revert", "child"]).status().unwrap().success());
+    assert_eq!(read(p.join("calc.txt")), before.replace("B1", "B2"));
+}
+
+/// Make every merge so far look like one from before merged files were stored.
+fn forget_merged_files(p: &Path) {
+    for entry in fs::read_dir(p.join(".shadow/undo")).unwrap().flatten() {
+        let _ = fs::remove_dir_all(entry.path().join("merged"));
+    }
+}
+
+/// The folder of workspace `name` (named `<name>_<uuid>`).
+fn ws_folder(p: &Path, name: &str) -> PathBuf {
+    fs::read_dir(p.join(".shadow-workspaces"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|f| {
+            f.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&format!("{name}_"))
+        })
+        .unwrap()
+}
+
+#[test]
+fn revert_of_a_merge_out_works_inside_the_target_and_refuses_overlaps() {
+    let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("a.txt"), "X\n").unwrap();
+    fs::write(new_ws(p, "y").join("b.txt"), "Y\n").unwrap();
+    assert!(
+        shadow(p, &["merge", "x", "y", "--out", "z"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let z = ws_folder(p, "z");
+    fs::write(z.join("a.txt"), "Q\n").unwrap();
+    let out = shadow(p, &["revert", "z"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("cannot revert in 'z'") && err.contains("a.txt"),
+        "{err}"
+    );
+    assert_eq!(read(z.join("a.txt")), "Q\n");
+
+    fs::write(z.join("a.txt"), "X\n").unwrap();
+    assert!(shadow(p, &["revert", "z"]).status().unwrap().success());
+    assert_eq!(read(z.join("a.txt")), "a\n");
+    assert_eq!(read(z.join("b.txt")), "b\n");
+    assert_eq!(read(p.join("a.txt")), "a\n");
+}
+
+#[test]
+fn revert_sync_keeps_later_edits_and_refuses_overlaps() {
+    let base = lines_with(&[]);
+    let proj = project(&[("calc.txt", base.as_str())]);
+    let p = proj.path();
+    let dev = new_ws(p, "dev");
+    fs::write(p.join("calc.txt"), lines_with(&[(0, "A2")])).unwrap();
+    assert!(shadow(p, &["sync", "dev"]).status().unwrap().success());
+    fs::write(dev.join("calc.txt"), lines_with(&[(0, "Z"), (7, "H2")])).unwrap();
+    let out = shadow(p, &["revert", "dev", "--sync"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("calc.txt"), "{err}");
+    assert_eq!(
+        read(dev.join("calc.txt")),
+        lines_with(&[(0, "Z"), (7, "H2")])
+    );
+
+    fs::write(dev.join("calc.txt"), lines_with(&[(0, "A2"), (7, "H2")])).unwrap();
+    assert!(
+        shadow(p, &["revert", "dev", "--sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(dev.join("calc.txt")), lines_with(&[(7, "H2")]));
+}
+
+#[test]
+fn revert_op_refuses_an_operation_that_wrote_no_files() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    new_ws(p, "x");
+    let ops = json_out(p, &["log", "--ops", "--json"], 0);
+    let id = ops[0]["id"].as_str().unwrap().to_string();
+    let out = shadow(p, &["revert", "--op", &id[..8]]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success());
+    assert!(err.contains("wrote no files"), "{err}");
+}
+
+#[test]
+fn reverting_a_revert_by_op_puts_the_change_back() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let made = json_out(p, &["new", "a", "--task", "--json"], 0);
+    fs::write(
+        Path::new(made["path"].as_str().unwrap()).join("a.txt"),
+        "A2\n",
+    )
+    .unwrap();
+    assert!(
+        shadow(p, &["merge", "a", "--force"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(shadow(p, &["revert", "a"]).status().unwrap().success());
+    assert_eq!(read(p.join("a.txt")), "a\n");
+    let ops = json_out(p, &["log", "--ops", "--json"], 0);
+    let id = ops
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| {
+            o["details"]
+                .as_str()
+                .is_some_and(|d| d.contains("revert-a"))
+        })
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        shadow(p, &["revert", "--op", &id])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(p.join("a.txt")), "A2\n");
+}
+
+#[test]
+fn a_conflicting_revert_names_its_copy_in_json() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("f.txt"), "T1\n").unwrap();
+    assert!(shadow(p, &["merge", "x"]).status().unwrap().success());
+    fs::write(p.join("f.txt"), "ROOT\n").unwrap();
+    let out = shadow(p, &["revert", "x", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["conflict_workspace"], "revert-x");
 }

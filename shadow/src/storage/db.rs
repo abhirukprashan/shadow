@@ -12,6 +12,7 @@
 // for a negligible gain on the error path only.
 #![allow(clippy::result_large_err)]
 
+use crate::engine::workspace::hidden_char;
 use crate::storage::models::{Commit, Event, OperationLog, Workspace};
 use anyhow::{Context, Result};
 use redb::{Database, DatabaseError, ReadableTable, TableDefinition};
@@ -28,6 +29,23 @@ const WORKSPACES: Table = TableDefinition::new("workspaces");
 const COMMITS: Table = TableDefinition::new("commits");
 const OPS: Table = TableDefinition::new("operations");
 const EVENTS: TableDefinition<'static, u64, &'static [u8]> = TableDefinition::new("events");
+
+/// Longest event text kept, in bytes.
+const EVENT_TEXT_MAX: usize = 2048;
+
+/// One line of visible text: control and invisible characters become spaces, and the rest is cut.
+fn clean_event_text(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| if hidden_char(c) { ' ' } else { c })
+        .collect();
+    let mut end = out.len().min(EVENT_TEXT_MAX);
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    out
+}
 
 const MAX_RETRIES: u32 = 8;
 
@@ -224,12 +242,14 @@ impl Db {
 
     /// Replace the oldest workspace that `pick` changes, and return the change.
     /// Reading and writing happen in one transaction, so two callers never get the same one.
+    /// The event `(kind, by, text)` is appended in that same transaction.
     pub fn claim_workspace(
         &self,
         pick: impl Fn(&Workspace) -> Option<Workspace>,
+        event: (&str, Option<&str>, &str),
     ) -> Result<Option<Workspace>> {
         let guard = self.lock()?;
-        guard_panic(|| {
+        let claimed = guard_panic(|| {
             let txn = guard.begin_write()?;
             let mut all: Vec<Workspace> = Vec::new();
             {
@@ -249,8 +269,16 @@ impl Db {
             let value = serde_json::to_vec(&changed)?;
             txn.open_table(WORKSPACES)?
                 .insert(changed.id.to_string().as_str(), value.as_slice())?;
+            let seq = Self::append_event(&txn, event.0, &changed, event.1, event.2)?;
             txn.commit()?;
-            Ok(Some(changed))
+            Ok(Some((changed, seq)))
+        })?;
+        Ok(match claimed {
+            Some((ws, seq)) => {
+                self.publish(seq);
+                Some(ws)
+            }
+            None => None,
         })
     }
 
@@ -342,8 +370,43 @@ impl Db {
         self.remove(OPS, key)
     }
 
-    /// Append an event with the next sequence number, then publish that number
-    /// to `events.seq` so readers can poll the file instead of this database.
+    /// Append an event with the next sequence number, inside the open write transaction `txn`.
+    fn append_event(
+        txn: &redb::WriteTransaction,
+        kind: &str,
+        ws: &Workspace,
+        by: Option<&str>,
+        text: &str,
+    ) -> std::result::Result<u64, redb::Error> {
+        let mut table = txn.open_table(EVENTS)?;
+        let seq = table.last()?.map_or(1, |(k, _)| k.value() + 1);
+        let event = Event {
+            seq,
+            at: chrono::Utc::now(),
+            kind: kind.into(),
+            workspace: ws.name.clone(),
+            by: by.map(str::to_string),
+            text: clean_event_text(text),
+            leader: ws.leader.clone(),
+            tags: ws.tags.clone(),
+            owner: ws.owner.clone(),
+            reviewer: ws.reviewer.clone(),
+        };
+        let value = serde_json::to_vec(&event).expect("events always serialize");
+        table.insert(seq, value.as_slice())?;
+        Ok(seq)
+    }
+
+    /// Publish `seq` to `events.seq` so readers can poll the file instead of this database.
+    /// Best effort: the event is already committed, so a failed write is only a warning.
+    fn publish(&self, seq: u64) {
+        let path = self.path.with_file_name("events.seq");
+        if let Err(e) = crate::co_w::fs_utils::write_atomic(&path, seq.to_string().as_bytes()) {
+            eprintln!("warning: could not publish the event number: {e}");
+        }
+    }
+
+    /// Append an event, then publish its number once it is committed.
     pub fn record_event(
         &self,
         kind: &str,
@@ -353,40 +416,46 @@ impl Db {
     ) -> Result<()> {
         let seq = self.with_retry(|db| {
             let txn = db.begin_write()?;
-            let seq = {
-                let mut table = txn.open_table(EVENTS)?;
-                let seq = table.last()?.map_or(1, |(k, _)| k.value() + 1);
-                let event = Event {
-                    seq,
-                    at: chrono::Utc::now(),
-                    kind: kind.into(),
-                    workspace: ws.name.clone(),
-                    by: by.map(str::to_string),
-                    text: text.into(),
-                    leader: ws.leader.clone(),
-                    tags: ws.tags.clone(),
-                };
-                let value = serde_json::to_vec(&event).expect("events always serialize");
-                table.insert(seq, value.as_slice())?;
-                seq
-            };
+            let seq = Self::append_event(&txn, kind, ws, by, text)?;
             txn.commit()?;
             Ok(seq)
         })?;
-        // A temp file per process, then rename: concurrent writers never clash.
-        let path = self.path.with_file_name("events.seq");
-        let tmp = path.with_extension(format!("seq.{}", std::process::id()));
-        std::fs::write(&tmp, seq.to_string())?;
-        std::fs::rename(&tmp, &path).context("publishing the event number")
+        self.publish(seq);
+        Ok(())
+    }
+
+    /// Store `ws` and append its event in one transaction: both happen or neither does.
+    pub fn put_workspace_event(
+        &self,
+        ws: &Workspace,
+        kind: &str,
+        by: Option<&str>,
+        text: &str,
+    ) -> Result<()> {
+        let (key, value) = (ws.id.to_string(), serde_json::to_vec(ws)?);
+        let seq = self.with_retry(|db| {
+            let txn = db.begin_write()?;
+            txn.open_table(WORKSPACES)?
+                .insert(key.as_str(), value.as_slice())?;
+            let seq = Self::append_event(&txn, kind, ws, by, text)?;
+            txn.commit()?;
+            Ok(seq)
+        })?;
+        self.publish(seq);
+        Ok(())
     }
 
     /// Events with a sequence number above `after`, oldest first.
     pub fn events_after(&self, after: u64) -> Result<Vec<Event>> {
+        // Nothing comes after the largest number.
+        let Some(from) = after.checked_add(1) else {
+            return Ok(Vec::new());
+        };
         let guard = self.lock()?;
         guard_panic(|| {
             let txn = guard.begin_read()?;
             txn.open_table(EVENTS)?
-                .range(after + 1..)?
+                .range(from..)?
                 .map(|row| {
                     serde_json::from_slice(row?.1.value()).context("unreadable event record")
                 })
@@ -394,14 +463,53 @@ impl Db {
         })
     }
 
-    /// The newest sequence number (0 when there are no events).
-    pub fn last_event_seq(&self) -> Result<u64> {
+    /// The newest events that `keep` accepts, up to `count` (oldest first), and the newest sequence number.
+    pub fn newest_events(
+        &self,
+        count: usize,
+        keep: impl Fn(&Event) -> bool,
+    ) -> Result<(u64, Vec<Event>)> {
         let guard = self.lock()?;
         guard_panic(|| {
             let txn = guard.begin_read()?;
-            let table = txn.open_table(EVENTS)?;
-            let last = table.last()?;
-            Ok(last.map_or(0, |(k, _)| k.value()))
+            let mut newest = 0;
+            let mut out = Vec::new();
+            for row in txn.open_table(EVENTS)?.iter()?.rev() {
+                let event: Event =
+                    serde_json::from_slice(row?.1.value()).context("unreadable event record")?;
+                newest = newest.max(event.seq);
+                if out.len() < count && keep(&event) {
+                    out.push(event);
+                }
+                if out.len() == count {
+                    break;
+                }
+            }
+            out.reverse();
+            Ok((newest, out))
+        })
+    }
+
+    /// Delete all but the newest `keep` events.
+    pub fn prune_events(&self, keep: u64) -> Result<()> {
+        self.with_retry(|db| {
+            let txn = db.begin_write()?;
+            {
+                let mut table = txn.open_table(EVENTS)?;
+                let newest = table.last()?.map(|(k, _)| k.value());
+                if let Some(newest) = newest {
+                    let cut = newest.saturating_sub(keep);
+                    let stale: Vec<u64> = table
+                        .range(..=cut)?
+                        .map(|row| Ok(row?.0.value()))
+                        .collect::<std::result::Result<_, redb::StorageError>>(
+                    )?;
+                    for seq in stale {
+                        table.remove(seq)?;
+                    }
+                }
+            }
+            Ok(txn.commit()?)
         })
     }
 
@@ -522,5 +630,19 @@ mod tests {
         let result: Result<()> = db.with_retry(|_| Err(redb::Error::Corrupted("boom".into())));
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn events_are_pruned_to_the_newest_and_found_backwards() {
+        let dir = tempdir().unwrap();
+        let db = Db::open(&dir.path().join("meta.redb")).unwrap();
+        let ws = sample_workspace();
+        for _ in 0..5 {
+            db.record_event("kind", &ws, None, "").unwrap();
+        }
+        db.prune_events(2).unwrap();
+        assert_eq!(db.events_after(0).unwrap().len(), 2);
+        let (newest, found) = db.newest_events(20, |_| true).unwrap();
+        assert_eq!((newest, found.len()), (5, 2));
     }
 }

@@ -39,6 +39,29 @@ const CHECKPOINTS_DIR: &str = ".shadow-checkpoints";
 /// Marks the undo directory of a merge that has not finished.
 const UNFINISHED: &str = "unfinished";
 
+/// How much history is kept: finished records, operations, events, and merges whose files stay for `revert`.
+const KEEP_RECORDS: usize = 200;
+const KEEP_OPERATIONS: usize = 1000;
+const KEEP_EVENTS: u64 = 5000;
+const KEEP_MERGE_FILES: usize = 50;
+
+/// The records to delete so that at most `keep` remain: the earliest finished, never a `protected` one.
+fn records_to_drop(
+    finished: &[(Uuid, chrono::DateTime<Utc>)],
+    protected: &std::collections::HashSet<Uuid>,
+    keep: usize,
+) -> Vec<Uuid> {
+    let mut by_time = finished.to_vec();
+    by_time.sort_by_key(|(_, at)| *at);
+    let excess = finished.len().saturating_sub(keep);
+    by_time
+        .into_iter()
+        .filter(|(id, _)| !protected.contains(id))
+        .take(excess)
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Largest brief a task can be given.
 pub const MAX_BRIEF: usize = 64 * 1024;
 
@@ -52,9 +75,20 @@ pub struct Engine {
     fs_name: String,
     db: Db,
     recovered: Option<String>,
+    /// The agent running this command: the `by` of events that name no agent.
+    actor: Option<String>,
+    /// Whether the command runs as the chief, who may act on any led task.
+    chief: bool,
 }
 
 impl Engine {
+    /// The same engine, acting as `agent` (none for a person at the terminal).
+    pub fn acting_as(mut self, agent: Option<&str>, chief: bool) -> Self {
+        self.actor = agent.map(str::to_string);
+        self.chief = chief;
+        self
+    }
+
     /// Open the engine rooted at `root`, creating engine directories and the
     /// metadata store if they do not yet exist.
     pub fn open(root: &Path) -> Result<Self> {
@@ -83,11 +117,38 @@ impl Engine {
             fs_name,
             db,
             recovered: None,
+            actor: None,
+            chief: false,
         };
         engine.recovered = engine.recover()?;
         engine.clean_creating()?;
         engine.clean_checks()?;
+        engine.clean_temp_leftovers();
         Ok(engine)
+    }
+
+    /// Remove `write_atomic` temp files that a killed process left behind.
+    fn clean_temp_leftovers(&self) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let mut dirs = vec![self.root.clone(), self.root.join(".shadow")];
+        if let Ok(entries) = fs::read_dir(&self.workspaces_dir) {
+            dirs.extend(entries.flatten().map(|e| e.path()));
+        }
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t < old);
+                if stale && cow::is_temp_leftover(&name.to_string_lossy()) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 
     /// Remove the check copies of `merge --check` runs that were killed.
@@ -394,13 +455,12 @@ impl Engine {
             leader: details.leader.clone(),
             tags: details.tags.clone(),
         };
-        self.db.put_workspace(&ws)?;
-        self.log_event(
-            "created",
+        self.save_logged(
             &ws,
+            "created",
             None,
             details.brief.as_deref().unwrap_or_default(),
-        );
+        )?;
         let _ = fs::remove_file(&marker);
         Ok(ws)
     }
@@ -421,7 +481,10 @@ impl Engine {
             ws_path.join(".git"),
             "gitdir: shadow-workspace-has-no-repository\n",
         )?;
-        fs::write(ws_path.join(BASELINE_FILE), serde_json::to_vec(&manifest)?)?;
+        crate::co_w::fs_utils::write_atomic(
+            &ws_path.join(BASELINE_FILE),
+            &serde_json::to_vec(&manifest)?,
+        )?;
         Heartbeat::new(ws_path).write()
     }
 
@@ -438,13 +501,49 @@ impl Engine {
 
     pub fn find(&self, name: &str) -> Result<Workspace> {
         // Every name-based command lands here, so checking up front covers
-        // them all in one place.
-        validate_workspace_name(name)?;
+        // them all in one place. A folder name `<name>_<uuid>` (as in the path) is accepted too.
+        let (base, id) = match name.rsplit_once('_').map(|(b, t)| (b, Uuid::parse_str(t))) {
+            Some((b, Ok(id))) if !b.is_empty() => (b, Some(id)),
+            _ => (name, None),
+        };
+        validate_workspace_name(base)?;
         let all = self.list()?;
-        all.into_iter()
-            .filter(|w| w.name == name && w.status == WorkspaceStatus::Active)
-            .max_by_key(|w| w.created_at)
-            .ok_or_else(|| anyhow::anyhow!("workspace '{name}' not found"))
+        let found = all
+            .iter()
+            .filter(|w| w.name == base && w.status == WorkspaceStatus::Active)
+            .filter(|w| id.is_none_or(|id| w.id == id))
+            .max_by_key(|w| w.created_at);
+        match found {
+            Some(ws) => Ok(ws.clone()),
+            None => {
+                let mut similar: Vec<&str> = all
+                    .iter()
+                    .filter(|w| w.status == WorkspaceStatus::Active)
+                    .map(|w| w.name.as_str())
+                    .filter(|n| n.contains(base) || base.contains(n) || n.get(..3) == base.get(..3))
+                    .collect();
+                similar.sort_unstable();
+                similar.dedup();
+                similar.truncate(3);
+                let hint = match similar.is_empty() {
+                    true => String::new(),
+                    false => format!(" (did you mean {}?)", similar.join(", ")),
+                };
+                anyhow::bail!("workspace '{base}' not found{hint}")
+            }
+        }
+    }
+
+    /// `ws`, or its review copy when the acting agent is its reviewer and it is in review.
+    pub fn for_caller(&self, ws: Workspace) -> Result<Workspace> {
+        match self.actor.as_deref() {
+            Some(agent)
+                if same(ws.reviewer.as_deref(), agent) && ws.state == Some(TaskState::Review) =>
+            {
+                self.find(&review_copy_name(&ws.name, agent))
+            }
+            _ => Ok(ws),
+        }
     }
 
     /// Apply `change` to the record of `ws` and save it.
@@ -457,6 +556,30 @@ impl Engine {
         change(&mut ws)?;
         self.db.put_workspace(&ws)?;
         Ok(ws)
+    }
+
+    /// Like `edit`, and the event `kind` is written in the same transaction.
+    fn edit_logged(
+        &self,
+        ws: &Workspace,
+        kind: &str,
+        by: Option<&str>,
+        text: &str,
+        change: impl FnOnce(&mut Workspace) -> Result<()>,
+    ) -> Result<Workspace> {
+        let mut ws = self.locate(ws.clone());
+        change(&mut ws)?;
+        self.save_logged(&ws, kind, by, text)?;
+        Ok(ws)
+    }
+
+    /// Save `ws` with its `kind` event in one transaction. Internal and review copies get no event.
+    fn save_logged(&self, ws: &Workspace, kind: &str, by: Option<&str>, text: &str) -> Result<()> {
+        if ws.internal || ws.review_of.is_some() {
+            return self.db.put_workspace(ws);
+        }
+        self.db
+            .put_workspace_event(ws, kind, by.or(self.actor.as_deref()), text)
     }
 
     /// Hand a working task to review. Only its owner may, when it has one.
@@ -485,7 +608,7 @@ impl Engine {
         let fresh = self.find(&ws.name)?;
         let ws = &fresh;
         let hash = self.reviewed_hash_of(ws)?;
-        self.edit(ws, |w| {
+        self.edit_logged(ws, "promoted", agent, text, |w| {
             w.approvals.clear();
             w.reviewed_hash = Some(hash);
             // Whoever promotes owns the work, so it cannot also approve it.
@@ -495,7 +618,6 @@ impl Engine {
             w.move_to(TaskState::Review, agent, "promote", text);
             Ok(())
         })
-        .inspect(|w| self.log_event("promoted", w, agent, text))
     }
 
     /// The hash of the task's files as they are now, to pin what reviewers look at.
@@ -546,7 +668,7 @@ impl Engine {
             "'{}' changed after it was promoted; it must be demoted and promoted again",
             ws.name
         );
-        let done = self.edit(ws, |w| {
+        let done = self.edit_logged(ws, "approved", Some(agent), text, |w| {
             w.approvals.push(agent.to_string());
             w.reviewer = None;
             w.log(Some(agent), "approve", text);
@@ -556,13 +678,23 @@ impl Engine {
             }
             Ok(())
         })?;
-        self.log_event("approved", &done, Some(agent), text);
         self.drop_review_copy(&ws.name, ws.reviewer.as_deref());
         Ok(done)
     }
 
     /// Send a promoted task back to work with the reviewer's findings.
     pub fn demote(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
+        self.send_back(ws, agent, text, "demoted")
+    }
+
+    /// Demote a promoted task, writing the event `kind` (the merge queue writes `sent_back` only).
+    pub fn send_back(
+        &self,
+        ws: &Workspace,
+        agent: Option<&str>,
+        text: &str,
+        kind: &str,
+    ) -> Result<Workspace> {
         check_line("summary", text)?;
         anyhow::ensure!(
             matches!(ws.state, Some(TaskState::Review | TaskState::Approved)),
@@ -576,14 +708,13 @@ impl Engine {
             agent.unwrap_or_default()
         );
         check_not_copy(ws)?;
-        let done = self.edit(ws, |w| {
+        let done = self.edit_logged(ws, kind, agent, text, |w| {
             w.approvals.clear();
             w.reviewer = None;
             w.reviewed_hash = None;
             w.move_to(TaskState::Working, agent, "demote", text);
             Ok(())
         })?;
-        self.log_event("demoted", &done, agent, text);
         self.drop_review_copy(&ws.name, ws.reviewer.as_deref());
         Ok(done)
     }
@@ -598,25 +729,28 @@ impl Engine {
             "'{}' is not a working task",
             ws.name
         );
-        let done = self.edit(ws, |w| {
+        let done = self.edit_logged(ws, "failed", agent, text, |w| {
             w.reviewer = None;
             w.reviewed_hash = None;
             w.move_to(TaskState::Failed, agent, "fail", text);
             Ok(())
         })?;
-        self.log_event("failed", &done, agent, text);
         self.drop_review_copy(&ws.name, ws.reviewer.as_deref());
         Ok(done)
     }
 
     /// Record the final note of a promotion, on the merged record of `name`.
-    pub fn note_merged(&self, name: &str, agent: Option<&str>, text: &str) -> Result<()> {
-        let merged = self
+    /// The newest merged record of the workspace called `name`.
+    pub fn merged_record(&self, name: &str) -> Result<Option<Workspace>> {
+        Ok(self
             .list()?
             .into_iter()
             .filter(|w| w.name == name && w.status == WorkspaceStatus::Merged)
-            .max_by_key(|w| w.created_at);
-        if let Some(ws) = merged {
+            .max_by_key(|w| w.created_at))
+    }
+
+    pub fn note_merged(&self, name: &str, agent: Option<&str>, text: &str) -> Result<()> {
+        if let Some(ws) = self.merged_record(name)? {
             self.edit(&ws, |w| {
                 w.log(agent, "merge", text);
                 Ok(())
@@ -634,32 +768,40 @@ impl Engine {
             // Fails before the task is claimed if the name cannot make a copy.
             validate_workspace_name(&review_copy_name("x", agent))?;
         }
-        let claimed = self.db.claim_workspace(|w| {
-            let active = w.status == WorkspaceStatus::Active && w.review_of.is_none();
-            let eligible = if reviewer {
-                active
-                    && w.state == Some(TaskState::Review)
-                    && !same(w.owner.as_deref(), agent)
-                    && w.reviewer.is_none()
-                    && !w.approvals.iter().any(|a| a.eq_ignore_ascii_case(agent))
-            } else {
-                active && w.state == Some(TaskState::Working) && w.owner.is_none()
-            };
-            (eligible && tags.iter().all(|t| w.tags.contains(t))).then(|| {
-                let mut w = w.clone();
-                if reviewer {
-                    w.reviewer = Some(agent.to_string());
+        let claimed = self.db.claim_workspace(
+            |w| {
+                let active = w.status == WorkspaceStatus::Active && w.review_of.is_none();
+                let eligible = if reviewer {
+                    active
+                        && w.state == Some(TaskState::Review)
+                        && !same(w.owner.as_deref(), agent)
+                        && w.reviewer.is_none()
+                        && !w.approvals.iter().any(|a| a.eq_ignore_ascii_case(agent))
+                        && validate_workspace_name(&review_copy_name(&w.name, agent)).is_ok()
                 } else {
-                    w.owner = Some(agent.to_string());
-                }
-                w.log(
-                    Some(agent),
-                    "claim",
-                    if reviewer { "reviewer" } else { "worker" },
-                );
-                w
-            })
-        })?;
+                    active && w.state == Some(TaskState::Working) && w.owner.is_none()
+                };
+                (eligible && tags.iter().all(|t| w.tags.contains(t))).then(|| {
+                    let mut w = w.clone();
+                    if reviewer {
+                        w.reviewer = Some(agent.to_string());
+                    } else {
+                        w.owner = Some(agent.to_string());
+                    }
+                    w.log(
+                        Some(agent),
+                        "claim",
+                        if reviewer { "reviewer" } else { "worker" },
+                    );
+                    w
+                })
+            },
+            (
+                "claimed",
+                Some(agent),
+                if reviewer { "reviewer" } else { "worker" },
+            ),
+        )?;
         let Some(ws) = claimed else {
             return Ok(None);
         };
@@ -677,14 +819,7 @@ impl Engine {
                 return Err(e);
             }
         }
-        let ws = self.locate(ws);
-        self.log_event(
-            "claimed",
-            &ws,
-            Some(agent),
-            if reviewer { "reviewer" } else { "worker" },
-        );
-        Ok(Some(ws))
+        Ok(Some(self.locate(ws)))
     }
 
     /// Give back a task `agent` owns, or the review it is reserved for, to the queue.
@@ -702,7 +837,7 @@ impl Engine {
             "'{}' is under review; only its reviewer can release it",
             ws.name
         );
-        let done = self.edit(ws, |w| {
+        let done = self.edit_logged(ws, "released", Some(agent), text, |w| {
             if is_reviewer {
                 w.reviewer = None;
             } else {
@@ -711,7 +846,6 @@ impl Engine {
             w.log(Some(agent), "release", text);
             Ok(())
         })?;
-        self.log_event("released", &done, Some(agent), text);
         if is_reviewer {
             self.drop_review_copy(&ws.name, Some(agent));
         }
@@ -719,7 +853,13 @@ impl Engine {
     }
 
     /// Tag a workspace: `add` is checked, the result is capped at [`MAX_TAGS`].
-    pub fn tag(&self, ws: &Workspace, add: &[String], remove: &[String]) -> Result<Workspace> {
+    pub fn tag(
+        &self,
+        ws: &Workspace,
+        by: Option<&str>,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<Workspace> {
         check_not_copy(ws)?;
         let add: Vec<String> = add.iter().map(|t| validate_tag(t)).collect::<Result<_>>()?;
         let remove: Vec<String> = remove.iter().map(|t| t.to_ascii_lowercase()).collect();
@@ -739,14 +879,21 @@ impl Engine {
             "'{}' can have at most {MAX_TAGS} tags",
             ws.name
         );
-        self.edit(ws, |w| {
+        let text = tags.join(" ");
+        self.edit_logged(ws, "tagged", by, &text, |w| {
             w.tags = tags;
             Ok(())
         })
     }
 
     /// Give the task to `agent`, which takes over as its owner; `lead` hands it to another leader.
-    pub fn reassign(&self, ws: &Workspace, agent: &str, lead: Option<&str>) -> Result<Workspace> {
+    pub fn reassign(
+        &self,
+        ws: &Workspace,
+        by: Option<&str>,
+        agent: &str,
+        lead: Option<&str>,
+    ) -> Result<Workspace> {
         let agent = agent_name(agent)?;
         let lead = lead.map(agent_name).transpose()?;
         check_not_copy(ws)?;
@@ -755,15 +902,14 @@ impl Engine {
             Some(lead) => format!("owner is now {agent}, led by {lead}"),
             None => format!("owner is now {agent}"),
         };
-        self.edit(ws, |w| {
+        self.edit_logged(ws, "reassigned", by, &text, |w| {
             w.owner = Some(agent.clone());
             if let Some(lead) = &lead {
                 w.leader = Some(lead.clone());
             }
-            w.log(None, "reassign", &text);
+            w.log(by, "reassign", &text);
             Ok(())
         })
-        .inspect(|w| self.log_event("reassigned", w, None, &text))
     }
 
     /// Log a change to a task. Internal copies and review copies are not logged.
@@ -771,7 +917,10 @@ impl Engine {
         if ws.internal || ws.review_of.is_some() {
             return;
         }
-        if let Err(e) = self.db.record_event(kind, ws, by, text) {
+        if let Err(e) = self
+            .db
+            .record_event(kind, ws, by.or(self.actor.as_deref()), text)
+        {
             eprintln!("warning: could not log '{kind}' of '{}': {e:#}", ws.name);
         }
     }
@@ -834,6 +983,18 @@ impl Engine {
         fs::create_dir_all(path.parent().unwrap_or(&self.root))?;
         let file = fs::File::create(path)?;
         file.lock_shared()?;
+        Ok(file)
+    }
+
+    /// Take turns with other merges until the returned file is closed.
+    pub fn merge_turn(&self) -> Result<fs::File> {
+        // Let go of the database first: the merge holding the turn needs it back.
+        self.db().release()?;
+        let file = fs::File::create(self.root.join(".shadow/merge.lock"))?;
+        if file.try_lock().is_err() {
+            eprintln!("waiting for another merge to finish");
+            file.lock()?;
+        }
         Ok(file)
     }
 
@@ -1085,7 +1246,7 @@ impl Engine {
     }
 
     /// Where operation `op` keeps the files needed to undo it.
-    fn undo_dir(&self, op: Uuid) -> PathBuf {
+    pub fn undo_dir(&self, op: Uuid) -> PathBuf {
         self.root.join(".shadow/undo").join(op.to_string())
     }
 
@@ -1124,11 +1285,15 @@ impl Engine {
                 }
             }
             retry_busy(|| fs::rename(&ws.path, dir.join("workspace"))).with_context(|| {
-                let hint = if cfg!(windows) {
-                    "; it is in use: close the programs working in it, or move them to another \
-                     folder, and try again"
-                } else {
-                    ""
+                let queued = self.root.join(".shadow/merge-queue.json").exists();
+                let hint = match (cfg!(windows), queued) {
+                    (false, _) => "",
+                    (true, true) => {
+                        "; it is in use: close the program using it, then run `shadow merge --continue`"
+                    }
+                    (true, false) => {
+                        "; it is in use: close the program using it, then run the merge again"
+                    }
                 };
                 format!("removing workspace directory {}{hint}", ws.path)
             })?;
@@ -1209,6 +1374,18 @@ impl Engine {
                 after.insert(rel.clone(), entry);
             }
         }
+        // The synced files as they are now, so that a later `revert --sync` can merge against them.
+        for rel in &paths {
+            let path = Path::new(&ws.path).join(snapshot::rel_path(rel));
+            // A folder is not kept: a later `revert --sync` merges files only.
+            if path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+                let kept = self
+                    .undo_dir(op)
+                    .join("merged")
+                    .join(snapshot::rel_path(rel));
+                cow::clone_entry(&path, &kept)?;
+            }
+        }
         let undo = Undo::Sync {
             workspace: ws.clone(),
             paths,
@@ -1237,7 +1414,10 @@ impl Engine {
             put_back(&dir.join("ws"), &ws_dir, rel)?;
             put_back(&dir.join("base"), &ws_dir.join(BASELINE_DIR), rel)?;
         }
-        fs::write(ws_dir.join(BASELINE_FILE), serde_json::to_vec(baseline)?)?;
+        crate::co_w::fs_utils::write_atomic(
+            &ws_dir.join(BASELINE_FILE),
+            &serde_json::to_vec(baseline)?,
+        )?;
         let mut current = self
             .list()?
             .into_iter()
@@ -1277,20 +1457,21 @@ impl Engine {
             .rev()
             .find(|op| !op.operation.ends_with("-conflict"))
             .map(|op| op.id);
-        // The newest merge of each workspace keeps its files, so `revert` can take it back later.
-        let mut merges = BTreeMap::new();
-        for op in &ops {
-            if let Some(Undo::Promote { workspace, .. }) = &op.undo {
-                merges.insert(workspace.name.clone(), op.id);
-            }
-        }
-        let merges: Vec<Uuid> = merges.into_values().collect();
+        // The newest merges keep their files, so `revert` can take them back.
+        let merges: Vec<Uuid> = ops
+            .iter()
+            .rev()
+            .filter(|op| matches!(op.undo, Some(Undo::Promote { .. })))
+            .take(KEEP_MERGE_FILES)
+            .map(|op| op.id)
+            .collect();
         // Only the newest operation can be undone with its workspace folder; `revert` needs just `root`.
         for op in merges.iter().filter(|op| Some(**op) != latest) {
             if !self.undo_dir(*op).join(UNFINISHED).exists() {
                 let _ = fs::remove_dir_all(self.undo_dir(*op).join("workspace"));
             }
         }
+        self.prune(&ops)?;
         self.db.forget_undo(|op| {
             Some(op.id) == latest
                 || merges.contains(&op.id)
@@ -1311,6 +1492,39 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Drop the oldest finished records, operations and events beyond the limits above.
+    fn prune(&self, ops: &[OperationLog]) -> Result<()> {
+        let newest_merge = ops
+            .iter()
+            .rev()
+            .find(|op| op.operation == "promotion-merge")
+            .map(|op| op.id);
+        let excess = ops.len().saturating_sub(KEEP_OPERATIONS);
+        for op in ops.iter().take(excess) {
+            if Some(op.id) != newest_merge && !self.undo_dir(op.id).join(UNFINISHED).exists() {
+                self.db.remove_operation(&op.id.to_string())?;
+            }
+        }
+        let protected: std::collections::HashSet<Uuid> = ops
+            .iter()
+            .filter_map(|op| match &op.undo {
+                Some(Undo::Promote { workspace, .. }) => Some(workspace.id),
+                _ => None,
+            })
+            .collect();
+        let finished: Vec<(Uuid, chrono::DateTime<Utc>)> = self
+            .db
+            .workspaces()?
+            .into_iter()
+            .filter(|w| w.status != WorkspaceStatus::Active)
+            .map(|w| (w.id, w.state_at.unwrap_or(w.created_at)))
+            .collect();
+        for id in records_to_drop(&finished, &protected, KEEP_RECORDS) {
+            self.db.remove_workspace(&id.to_string())?;
+        }
+        self.db.prune_events(KEEP_EVENTS)
     }
 
     /// Roll back the latest operation and return it.
@@ -1340,6 +1554,18 @@ impl Engine {
         {
             check_unfrozen(ws)?;
         }
+        // The task the undone operation was about, even one it has since dropped.
+        let named = match &undo {
+            Undo::Drop { workspace: w, .. }
+            | Undo::Promote { workspace: w, .. }
+            | Undo::Sync { workspace: w, .. } => Some(current.clone().unwrap_or_else(|| w.clone())),
+            Undo::Create { name, .. } => Some(self.find(name)?),
+            _ => current.clone(),
+        };
+        if let Some(ws) = &named {
+            check_lead(ws, self.actor.as_deref(), self.chief)?;
+        }
+        let details = format!("undid: {}", op.details.as_deref().unwrap_or_default());
         match undo {
             // These are ordinary operations, which makes the undo undoable too.
             Undo::Create { name, merged } => {
@@ -1356,10 +1582,14 @@ impl Engine {
                     );
                 }
                 self.drop(&name)?;
+                self.log_event("undone", &ws, None, &details);
                 return Ok(op);
             }
             Undo::Restore(before) => {
                 self.restore(&before.id.to_string())?;
+                if let Some(ws) = &named {
+                    self.log_event("undone", ws, None, &details);
+                }
                 return Ok(op);
             }
             Undo::Drop {
@@ -1433,8 +1663,7 @@ impl Engine {
             };
             self.db.put_operation(&undone)?;
         }
-        let details = format!("undid: {}", op.details.as_deref().unwrap_or_default());
-        if let Some(ws) = &current {
+        if let Some(ws) = &named {
             self.log_event("undone", ws, None, &details);
         }
         self.record(Uuid::new_v4(), "undo", details, None)?;
@@ -1472,6 +1701,16 @@ impl Engine {
                     &backup.join(snapshot::rel_path(rel)),
                 )
                 .with_context(|| format!("backing up '{rel}'"))?;
+            }
+        }
+        // The merged files, so that a revert can merge against them later.
+        let merged = self.undo_dir(op).join("merged");
+        fs::create_dir_all(&merged)?;
+        for rel in writes {
+            let staged = staging.join(snapshot::rel_path(rel));
+            if staged.symlink_metadata().is_ok() {
+                cow::clone_entry(&staged, &merged.join(snapshot::rel_path(rel)))
+                    .with_context(|| format!("saving the merged '{rel}'"))?;
             }
         }
         // Something saved since the merge read the project would be lost.
@@ -1520,7 +1759,12 @@ impl Engine {
             }
             merger::apply(staging, &self.root, writes, deletes)?;
             self.set_aside(op, ws)?;
-            let mut merged = ws.clone();
+            // Read again: a check releases the database, so edits made meanwhile must survive.
+            let mut merged = self
+                .list()?
+                .into_iter()
+                .find(|w| w.id == ws.id)
+                .unwrap_or_else(|| ws.clone());
             merged.status = WorkspaceStatus::Merged;
             self.db.put_workspace(&merged)?;
             for c in self.commits_of(ws)? {
@@ -1592,15 +1836,64 @@ impl Engine {
         }
         merger::apply(&spare, &self.root, &restore, &remove)?;
         if self.undo_dir(op).join("workspace").exists() {
-            self.bring_back(op, ws)?;
+            // A revert's merged copy is internal: undoing the revert discards it.
+            if ws.internal {
+                let _ = fs::remove_dir_all(self.undo_dir(op).join("workspace"));
+            } else {
+                self.bring_back(op, ws)?;
+            }
         }
         self.db.put_workspace(ws)
     }
 
-    /// The files the latest merge of `ws` changed: those to bring back from before it (`restore`)
-    /// and those it created (`remove`), with the folder holding the old files. Refused, and nothing
-    /// changes, when the project changed one of them since the merge.
-    pub fn revert_plan(&self, name: &str) -> Result<(Vec<String>, Vec<String>, PathBuf)> {
+    /// The newest sync of `name`: its operation id and the synced paths.
+    pub fn latest_sync_of(&self, name: &str) -> Result<(Uuid, Vec<String>)> {
+        self.db
+            .operations()?
+            .into_iter()
+            .rev()
+            .find_map(|op| match op.undo {
+                Some(Undo::Sync {
+                    workspace, paths, ..
+                }) if workspace.name == name => Some((op.id, paths)),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("'{name}' has no sync to revert"))
+    }
+
+    /// The newest merge of several workspaces into `name` (`merge --out`), as an operation id.
+    pub fn latest_integration_of(&self, name: &str) -> Result<Uuid> {
+        self.db
+            .operations()?
+            .into_iter()
+            .rev()
+            .find_map(|op| match op.undo {
+                Some(Undo::Create {
+                    name: out,
+                    merged: Some(_),
+                }) if out == name => Some(op.id),
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("'{name}' has no merge to revert"))
+    }
+
+    /// The operation whose id starts with `prefix` (the id, or its first characters).
+    pub fn operation(&self, prefix: &str) -> Result<OperationLog> {
+        let mut found: Vec<OperationLog> = self
+            .db
+            .operations()?
+            .into_iter()
+            .filter(|op| op.id.to_string().starts_with(prefix))
+            .collect();
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => anyhow::bail!("no operation with id '{prefix}'"),
+            _ => anyhow::bail!("'{prefix}' matches more than one operation"),
+        }
+    }
+
+    /// The operation id, written files and deleted files of the latest merge of `name`.
+    pub fn latest_merge_of(&self, name: &str) -> Result<(Uuid, Manifest, Vec<String>)> {
         let latest = self
             .db
             .operations()?
@@ -1615,9 +1908,14 @@ impl Engine {
                 }) if workspace.name == name => Some((op.id, written, deleted)),
                 _ => None,
             });
-        let Some((id, written, deleted)) = latest else {
-            anyhow::bail!("'{name}' has no merge to revert");
-        };
+        latest.ok_or_else(|| anyhow::anyhow!("'{name}' has no merge to revert"))
+    }
+
+    /// The files the latest merge of `ws` changed: those to bring back from before it (`restore`)
+    /// and those it created (`remove`), with the folder holding the old files. Refused, and nothing
+    /// changes, when the project changed one of them since the merge.
+    pub fn revert_plan(&self, name: &str) -> Result<(Vec<String>, Vec<String>, PathBuf)> {
+        let (id, written, deleted) = self.latest_merge_of(name)?;
         let backup = self.undo_dir(id).join("root");
         // Without the saved files, a missing backup cannot tell a created file from an old one.
         anyhow::ensure!(
@@ -1795,6 +2093,14 @@ pub fn check_lead(ws: &Workspace, agent: Option<&str>, chief: bool) -> Result<()
     Ok(())
 }
 
+/// `check_lead`, but the task's owner (its worker) may also act on its own task.
+pub fn check_lead_or_owner(ws: &Workspace, agent: Option<&str>, chief: bool) -> Result<()> {
+    if agent.is_some() && same(ws.owner.as_deref(), agent.unwrap_or_default()) {
+        return Ok(());
+    }
+    check_lead(ws, agent, chief)
+}
+
 /// Workspace names become directory names and DB keys, so a name like
 /// `../x` or `/abs` has to be rejected before it reaches the filesystem.
 pub fn validate_workspace_name(name: &str) -> Result<()> {
@@ -1854,5 +2160,30 @@ mod tests {
                 "should reject {name:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn records_drop_by_finish_time_and_skip_protected_ones() {
+        let at = |s: i64| Utc.timestamp_opt(s, 0).unwrap();
+        let (a, b, c, d) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        // Listed out of finish order: `a` finished last, `c` first.
+        let finished = [(a, at(40)), (b, at(20)), (c, at(10)), (d, at(30))];
+        let none = std::collections::HashSet::new();
+        assert_eq!(records_to_drop(&finished, &none, 2), vec![c, b]);
+        // The earliest is protected (undo data still kept): the next ones go instead.
+        let protected: std::collections::HashSet<Uuid> = [c].into();
+        assert_eq!(records_to_drop(&finished, &protected, 2), vec![b, d]);
+        assert!(records_to_drop(&finished, &none, 4).is_empty());
     }
 }

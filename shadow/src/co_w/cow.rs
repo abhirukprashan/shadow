@@ -24,6 +24,7 @@ pub const RESERVED_DIRS: &[&str] = &[
     ".shadow-artifacts",
     ".shadow-baseline",
     ".shadow-checkpoints",
+    ".shadow-sync-sides",
     ".git",
     "node_modules",
 ];
@@ -41,12 +42,22 @@ pub const RESERVED_FILES: &[&str] = &[
 pub fn is_reserved(rel: &Path) -> bool {
     rel.components().any(|c| {
         let name = c.as_os_str();
-        RESERVED_DIRS.iter().chain(RESERVED_FILES).any(|r| {
-            name == *r
-                || cfg!(windows)
-                    && (name.eq_ignore_ascii_case(r) || short_alias(&name.to_string_lossy(), r))
-        })
+        is_temp_leftover(&name.to_string_lossy())
+            || RESERVED_DIRS.iter().chain(RESERVED_FILES).any(|r| {
+                name == *r
+                    || cfg!(windows)
+                        && (name.eq_ignore_ascii_case(r) || short_alias(&name.to_string_lossy(), r))
+            })
     })
+}
+
+/// Whether `name` is a `write_atomic` temp file of an engine-internal name.
+pub fn is_temp_leftover(name: &str) -> bool {
+    name.ends_with(".tmp")
+        && RESERVED_DIRS
+            .iter()
+            .chain(RESERVED_FILES)
+            .any(|r| name.starts_with(&format!("{r}.")))
 }
 
 /// Whether `name` can be the Windows 8.3 short name of `long` (`SHADOW~2` for

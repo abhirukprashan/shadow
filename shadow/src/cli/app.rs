@@ -226,6 +226,7 @@ pub enum Commands {
     /// Refresh a workspace's heartbeat without entering it.
     Touch { name: String },
     /// List the workspaces and how many files each has changed.
+    #[command(alias = "list")]
     Status {
         /// Only tasks with all of these tags (repeatable).
         #[arg(long = "tag", value_name = "TAG")]
@@ -266,10 +267,12 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List checkpoints.
+    /// List checkpoints, or with `--ops` the operations (their ids are for `revert --op`).
     Log {
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        ops: bool,
     },
     /// Put a workspace's files back to a checkpoint (id from `shadow log`).
     ///
@@ -318,7 +321,8 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List the conflicts of pending merges (`<a>+<b>` names an integration).
+    /// List the conflicts of pending merges (`<a>+<b>` names an integration) and the
+    /// sync conflicts of workspaces (kind `sync`).
     Conflicts {
         name: Option<String>,
         #[arg(long)]
@@ -326,7 +330,8 @@ pub enum Commands {
     },
     /// Take one side's whole file for a conflict: `project` or a source workspace.
     ///
-    /// Overwrites the staged file. Run the merge again to apply it.
+    /// Overwrites the staged file; run the merge again to apply it. For a sync conflict
+    /// the sides are `workspace` (its own version) or `project`.
     Resolve {
         name: String,
         path: String,
@@ -355,9 +360,16 @@ pub enum Commands {
         json: bool,
     },
     /// Take back the latest merge of a workspace with a new merge. Unlike `undo`, it works after
-    /// later syncs or merges; it is refused, listing the files, if the project changed them since.
+    /// later syncs or merges; later changes to the same files are merged in, and overlaps are conflicts.
     Revert {
-        name: String,
+        /// The workspace (for a merge, sync or `--out` merge of it).
+        name: Option<String>,
+        /// The operation to take back, by id or a prefix of it (see `shadow log --ops`).
+        #[arg(long, conflicts_with = "name")]
+        op: Option<String>,
+        /// Take back the newest sync of the workspace inside it, keeping later edits.
+        #[arg(long, conflicts_with = "op")]
+        sync: bool,
         /// Run this shell command on the reverted result first; a failure reverts nothing.
         #[arg(long)]
         check: Option<String>,
@@ -404,7 +416,7 @@ impl Commands {
             | Commands::Diff { json, .. }
             | Commands::Exec { json, .. }
             | Commands::Commit { json, .. }
-            | Commands::Log { json }
+            | Commands::Log { json, .. }
             | Commands::Restore { json, .. }
             | Commands::Merge { json, .. }
             | Commands::Conflicts { json, .. }
