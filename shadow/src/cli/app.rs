@@ -284,8 +284,31 @@ pub enum Commands {
     /// Bring the project's changes since the workspace was made into it.
     ///
     /// Conflicts stay as markers in the workspace: resolve them, then merge.
+    ///
+    /// `--clean-only` syncs only when nothing conflicts (otherwise nothing changes);
+    /// `--all` does that for every idle task. Use them at safe points, not while an agent edits.
     Sync {
+        /// The workspace to sync (not needed with --all).
+        name: Option<String>,
+        /// Sync only if no file conflicts; otherwise change nothing.
+        #[arg(long)]
+        clean_only: bool,
+        /// Clean-sync every active task that is idle and not in review.
+        #[arg(long, conflicts_with_all = ["name", "clean_only"])]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take back the latest merge of a workspace with a new merge. Unlike `undo`, it works after
+    /// later syncs or merges; it is refused, listing the files, if the project changed them since.
+    Revert {
         name: String,
+        /// Run this shell command on the reverted result first; a failure reverts nothing.
+        #[arg(long)]
+        check: Option<String>,
+        /// Stop the check after this long: a number with s, m or h (default 10m).
+        #[arg(long, value_parser = parse_duration)]
+        check_timeout: Option<Duration>,
         #[arg(long)]
         json: bool,
     },
@@ -330,6 +353,7 @@ impl Commands {
             | Commands::Conflicts { json, .. }
             | Commands::Resolve { json, .. }
             | Commands::Sync { json, .. }
+            | Commands::Revert { json, .. }
             | Commands::Drop { json, .. }
             | Commands::Undo { json } => *json,
             Commands::Checkout { .. } | Commands::Touch { .. } => false,

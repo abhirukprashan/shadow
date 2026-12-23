@@ -2798,7 +2798,11 @@ fn abort_forgets_the_merge_and_the_next_merge_conflicts_again() {
 
 /// The workspace `dev`, read with the database closed again afterwards.
 fn dev_of(proj: &Path) -> Workspace {
-    Engine::open(proj).unwrap().find("dev").unwrap()
+    dev_named(proj, "dev")
+}
+
+fn dev_named(proj: &Path, name: &str) -> Workspace {
+    Engine::open(proj).unwrap().find(name).unwrap()
 }
 
 #[test]
@@ -2972,6 +2976,133 @@ fn restore_of_a_checkpoint_from_before_a_sync_is_refused() {
         err.to_string().contains("taken before the last sync"),
         "{err:#}"
     );
+}
+
+#[test]
+fn a_merge_leaves_others_behind_until_a_claim_catches_them_up() {
+    let proj = project(&[("f.txt", "one\ntwo\nthree\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "a"]).status().unwrap().success());
+    assert!(
+        shadow(p, &["new", "b", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_named(p, "a"), "f.txt"), "ONE\ntwo\nthree\n").unwrap();
+    assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
+
+    let status: serde_json::Value =
+        serde_json::from_slice(&shadow(p, &["status", "--json"]).output().unwrap().stdout).unwrap();
+    let b = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "b")
+        .unwrap();
+    assert_eq!(b["behind"], true);
+    assert_eq!(read(file(&dev_named(p, "b"), "f.txt")), "one\ntwo\nthree\n");
+
+    let claimed = as_agent(p, "bob", &["claim", "--json"]);
+    let row: serde_json::Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    assert_eq!(row["synced"], serde_json::json!(["f.txt"]));
+    assert_eq!(read(file(&dev_named(p, "b"), "f.txt")), "ONE\ntwo\nthree\n");
+}
+
+#[test]
+fn promote_is_refused_when_the_task_conflicts_with_the_project() {
+    let proj = project(&[("f.txt", "one\ntwo\nthree\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "c", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_named(p, "c"), "f.txt"), "one\nTWO\nthree\n").unwrap();
+    fs::write(p.join("f.txt"), "one\nproj\nthree\n").unwrap();
+
+    let out = shadow(p, &["promote", "c", "-m", "ready"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("conflicts in f.txt"));
+    assert_eq!(read(file(&dev_named(p, "c"), "f.txt")), "one\nTWO\nthree\n");
+}
+
+#[test]
+fn sync_all_updates_clean_workspaces_and_lists_the_conflicting_one() {
+    let proj = project(&[("f.txt", "base\n"), ("g.txt", "base\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "clean"]).status().unwrap().success());
+    assert!(shadow(p, &["new", "dirty"]).status().unwrap().success());
+    fs::write(file(&dev_named(p, "dirty"), "f.txt"), "dirty\n").unwrap();
+    fs::write(p.join("f.txt"), "proj\n").unwrap();
+    fs::write(p.join("g.txt"), "gproj\n").unwrap();
+
+    let out = shadow(p, &["sync", "--all"]).output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("updated: clean (2 files)"), "{text}");
+    assert!(
+        text.contains("needs sync (conflicts, left as it was): dirty: f.txt"),
+        "{text}"
+    );
+    let dirty = dev_named(p, "dirty");
+    assert_eq!(read(file(&dirty, "f.txt")), "dirty\n");
+    assert!(!file(&dirty, conflicts::SYNC_CONFLICTS).exists());
+    assert_eq!(read(file(&dev_named(p, "clean"), "g.txt")), "gproj\n");
+
+    let refused = shadow(p, &["sync", "dirty", "--clean-only"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(read(file(&dirty, "f.txt")), "dirty\n");
+}
+
+#[test]
+fn revert_takes_back_one_merge_and_keeps_the_others() {
+    let proj = project(&[("f.txt", "one\ntwo\nthree\n"), ("g.txt", "x\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "a"]).status().unwrap().success());
+    assert!(shadow(p, &["new", "b"]).status().unwrap().success());
+    fs::write(file(&dev_named(p, "a"), "f.txt"), "ONE\ntwo\nthree\n").unwrap();
+    fs::write(file(&dev_named(p, "b"), "g.txt"), "y\n").unwrap();
+    assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
+    assert!(shadow(p, &["merge", "b"]).status().unwrap().success());
+
+    assert!(shadow(p, &["revert", "a"]).status().unwrap().success());
+    assert_eq!(read(p.join("f.txt")), "one\ntwo\nthree\n");
+    assert_eq!(read(p.join("g.txt")), "y\n");
+}
+
+#[test]
+fn revert_is_refused_when_the_project_changed_the_file_since() {
+    let proj = project(&[("f.txt", "one\ntwo\nthree\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "a"]).status().unwrap().success());
+    fs::write(file(&dev_named(p, "a"), "f.txt"), "ONE\ntwo\nthree\n").unwrap();
+    assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
+    fs::write(p.join("f.txt"), "again\n").unwrap();
+
+    let out = shadow(p, &["revert", "a"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("f.txt changed in the project"));
+    assert_eq!(read(p.join("f.txt")), "again\n");
+}
+
+#[test]
+fn undo_right_after_a_revert_brings_the_merge_back() {
+    let proj = project(&[("f.txt", "one\ntwo\nthree\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "a"]).status().unwrap().success());
+    fs::write(file(&dev_named(p, "a"), "f.txt"), "ONE\ntwo\nthree\n").unwrap();
+    assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
+    assert!(shadow(p, &["revert", "a"]).status().unwrap().success());
+    assert_eq!(read(p.join("f.txt")), "one\ntwo\nthree\n");
+
+    assert!(shadow(p, &["undo"]).status().unwrap().success());
+    assert_eq!(read(p.join("f.txt")), "ONE\ntwo\nthree\n");
 }
 
 #[test]

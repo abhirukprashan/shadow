@@ -9,11 +9,12 @@ use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes};
 use crate::engine::workspace::{
     BASELINE_DIR, Engine, agent_name, check_not_copy, check_unfrozen, review_copy_name,
 };
-use crate::merger::conflicts;
+use crate::merger::conflicts::{self, CleanSync};
 use crate::merger::diff3::{as_text, compare};
 use crate::storage::models::{Commit, Details, TaskState, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
 use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
 use colored::*;
 use rayon::prelude::*;
 use serde_json::json;
@@ -240,7 +241,18 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             agent,
         ),
         Commands::Conflicts { name, json } => cmd_conflicts(&engine, name.as_deref(), json),
-        Commands::Sync { name, json } => cmd_sync(&engine, &name, json),
+        Commands::Sync {
+            name,
+            clean_only,
+            all,
+            json,
+        } => cmd_sync(&engine, name.as_deref(), clean_only, all, json),
+        Commands::Revert {
+            name,
+            check,
+            check_timeout,
+            json,
+        } => cmd_revert(&engine, &name, check.as_deref(), check_timeout, json),
         Commands::Resolve {
             name,
             path,
@@ -390,10 +402,21 @@ fn cmd_claim(engine: &Engine, agent: Option<&str>, role: &str, json: bool) -> Re
     } else {
         ws.path.clone()
     };
+    // Catch up with the project; a claim still succeeds when the task cannot sync now.
+    let catch_up = if reviewer {
+        None
+    } else {
+        crate::merger::conflicts::sync_clean(engine, &ws.name).ok()
+    };
+    let (synced, needs_sync) = match catch_up {
+        Some(CleanSync::Updated(files)) => (files, Vec::new()),
+        Some(CleanSync::Conflicts(paths)) => (Vec::new(), paths),
+        None => (Vec::new(), Vec::new()),
+    };
     if json {
         println!(
             "{}",
-            json!({"name": ws.name, "role": role, "path": path, "brief": ws.brief})
+            json!({"name": ws.name, "role": role, "path": path, "brief": ws.brief, "synced": synced, "needs_sync": needs_sync})
         );
         return Ok(());
     }
@@ -401,6 +424,16 @@ fn cmd_claim(engine: &Engine, agent: Option<&str>, role: &str, json: bool) -> Re
     println!("  path: {path}");
     if let Some(brief) = &ws.brief {
         println!("  brief: {brief}");
+    }
+    if !synced.is_empty() {
+        println!("  synced: {}", synced.join(", "));
+    }
+    if !needs_sync.is_empty() {
+        println!(
+            "  needs_sync: {} (run `shadow sync {}` and fix the conflicts)",
+            needs_sync.join(", "),
+            ws.name
+        );
     }
     Ok(())
 }
@@ -689,6 +722,22 @@ fn shown_workspaces(workspaces: &[Workspace]) -> Vec<&Workspace> {
         .collect()
 }
 
+/// When the newest merge into the project happened.
+fn last_project_merge(engine: &Engine) -> Result<Option<DateTime<Utc>>> {
+    Ok(engine
+        .db()
+        .operations()?
+        .iter()
+        .filter(|op| op.operation == "promotion-merge")
+        .map(|op| op.timestamp)
+        .max())
+}
+
+/// A task is behind when the project merged after it was made and after its last sync.
+fn behind(ws: &Workspace, last_merge: Option<DateTime<Utc>>) -> bool {
+    last_merge.is_some_and(|t| t > ws.created_at && ws.synced_at.is_none_or(|s| t > s))
+}
+
 fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
     let report = engine.reconcile()?;
     if report.pruned > 0 {
@@ -700,6 +749,7 @@ fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
     }
 
     let workspaces = engine.list()?;
+    let last_merge = last_project_merge(&engine)?;
     // The rest only reads files, and an open database would lock out other commands.
     let _reading = engine.reading_lock()?;
     drop(engine);
@@ -721,6 +771,7 @@ fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
                     "state_at": ws.state_at,
                     "approvals": ws.approvals,
                     "reviews": ws.reviews_needed(),
+                    "behind": behind(ws, last_merge),
                 });
                 if full {
                     row["brief"] = json!(ws.brief);
@@ -755,6 +806,11 @@ fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
             "merged" => "merged".blue(),
             "active" => "active".green(),
             other => other.yellow(),
+        };
+        let status = if behind(ws, last_merge) {
+            format!("{status} behind").yellow()
+        } else {
+            status
         };
         let delta = match count {
             Some(n) => format!("{n} files"),
@@ -1788,7 +1844,7 @@ fn abort_queue(engine: &Engine, queue: Queue, json: bool) -> Result<()> {
     }
     if !queue.merged.is_empty() {
         println!(
-            "merged so far stay in the project: {} (take the latest back with `shadow undo`)",
+            "merged so far stay in the project: {} (take the latest back with `shadow undo`, an older one with `shadow revert <ws>`)",
             queue.merged.join(", ")
         );
     }
@@ -1828,7 +1884,20 @@ mod editor_tests {
     }
 }
 
-fn cmd_sync(engine: &Engine, name: &str, json: bool) -> Result<()> {
+fn cmd_sync(
+    engine: &Engine,
+    name: Option<&str>,
+    clean_only: bool,
+    all: bool,
+    json: bool,
+) -> Result<()> {
+    if all {
+        return cmd_sync_all(engine, json);
+    }
+    let name = name.context("sync needs a workspace name, or --all")?;
+    if clean_only {
+        return cmd_sync_clean(engine, name, json);
+    }
     let report = crate::merger::conflicts::sync(engine, name)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1853,6 +1922,121 @@ fn cmd_sync(engine: &Engine, name: &str, json: bool) -> Result<()> {
         "sync left {} conflicted file(s); resolve them, then merge",
         report.conflicts.len()
     )
+}
+
+fn cmd_revert(
+    engine: &Engine,
+    name: &str,
+    check: Option<&str>,
+    timeout: Option<Duration>,
+    json: bool,
+) -> Result<()> {
+    let check = check.map(|command| conflicts::Check {
+        command,
+        timeout: timeout.unwrap_or(Duration::from_secs(600)),
+    });
+    let report = conflicts::revert(engine, name, check.as_ref())?;
+    if let Some(result) = report.check.as_ref().filter(|c| !c.passed) {
+        anyhow::bail!(
+            "check `{}` failed with exit {}; nothing was reverted",
+            result.command,
+            result.exit_code
+        );
+    }
+    anyhow::ensure!(
+        report.clean,
+        "the revert conflicts with the project; nothing was reverted"
+    );
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "{} reverted the merge of '{name}': {} file(s) back, {} removed",
+        "✓".green(),
+        report.written.len(),
+        report.deleted.len()
+    );
+    Ok(())
+}
+
+fn cmd_sync_clean(engine: &Engine, name: &str, json: bool) -> Result<()> {
+    match conflicts::sync_clean(engine, name)? {
+        CleanSync::Updated(files) => {
+            if json {
+                println!("{}", json!({"synced": files, "needs_sync": []}));
+            } else {
+                println!("{} synced '{name}': {} file(s)", "✓".green(), files.len());
+                for file in &files {
+                    println!("  {file}");
+                }
+            }
+            Ok(())
+        }
+        CleanSync::Conflicts(paths) => {
+            if json {
+                println!("{}", json!({"synced": [], "needs_sync": paths}));
+                std::process::exit(1);
+            }
+            anyhow::bail!(
+                "'{name}' conflicts with the project in {}; nothing changed",
+                paths.join(", ")
+            )
+        }
+    }
+}
+
+/// Clean-sync every idle active task; the ones that cannot sync cleanly are reported, not touched.
+fn cmd_sync_all(engine: &Engine, json: bool) -> Result<()> {
+    let mut synced: Vec<(String, Vec<String>)> = Vec::new();
+    let mut needs_sync: Vec<(String, Vec<String>)> = Vec::new();
+    let mut skipped: Vec<(String, String)> = Vec::new();
+    for ws in engine.list()? {
+        if ws.status != WorkspaceStatus::Active || ws.review_of.is_some() {
+            continue;
+        }
+        let stacked = ws
+            .parent_id
+            .map(|_| "started from another workspace".to_string());
+        let frozen = crate::engine::workspace::check_unfrozen(&ws)
+            .err()
+            .map(|e| e.to_string());
+        let busy = engine.check_idle(&ws).err().map(|e| e.to_string());
+        if let Some(reason) = stacked.or(frozen).or(busy) {
+            skipped.push((ws.name, reason));
+            continue;
+        }
+        match conflicts::sync_clean(engine, &ws.name) {
+            Ok(CleanSync::Updated(files)) if files.is_empty() => {}
+            Ok(CleanSync::Updated(files)) => synced.push((ws.name, files)),
+            Ok(CleanSync::Conflicts(paths)) => needs_sync.push((ws.name, paths)),
+            Err(e) => skipped.push((ws.name, e.to_string())),
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            json!({
+                "synced": synced.iter().map(|(w, f)| json!({"workspace": w, "files": f})).collect::<Vec<_>>(),
+                "needs_sync": needs_sync.iter().map(|(w, c)| json!({"workspace": w, "conflicts": c})).collect::<Vec<_>>(),
+                "skipped": skipped.iter().map(|(w, r)| json!({"workspace": w, "reason": r})).collect::<Vec<_>>(),
+            })
+        );
+        return Ok(());
+    }
+    for (name, files) in &synced {
+        println!("updated: {name} ({} files)", files.len());
+    }
+    for (name, paths) in &needs_sync {
+        println!(
+            "needs sync (conflicts, left as it was): {name}: {}",
+            paths.join(", ")
+        );
+    }
+    for (name, reason) in &skipped {
+        println!("skipped: {name}: {reason}");
+    }
+    Ok(())
 }
 
 fn cmd_drop(engine: &Engine, name: &str, json: bool) -> Result<()> {

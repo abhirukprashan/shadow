@@ -448,6 +448,20 @@ impl Engine {
             ws.name
         );
         self.check_idle(ws)?;
+        // Catch up first, so the reviewed hash pins what the project will merge.
+        if ws.parent_id.is_none()
+            && let crate::merger::conflicts::CleanSync::Conflicts(paths) =
+                crate::merger::conflicts::sync_clean(self, &ws.name)?
+        {
+            anyhow::bail!(
+                "'{}' is behind the project and conflicts in {}: run `shadow sync {}`, fix them, then promote",
+                ws.name,
+                paths.join(", "),
+                ws.name
+            );
+        }
+        let fresh = self.find(&ws.name)?;
+        let ws = &fresh;
         let hash = self.reviewed_hash_of(ws)?;
         self.edit(ws, |w| {
             w.approvals.clear();
@@ -1168,15 +1182,24 @@ impl Engine {
     /// Give up the undo data of every operation but the latest one that can be
     /// undone, and delete the folders kept for them.
     fn forget_old(&self, id: Uuid) -> Result<()> {
-        let latest = self
-            .db
-            .operations()?
+        let ops = self.db.operations()?;
+        let latest = ops
             .iter()
             .rev()
             .find(|op| !op.operation.ends_with("-conflict"))
             .map(|op| op.id);
+        // The newest merge of each workspace keeps its files, so `revert` can take it back later.
+        let mut merges = BTreeMap::new();
+        for op in &ops {
+            if let Some(Undo::Promote { workspace, .. }) = &op.undo {
+                merges.insert(workspace.name.clone(), op.id);
+            }
+        }
+        let merges: Vec<Uuid> = merges.into_values().collect();
         self.db.forget_undo(|op| {
-            Some(op.id) == latest || self.undo_dir(op.id).join(UNFINISHED).exists()
+            Some(op.id) == latest
+                || merges.contains(&op.id)
+                || self.undo_dir(op.id).join(UNFINISHED).exists()
         })?;
         let Ok(kept) = fs::read_dir(self.root.join(".shadow/undo")) else {
             return Ok(());
@@ -1184,6 +1207,7 @@ impl Engine {
         let live: Vec<PathBuf> = [Some(id), latest]
             .into_iter()
             .flatten()
+            .chain(merges)
             .map(|op| self.undo_dir(op))
             .collect();
         for old in kept.flatten().map(|entry| entry.path()) {
@@ -1429,7 +1453,10 @@ impl Engine {
         for rel in written.keys().chain(deleted) {
             let now = current(&self.root, rel)?;
             if now.as_ref() != written.get(rel) && now != current(&backup, rel)? {
-                anyhow::bail!("cannot undo the merge: '{rel}' has been changed since");
+                anyhow::bail!(
+                    "cannot undo the merge: '{rel}' has been changed since; `shadow revert {}` takes the merge back without undoing later work",
+                    ws.name
+                );
             }
         }
         let (restore, remove): (Vec<String>, Vec<String>) = written
@@ -1452,6 +1479,52 @@ impl Engine {
             self.bring_back(op, ws)?;
         }
         self.db.put_workspace(ws)
+    }
+
+    /// The files the latest merge of `ws` changed: those to bring back from before it (`restore`)
+    /// and those it created (`remove`), with the folder holding the old files. Refused, and nothing
+    /// changes, when the project changed one of them since the merge.
+    pub fn revert_plan(&self, name: &str) -> Result<(Vec<String>, Vec<String>, PathBuf)> {
+        let latest = self
+            .db
+            .operations()?
+            .into_iter()
+            .rev()
+            .find_map(|op| match op.undo {
+                Some(Undo::Promote {
+                    workspace,
+                    written,
+                    deleted,
+                    ..
+                }) if workspace.name == name => Some((op.id, written, deleted)),
+                _ => None,
+            });
+        let Some((id, written, deleted)) = latest else {
+            anyhow::bail!("'{name}' has no merge to revert");
+        };
+        let backup = self.undo_dir(id).join("root");
+        let (mut restore, mut remove, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        for rel in written.keys().chain(&deleted) {
+            let now = match merger::occupied(&self.root, rel) {
+                true => snapshot::entry(&self.root.join(snapshot::rel_path(rel)), rel)?,
+                false => None,
+            };
+            if now.as_ref() != written.get(rel) {
+                changed.push(rel.clone());
+            } else if merger::occupied(&backup, rel) {
+                restore.push(rel.clone());
+            } else {
+                remove.push(rel.clone());
+            }
+        }
+        if !changed.is_empty() {
+            anyhow::bail!(
+                "cannot revert the merge of '{}': {} changed in the project since it; nothing was changed",
+                name,
+                changed.join(", ")
+            );
+        }
+        Ok((restore, remove, backup))
     }
 
     /// The filesystem name for this project's root (cached at open).

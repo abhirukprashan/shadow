@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 use crate::co_w::{cow, fs_utils};
 use crate::engine::heartbeat::Heartbeat;
-use crate::engine::snapshot::{self, Blob, FileEntry, Kind, sha256};
+use crate::engine::snapshot::{self, Blob, FileEntry, Kind, Manifest, sha256};
 use crate::engine::workspace::Engine;
 use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
 use crate::merger::merger;
@@ -625,21 +625,30 @@ pub fn promote_checked(
     check: Option<&Check>,
 ) -> Result<MergeReport> {
     let ws = engine.find(name)?;
-    crate::engine::workspace::check_not_copy(&ws)?;
-    engine.check_idle(&ws)?;
+    merge_into_project(engine, &ws, dry_run, check)
+}
+
+fn merge_into_project(
+    engine: &Engine,
+    ws: &Workspace,
+    dry_run: bool,
+    check: Option<&Check>,
+) -> Result<MergeReport> {
+    crate::engine::workspace::check_not_copy(ws)?;
+    engine.check_idle(ws)?;
     if !dry_run {
-        sync_guard(&ws)?;
-        save_staged_edits(engine, &merge_key(&[&ws]))?;
+        sync_guard(ws)?;
+        save_staged_edits(engine, &merge_key(&[ws]))?;
     }
 
     let mut used = Used::default();
-    let decisions = merge_onto(engine, &ws, BTreeMap::new(), "root", &mut used)?;
+    let decisions = merge_onto(engine, ws, BTreeMap::new(), "root", &mut used)?;
 
     let report = finalize(
         engine,
         MergeKind::Promotion,
         &decisions,
-        &[&ws],
+        &[ws],
         "root",
         None,
         &used,
@@ -647,9 +656,39 @@ pub fn promote_checked(
         check,
     )?;
     if report.clean && !dry_run {
-        engine.end_review(&ws)?;
+        engine.end_review(ws)?;
     }
     Ok(report)
+}
+
+/// Take back the latest merge of `name` with a new merge, so later work and undo still work.
+pub fn revert(engine: &Engine, name: &str, check: Option<&Check>) -> Result<MergeReport> {
+    crate::engine::workspace::validate_workspace_name(name)?;
+    let (restore, remove, backup) = engine.revert_plan(name)?;
+    let copy = format!(
+        "revert-{}-{}",
+        &name[..name.len().min(40)],
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    let details = crate::storage::models::Details {
+        internal: true,
+        ..Details::default()
+    };
+    let ws = engine.create_unrecorded(&copy, None, &details, |path| {
+        for rel in &restore {
+            // A saved link is copied as a link, not followed.
+            cow::clone_entry(
+                &backup.join(snapshot::rel_path(rel)),
+                &path.join(snapshot::rel_path(rel)),
+            )
+            .with_context(|| format!("copying '{rel}' back"))?;
+        }
+        for rel in &remove {
+            let _ = fs::remove_file(path.join(snapshot::rel_path(rel)));
+        }
+        Ok(())
+    })?;
+    merge_into_project(engine, &ws, false, check)
 }
 
 /// Shared finalisation: either abort with markers + JSON, or apply atomically.
@@ -1285,7 +1324,16 @@ fn remove_entry(dir: &Path, rel: &str) -> Result<()> {
 /// Each changed path is merged like a workspace change: where only the project
 /// changed it, the project's version is copied in. The baseline then moves to
 /// the project's state, so a later merge carries only the workspace's own work.
-pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
+/// What a sync would do: the project's changes since the baseline, decided per path.
+struct SyncPlan {
+    ws: Workspace,
+    before: Manifest,
+    project: Manifest,
+    paths: Vec<String>,
+    plan: Vec<(String, Decision, Option<Blob>)>,
+}
+
+fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
     let ws = engine.find(name)?;
     crate::engine::workspace::check_not_copy(&ws)?;
     crate::engine::workspace::check_unfrozen(&ws)?;
@@ -1338,11 +1386,70 @@ pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
         );
         plan.push((rel.clone(), decision, theirs));
     }
+    Ok(SyncPlan {
+        ws,
+        before,
+        project,
+        paths,
+        plan,
+    })
+}
 
+pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
+    let SyncPlan {
+        ws,
+        before,
+        project,
+        paths,
+        plan,
+    } = plan_sync(engine, name)?;
+    apply_sync(engine, &ws, before, &project, paths, plan)
+}
+
+/// What `sync_clean` did: the paths it brought in, or the paths that conflict (nothing changed).
+pub enum CleanSync {
+    Updated(Vec<String>),
+    Conflicts(Vec<String>),
+}
+
+/// Sync only when no path conflicts; otherwise change nothing and name the conflicting paths.
+pub fn sync_clean(engine: &Engine, name: &str) -> Result<CleanSync> {
+    let SyncPlan {
+        ws,
+        before,
+        project,
+        paths,
+        plan,
+    } = plan_sync(engine, name)?;
+    let conflicts: Vec<String> = plan
+        .iter()
+        .filter(|(_, d, _)| matches!(d, Decision::Conflict(..)))
+        .map(|(rel, _, _)| rel.clone())
+        .collect();
+    if !conflicts.is_empty() {
+        return Ok(CleanSync::Conflicts(conflicts));
+    }
+    if paths.is_empty() {
+        return Ok(CleanSync::Updated(Vec::new()));
+    }
+    let report = apply_sync(engine, &ws, before, &project, paths, plan)?;
+    Ok(CleanSync::Updated(report.updated))
+}
+
+fn apply_sync(
+    engine: &Engine,
+    ws: &Workspace,
+    before: Manifest,
+    project: &Manifest,
+    paths: Vec<String>,
+    plan: Vec<(String, Decision, Option<Blob>)>,
+) -> Result<SyncReport> {
+    let ws_dir = PathBuf::from(&ws.path);
+    let base_dir = engine.baseline_dir(ws);
     let op = Uuid::new_v4();
     let mut touched = paths.clone();
     touched.push(SYNC_CONFLICTS.to_string());
-    engine.keep_for_sync(op, &ws, &touched)?;
+    engine.keep_for_sync(op, ws, &touched)?;
 
     let applied = (|| -> Result<SyncReport> {
         let mut baseline = before.clone();
@@ -1404,10 +1511,10 @@ pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
         Ok(report) => report,
         Err(e) => {
             // Nothing is recorded yet: put back what was written so far.
-            let _ = engine.unsync(op, &ws, &touched, &before);
+            let _ = engine.unsync(op, ws, &touched, &before);
             return Err(e);
         }
     };
-    engine.finish_sync(op, &ws, touched, before)?;
+    engine.finish_sync(op, ws, touched, before)?;
     Ok(report)
 }

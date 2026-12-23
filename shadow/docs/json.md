@@ -40,14 +40,14 @@ Notation: `string`, `bool`, `int`, `array<T>`, `T|null`.
 - `new` → `{name: string, path: string, parent: string|null, owner: string|null, description: string|null}`
 - `promote`, `approve`, `demote`, `fail`, `release` → `{name: string, state: string|null, message: string}`
 - `reassign` → `{name: string, owner: string}`
-- `claim` → `{name: string, role: "worker"|"reviewer", path: string, brief: string|null}`
-  (for a reviewer, `path` is the review copy)
+- `claim` → `{name: string, role: "worker"|"reviewer", path: string, brief: string|null, synced: array<string>, needs_sync: array<string>}`
+  (for a reviewer, `path` is the review copy; `synced`/`needs_sync` are the catch-up with the project for a worker)
 - `task <name>` → `{name, state: string|null, owner: string|null, reviewer: string|null, approvals: array<string>, reviews: int, brief: string|null, notes: array<object>, role: string|null}`
 - `task` (no name, with `--agent`) → `array<{name: string, state: string|null, role: string}>`
 - `wait` → `array<{name: string, state: string, summary: string|null, changed_files: int|null}>`
 - `path` → `{name: string, path: string}`
 - `status` → `array<{name, status: "merged"|"active"|"idle", changed_files: int|null, path, parent: string|null, created_at, owner: string|null, description: string|null, state: string|null, summary: string|null, state_at: string|null, approvals: array<string>, reviews: int}>`;
-  with `--full`, each row also has `brief: string|null` and `notes: array<object>`
+  with `--full`, each row also has `brief: string|null` and `notes: array<object>`; every row has `behind: bool` (the project merged after the task was made and after its last sync)
 - `diff` → `array<{path: string, change: "added"|"modified"|"deleted"}>`
 - `exec` → `{exit_code: int, stdout: string, stderr: string, timed_out: bool, truncated: bool}`.
   Each stream keeps only its last 20000 characters; `truncated` is true if either was cut.
@@ -60,9 +60,12 @@ Notation: `string`, `bool`, `int`, `array<T>`, `T|null`.
 - `merge --abort` → `{merge: string, aborted: bool}`
 - `merge <a> <b> <c> …` and `merge --approved` (several workspaces, in order) → `{merged: array<string>, sent_back: array<{workspace: string, reason: string}>, skipped: array<{workspace: string, reason: string}>, conflict: null | {workspace: string, conflicts: array<string>}, remaining: array<string>}`. `skipped` lists the names that were no longer mergeable when their turn came (demoted, dropped or merged meanwhile). A conflict of a plain workspace stops the queue (exit 1); `--continue` prints the same shape. With `--check`, it adds `checks: array<{workspace: string, command: string, exit_code: int, output: string, passed: bool}>` (`output` is the last 4000 characters; exit 124 is a timeout); a failed check exits 1 when it stops a plain workspace. `merge --abort` with no names → `{aborted: string|null, merged: array<string>, remaining: array<string>}`.
 - `merge --approved --dry-run` and `merge a b --dry-run` → `{previews: array<{workspace: string, report: object}>}` (each compared with the project as it is now, not cumulative).
+- `revert <name>` → the merge report of the new merge that takes the latest merge of `<name>` back (same shape as `merge`; with `--check` a failed check exits 1 and reverts nothing)
 - `conflicts` → `array<{merge: string, path: string, staged_path: string, resolved: bool}>`
 - `resolve` → `{name: string, path: string, take: string}`
 - `sync` → `{updated: array<string>, conflicts: array<string>}`
+- `sync --clean-only <name>` → `{synced: array<string>, needs_sync: array<string>}` (exit 1 and nothing changed when a file conflicts)
+- `sync --all` → `{synced: array<{workspace, files: array<string>}>, needs_sync: array<{workspace, conflicts: array<string>}>, skipped: array<{workspace, reason}>}`
 - `drop` → `{name: string}`
 - `undo` → `{operation: string, details: string|null}`
 
