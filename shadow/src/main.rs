@@ -5,6 +5,16 @@ use clap::Parser;
 use shadow::cli::app::{App, Commands};
 
 fn main() {
+    // Building the clap parser needs more than Windows' 1 MiB main stack in debug builds.
+    let main = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(real_main);
+    if !matches!(main.map(|t| t.join()), Ok(Ok(()))) {
+        std::process::exit(101);
+    }
+}
+
+fn real_main() {
     // Older Windows consoles print colour codes as text unless asked not to.
     #[cfg(windows)]
     let _ = colored::control::set_virtual_terminal(true);
