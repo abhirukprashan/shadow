@@ -1768,6 +1768,7 @@ impl Engine {
                     .with_context(|| format!("saving the merged '{rel}'"))?;
             }
         }
+        merger::check_not_open(&self.root, writes)?;
         // Something saved since the merge read the project would be lost.
         for rel in writes.iter().chain(deletes) {
             let now = match merger::occupied(&self.root, rel) {

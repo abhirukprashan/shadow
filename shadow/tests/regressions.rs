@@ -6198,3 +6198,117 @@ fn status_works_on_a_baseline_without_modified_times() {
     fs::write(ws.join("a.txt"), "X\n").unwrap();
     assert_eq!(changed_count(p), 1);
 }
+
+/// Approve and merge task `name`; returns the merge's exit code.
+fn merge_task(p: &Path, name: &str) -> Option<i32> {
+    approve_task(p, name);
+    shadow(p, &["merge", name]).output().unwrap().status.code()
+}
+
+#[test]
+fn a_person_editing_the_project_keeps_their_edits_when_tasks_merge() {
+    let body = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+    let proj = project(&[
+        ("mine.txt", "m\n"),
+        ("shared.txt", body),
+        ("same.txt", body),
+    ]);
+    let p = proj.path();
+    for t in ["t1", "t2", "t3"] {
+        json_out(p, &["new", t, "--task", "--json"], 0);
+    }
+    let ws = |t: &str| PathBuf::from(task_row(p, t)["path"].as_str().unwrap());
+    fs::write(ws("t1").join("other.txt"), "t1\n").unwrap();
+    fs::write(ws("t2").join("shared.txt"), "TOP\n2\n3\n4\n5\n6\n7\n8\n9\n").unwrap();
+    fs::write(ws("t3").join("same.txt"), "1\n2\n3\n4\nTASK\n6\n7\n8\n9\n").unwrap();
+    for t in ["t1", "t2", "t3"] {
+        assert!(
+            as_agent(p, "alice", &["promote", t, "-m", "d"])
+                .status
+                .success()
+        );
+    }
+
+    // The person edits while the tasks are in review.
+    fs::write(p.join("mine.txt"), "person\n").unwrap();
+    fs::write(p.join("shared.txt"), "1\n2\n3\n4\n5\n6\n7\n8\nBOTTOM\n").unwrap();
+    fs::write(p.join("same.txt"), "1\n2\n3\n4\nPERSON\n6\n7\n8\n9\n").unwrap();
+
+    assert_eq!(merge_task(p, "t1"), Some(0));
+    assert_eq!(read(p.join("mine.txt")), "person\n");
+    assert_eq!(read(p.join("other.txt")), "t1\n");
+    assert_eq!(merge_task(p, "t2"), Some(0));
+    assert_eq!(
+        read(p.join("shared.txt")),
+        "TOP\n2\n3\n4\n5\n6\n7\n8\nBOTTOM\n"
+    );
+    assert_eq!(merge_task(p, "t3"), Some(1));
+    assert_eq!(read(p.join("same.txt")), "1\n2\n3\n4\nPERSON\n6\n7\n8\n9\n");
+}
+
+#[test]
+fn a_file_being_written_during_a_merge_is_never_half_written() {
+    let proj = project(&[("log.txt", "head\nbody\n"), ("x.txt", "x\n")]);
+    let p = proj.path().to_path_buf();
+    let made = json_out(&p, &["new", "t", "--task", "--json"], 0);
+    let w = PathBuf::from(made["path"].as_str().unwrap());
+    fs::write(w.join("log.txt"), "HEAD\nbody\n").unwrap();
+    fs::write(w.join("x.txt"), "task\n").unwrap();
+    assert!(
+        as_agent(&p, "alice", &["promote", "t", "-m", "d"])
+            .status
+            .success()
+    );
+    approve_task(&p, "t");
+
+    let path = p.join("log.txt");
+    let writer = std::thread::spawn(move || {
+        use std::io::Write;
+        for i in 0..60 {
+            let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "line {i}").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let code = shadow(&p, &["merge", "t"]).output().unwrap().status.code();
+    writer.join().unwrap();
+
+    let log = read(p.join("log.txt"));
+    let lines: Vec<&str> = log.lines().collect();
+    // Every line the person wrote is there, whole and in order.
+    let mine: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("line "))
+        .collect();
+    assert_eq!(mine.len(), 60, "{code:?}: {log}");
+    assert!(log.ends_with("line 59\n") && !log.contains("<<<<"));
+    assert!(matches!(lines[0], "head" | "HEAD"), "{log}");
+    if code == Some(0) {
+        assert_eq!(read(p.join("x.txt")), "task\n");
+    } else {
+        assert_eq!(read(p.join("x.txt")), "x\n");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_held_open_for_writing_stops_the_merge_instead_of_losing_writes() {
+    let proj = project(&[("log.txt", "head\n")]);
+    let p = proj.path();
+    let w = new_ws(p, "t");
+    fs::write(w.join("log.txt"), "HEAD\n").unwrap();
+    let mut held = fs::OpenOptions::new()
+        .append(true)
+        .open(p.join("log.txt"))
+        .unwrap();
+    let out = shadow(p, &["merge", "t"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("open for writing"));
+    std::io::Write::write_all(&mut held, b"more\n").unwrap();
+    drop(held);
+    assert_eq!(read(p.join("log.txt")), "head\nmore\n");
+    assert!(shadow(p, &["merge", "t"]).status().unwrap().success());
+    assert_eq!(read(p.join("log.txt")), "HEAD\nmore\n");
+}

@@ -24,6 +24,8 @@ If the merge exits with 1 and lists `conflicts`, nothing was merged. Edit each `
 
 Leaders: `shadow new <task> --task --agent <leader>` makes that leader the task's lead. A task with a lead can be merged, dropped, reassigned, reverted, tagged or demoted (by someone other than its reviewer) only by that lead, and `sync --all` skips it for others; its owner may still `sync` and `resolve` it; `--chief` (or `SHADOW_CHIEF=1`) does any of that. A caller with no `--agent` (a person at the terminal) acts as the chief. `shadow reassign <task> <agent> --lead <leader>` hands a task to another lead. `merge --approved --agent <leader>` takes that leader's tasks (and unled ones). `--tag` (repeatable, up to 10, letters digits `-` `_`) on `new`, `claim`, `status`, `wait` and `events` selects by tags; `shadow tag <task> --add x --remove y` changes them.
 
+A merge on Windows stops if a file it must replace is open for writing in another program; close it and merge again.
+
 Only merge or drop your own workspace. `shadow undo` reverses the latest operation of anyone, so use it only right after your own. `shadow status --json` lists all workspaces.
 
 MCP: `claude mcp add shadow -- shadow mcp --worker --agent w1` (or `--reviewer --agent r1`, `--lead --agent boss`, `--chief --agent root`) serves the same steps as tools. Worker: `claim` → edit files in its path → `exec` → `promote`. Reviewer: `claim` → `exec` or `read` → `approve` or `demote`. Leader: `new_tasks` → `wait` → `merge` with `approved`. Each session only lists the tools its role may use. Each result starts with one line saying what happened and the next step; `diff` returns the text diff; every result is cut at 30 KB; any tool takes an optional `timeout` (e.g. 90, 5m).

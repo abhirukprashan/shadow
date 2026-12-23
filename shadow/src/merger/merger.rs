@@ -176,6 +176,30 @@ fn touch_now(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Refuse files another program has open for writing: a rename would leave it writing into the old copy.
+#[cfg(windows)]
+pub fn check_not_open(root: &Path, writes: &[String]) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    for rel in writes {
+        let target = root.join(rel_path(rel));
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&target);
+        if open.is_err_and(|e| e.raw_os_error() == Some(32)) {
+            anyhow::bail!(
+                "'{rel}' is open for writing in another program; nothing was merged, try again"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn check_not_open(_: &Path, _: &[String]) -> Result<()> {
+    Ok(())
+}
+
 /// Delete `deletes` from `root`, then move `writes` from `staging` into it, one
 /// atomic rename per file. `staging` must be on the same filesystem.
 pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
