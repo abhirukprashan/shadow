@@ -474,6 +474,31 @@ fn exec_needs_a_claimed_task_and_stays_in_it() {
 }
 
 #[test]
+fn worker_commit_then_restore_works() {
+    let dir = project();
+    new_task(dir.path(), "fix", "", "boss");
+    let mut w = Mcp::start(dir.path(), &["--worker", "--agent", "w1"]);
+    w.handshake();
+    assert_eq!(w.tool("claim", json!({}))["isError"], false);
+    let path = cli_json(dir.path(), &["path", "fix", "--json"])["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let file = Path::new(&path).join("a.txt");
+    fs::write(&file, "two\n").unwrap();
+    let c = w.tool("commit", json!({"message": "two"}));
+    assert_eq!(c["isError"], false, "{}", text(&c));
+    let id = serde_json::from_str::<Value>(text(&c).split_once('\n').unwrap().1).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(&file, "three\n").unwrap();
+    let r = w.tool("restore", json!({"checkpoint": id}));
+    assert_eq!(r["isError"], false, "{}", text(&r));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "two\n");
+}
+
+#[test]
 fn restore_checkpoint_cannot_carry_flags() {
     let dir = project();
     new_task(dir.path(), "fix", "", "boss");
@@ -635,6 +660,32 @@ fn diff_returns_the_text_of_the_change() {
 }
 
 #[test]
+fn a_reviewer_sees_the_task_diff() {
+    let dir = project();
+    new_task(dir.path(), "fix", "", "boss");
+    let mut w = Mcp::start(dir.path(), &["--worker", "--agent", "w1"]);
+    w.handshake();
+    assert_eq!(w.tool("claim", json!({}))["isError"], false);
+    let path = cli_json(dir.path(), &["path", "fix", "--json"])["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::write(Path::new(&path).join("a.txt"), "two\n").unwrap();
+    assert_eq!(
+        w.tool("promote", json!({"summary": "two"}))["isError"],
+        false
+    );
+    let mut r = Mcp::start(dir.path(), &["--reviewer", "--agent", "r1"]);
+    r.handshake();
+    let rc = r.tool("claim", json!({}));
+    assert_eq!(rc["isError"], false, "{}", text(&rc));
+    assert!(text(&rc).contains("a.txt"), "{}", text(&rc));
+    let d = r.tool("diff", json!({}));
+    assert_eq!(d["isError"], false, "{}", text(&d));
+    assert!(text(&d).contains("a.txt (modified)"), "{}", text(&d));
+}
+
+#[test]
 fn a_long_diff_is_cut_at_30_kb() {
     let dir = project();
     new_task(dir.path(), "fix", "", "boss");
@@ -669,6 +720,7 @@ fn ping_answers_while_a_wait_is_running() {
         "ping waited for the wait"
     );
 }
+#[cfg(windows)]
 fn ps(script: &str) -> String {
     let o = Command::new("powershell")
         .args(["-NoProfile", "-Command", script])
@@ -678,6 +730,7 @@ fn ps(script: &str) -> String {
 }
 
 /// Process ids whose parent is `pid` (Windows).
+#[cfg(windows)]
 fn children(pid: u32) -> Vec<u32> {
     ps(&format!(
         "Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}' | ForEach-Object {{ $_.ProcessId }}"
@@ -687,6 +740,7 @@ fn children(pid: u32) -> Vec<u32> {
     .collect()
 }
 
+#[cfg(windows)]
 fn alive(pid: u32) -> bool {
     let o = Command::new("tasklist")
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])
@@ -695,12 +749,14 @@ fn alive(pid: u32) -> bool {
     String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
 }
 
+#[cfg(windows)]
 fn kill_pid(pid: u32) {
     let _ = Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/F", "/T"])
         .output();
 }
 
+#[cfg(windows)]
 fn follower_of(pid: u32) -> u32 {
     for _ in 0..40 {
         if let Some(c) = children(pid).first() {
@@ -987,7 +1043,6 @@ fn path_filter_is_not_fooled_by_file_content() {
     let dir = project();
     // A line of a.txt that looks like a diff header must not switch the filter.
     fs::write(dir.path().join("a.txt"), "one\nzzz\nend\n").unwrap();
-    assert!(cli(dir.path(), &["commit", "-m", "base"]).status.success() || true);
     assert!(
         cli(
             dir.path(),
@@ -1165,5 +1220,200 @@ fn a_timed_out_exec_leaves_no_command_running() {
     assert!(
         left.is_empty(),
         "command still running after the timeout: {left:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_timed_out_exec_leaves_no_command_running() {
+    let dir = project();
+    assert!(
+        cli(dir.path(), &["new", "wk", "--task", "--agent", "boss"])
+            .status
+            .success()
+    );
+    let mut w = Mcp::start(dir.path(), &["--worker", "--agent", "w1"]);
+    w.handshake();
+    assert_eq!(w.tool("claim", json!({}))["isError"], false);
+    w.req(
+        30,
+        "tools/call",
+        json!({"name": "exec", "arguments": {"command": ["sleep", "60"], "timeout": "2s"}}),
+    );
+    while w.reply(30).expect("a reply")["id"] != 30 {}
+    // The command is stopped by its own timeout, so no sleep may be left behind.
+    let left = || {
+        Command::new("pgrep")
+            .args(["-f", "^sleep 60$"])
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let t = std::time::Instant::now();
+    while left() && t.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(!left(), "sleep 60 is still running after the timeout");
+}
+
+/// The task name in a claim or next result ("claimed NAME (role)").
+fn claimed(r: &Value) -> String {
+    assert_eq!(r["isError"], false, "{}", text(r));
+    let line = text(r)
+        .lines()
+        .find(|l| l.starts_with("claimed "))
+        .unwrap()
+        .to_string();
+    line.split_whitespace().nth(1).unwrap().to_string()
+}
+
+#[test]
+fn next_resumes_the_held_task_after_a_restart() {
+    let dir = project();
+    new_task(dir.path(), "fix", "", "boss");
+    let mut w = Mcp::start(dir.path(), &["--worker", "--agent", "w1"]);
+    w.handshake();
+    assert_eq!(claimed(&w.tool("next", json!({}))), "fix");
+    drop(w);
+    let mut again = Mcp::start(dir.path(), &["--worker", "--agent", "w1"]);
+    again.handshake();
+    let n = again.tool("next", json!({}));
+    assert_eq!(n["isError"], false, "{}", text(&n));
+    assert!(text(&n).contains("current fix"), "{}", text(&n));
+}
+
+#[test]
+fn finished_work_is_not_handed_out_again() {
+    let dir = project();
+    for t in ["a", "b", "c", "d"] {
+        new_task(dir.path(), t, "", "boss");
+    }
+    let mut w = Mcp::start(dir.path(), &["--worker", "--agent", "w1"]);
+    w.handshake();
+    let a = claimed(&w.tool("next", json!({})));
+    assert_eq!(
+        w.tool("promote", json!({"summary": "done"}))["isError"],
+        false
+    );
+    let b = claimed(&w.tool("next", json!({})));
+    assert_ne!(a, b);
+    assert_eq!(w.tool("fail", json!({"reason": "no"}))["isError"], false);
+    let x = claimed(&w.tool("next", json!({})));
+    assert!(x != a && x != b, "{x} was handed out again");
+
+    let mut r = Mcp::start(dir.path(), &["--reviewer", "--agent", "r1"]);
+    r.handshake();
+    assert_eq!(claimed(&r.tool("claim", json!({}))), a);
+    assert_eq!(r.tool("approve", json!({"notes": "ok"}))["isError"], false);
+    let none = r.tool("next", json!({}));
+    assert_eq!(none["isError"], true, "{}", text(&none));
+
+    assert_eq!(
+        w.tool("promote", json!({"summary": "done"}))["isError"],
+        false
+    );
+    assert_eq!(claimed(&r.tool("next", json!({}))), x);
+    assert_eq!(
+        r.tool("demote", json!({"findings": "redo"}))["isError"],
+        false
+    );
+    let none = r.tool("next", json!({}));
+    assert_eq!(none["isError"], true, "{}", text(&none));
+}
+
+#[test]
+fn new_tasks_creates_nothing_when_one_item_is_bad() {
+    let dir = project();
+    let mut lead = Mcp::start(dir.path(), &["--lead", "--agent", "boss"]);
+    lead.handshake();
+    let r = lead.tool(
+        "new_tasks",
+        json!({"tasks": [{"name": "good"}, {"name": "-x"}]}),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let t = lead.tool("task", json!({"workspace": "good"}));
+    assert_eq!(t["isError"], true, "{}", text(&t));
+}
+
+#[test]
+fn a_cancelled_wait_stops_and_frees_the_session() {
+    let dir = project();
+    new_task(dir.path(), "fix", "", "boss");
+    let mut lead = Mcp::start(dir.path(), &["--lead", "--agent", "boss"]);
+    lead.handshake();
+    // No timeout: the wait runs for its own 5 minutes unless the cancel stops it.
+    lead.req(
+        50,
+        "tools/call",
+        json!({"name": "wait", "arguments": {"workspaces": ["fix"], "state": "review"}}),
+    );
+    thread::sleep(Duration::from_millis(500));
+    lead.send_raw(
+        &json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 50}})
+            .to_string(),
+    );
+    let t = std::time::Instant::now();
+    let s = lead.call("tools/call", json!({"name": "status", "arguments": {}}));
+    assert_eq!(s["result"]["isError"], false, "{s}");
+    assert!(
+        t.elapsed() < Duration::from_secs(20),
+        "status waited {:?} behind the cancelled wait",
+        t.elapsed()
+    );
+}
+
+/// A timeout must stop its command even where no `kill` program exists on PATH.
+#[cfg(unix)]
+#[test]
+fn a_timeout_stops_the_command_without_a_kill_program() {
+    let dir = project();
+    assert!(
+        cli(dir.path(), &["new", "wk", "--task", "--agent", "boss"])
+            .status
+            .success()
+    );
+    let started = std::time::Instant::now();
+    let _ = Command::new(BIN)
+        .args(["exec", "wk", "--timeout=2s", "--", "/bin/sleep", "60"])
+        .current_dir(dir.path())
+        .env("PATH", "")
+        .env_remove("SHADOW_CHIEF")
+        .output()
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the timeout did not stop the command: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_task_reply_with_a_big_brief_is_bounded() {
+    let dir = project();
+    let mut lead = Mcp::start(dir.path(), &["--lead", "--agent", "boss"]);
+    lead.handshake();
+    // Quotes take two bytes each in the JSON reply, so the reply is over the cap.
+    let brief = "\"".repeat(16000);
+    let made = lead.tool("new", json!({"name": "big", "brief": brief}));
+    assert_eq!(made["isError"], false, "{}", text(&made));
+    let t = text(&lead.tool("task", json!({"workspace": "big"})));
+    assert!(t.contains("...truncated, "), "no truncation line");
+    assert!(t.len() < 31 * 1024, "task reply is {} bytes", t.len());
+}
+
+#[test]
+fn mcp_refuses_a_bad_agent_name_at_start() {
+    let dir = project();
+    let out = Command::new(BIN)
+        .args(["mcp", "--lead", "--agent", "bad name"])
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("agent names"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

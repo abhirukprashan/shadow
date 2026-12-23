@@ -4,6 +4,7 @@
 //! `shadow mcp`: an MCP server on stdio. Each tool runs the shadow CLI with `--json`,
 //! so the server never holds the project database.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -18,12 +19,14 @@ use serde_json::{Value, json};
 
 use crate::cli::app::parse_duration;
 use crate::cli::process::kill_tree;
-use crate::engine::workspace::review_copy_name;
+use crate::engine::workspace::{agent_name, review_copy_name};
 
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const READ_LIMIT: u64 = 200 * 1024;
 const MAX_LINE: u64 = 4 * 1024 * 1024;
 const CAP: usize = 30 * 1024;
+/// exec and wait stop their own work at their timeout and reply; this is only a backstop.
+const TOOL_GRACE: Duration = Duration::from_secs(15);
 const LEAD: &[&str] = &[
     "new",
     "new_tasks",
@@ -120,15 +123,18 @@ impl Who {
                     text: "not run: the call timed out or the server is stopping".into(),
                 };
             }
-            let c = Command::new(&self.exe)
-                .args(args)
+            let mut cmd = Command::new(&self.exe);
+            cmd.args(args)
                 .current_dir(&self.root)
                 .env_remove("SHADOW_CHIEF")
                 .env_remove("SHADOW_AGENT")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn();
+                .stderr(Stdio::piped());
+            // Own group, so a kill of the group also stops what the child started.
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            let c = cmd.spawn();
             if let Ok(c) = &c {
                 k.pids.push(c.id());
             }
@@ -195,7 +201,7 @@ fn parsed(r: &Run) -> Value {
 }
 
 fn done(r: Run) -> Reply {
-    Ok((r.text, !r.ok))
+    Ok((cap(r.text, false), !r.ok))
 }
 
 fn opt<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
@@ -595,8 +601,13 @@ impl Session {
                 let tasks = a.get("tasks").and_then(Value::as_array).ok_or(
                     "missing argument 'tasks': pass an array of {name, brief, owner, reviews}",
                 )?;
-                for t in tasks {
-                    let r = w.run(&new_args(w, t)?);
+                // Every item is checked first, so a bad one creates nothing.
+                let argv = tasks
+                    .iter()
+                    .map(|t| new_args(w, t))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (t, v) in tasks.iter().zip(&argv) {
+                    let r = w.run(v);
                     if !r.ok {
                         let text = format!(
                             "stopped at '{}': {}\nmade: {}",
@@ -730,25 +741,26 @@ impl Session {
             "commit" => {
                 let mut v = self.who.args("commit");
                 v.push(format!("--message={}", need(a, "message")?));
-                done(self.who.run(&v))
+                done(self.who.run(&with(v, &self.cur()?)))
             }
             "restore" => done(
                 self.who
                     .run(&with(self.who.args("restore"), arg(a, "checkpoint")?)),
             ),
             "sync" => done(self.who.run(&with(self.who.args("sync"), &self.cur()?))),
-            "promote" => done(message(
-                &self.who,
-                "promote",
-                need(a, "summary")?.into(),
-                &self.cur()?,
-            )),
-            "fail" => done(message(
-                &self.who,
-                "fail",
-                need(a, "reason")?.into(),
-                &self.cur()?,
-            )),
+            "promote" => {
+                let r = message(
+                    &self.who,
+                    "promote",
+                    need(a, "summary")?.into(),
+                    &self.cur()?,
+                );
+                self.finish(r)
+            }
+            "fail" => {
+                let r = message(&self.who, "fail", need(a, "reason")?.into(), &self.cur()?);
+                self.finish(r)
+            }
             "release" => self.release(a),
             _ => Err(format!("no tool '{name}' for this role")),
         }
@@ -805,18 +817,19 @@ impl Session {
                 let copy = review_copy_name(&self.cur()?, &self.who.agent);
                 self.exec(&copy, a)
             }
-            "approve" => done(message(
-                &self.who,
-                "approve",
-                need(a, "notes")?.into(),
-                &self.cur()?,
-            )),
-            "demote" => done(message(
-                &self.who,
-                "demote",
-                need(a, "findings")?.into(),
-                &self.cur()?,
-            )),
+            "approve" => {
+                let r = message(&self.who, "approve", need(a, "notes")?.into(), &self.cur()?);
+                self.finish(r)
+            }
+            "demote" => {
+                let r = message(
+                    &self.who,
+                    "demote",
+                    need(a, "findings")?.into(),
+                    &self.cur()?,
+                );
+                self.finish(r)
+            }
             "release" => self.release(a),
             _ => Err(format!("no tool '{name}' for this role")),
         }
@@ -843,6 +856,11 @@ impl Session {
     /// Gives the current task back to the queue; worker and reviewer alike.
     fn release(&mut self, a: &Value) -> Reply {
         let r = message(&self.who, "release", need(a, "note")?.into(), &self.cur()?);
+        self.finish(r)
+    }
+
+    /// A step that ends the hold on the current task (release, promote, fail, approve, demote).
+    fn finish(&mut self, r: Run) -> Reply {
         if r.ok {
             self.current = None;
         }
@@ -883,6 +901,21 @@ impl Session {
 
     /// The current task with its notes, or a claim when there is none.
     fn next(&mut self, role: &str) -> Reply {
+        if self.current.is_none() {
+            // After a restart the session forgot its task: resume the one this agent holds.
+            let (cli_role, state) = if role == "reviewer" {
+                ("reviewer", "review")
+            } else {
+                ("owner", "working")
+            };
+            let mine = parsed(&self.who.run(&self.who.args("task")));
+            let held = mine.as_array().and_then(|v| {
+                v.iter().find(|x| {
+                    x["role"].as_str() == Some(cli_role) && x["state"].as_str() == Some(state)
+                })
+            });
+            self.current = held.and_then(|x| x["name"].as_str()).map(String::from);
+        }
         match self.current.clone() {
             Some(cur) => {
                 let r = self.who.run(&with(self.who.args("task"), &cur));
@@ -959,38 +992,65 @@ fn limit_arg(a: &Value) -> Result<Option<Duration>, String> {
 }
 
 /// Runs a tool on its own thread so ping and other requests still answer.
+/// The calls running now, by request id, each with its stop flag.
+type Calls = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+
+/// Stops a call: its CLI children are killed, and no later child of it may start.
+fn stop_call(stop: &AtomicBool, kids: &Mutex<Kids>) {
+    let mut k = kids.lock().unwrap_or_else(PoisonError::into_inner);
+    stop.store(true, Ordering::SeqCst);
+    k.cancel = true;
+    for pid in k.pids.clone() {
+        kill_tree(pid, true);
+    }
+}
+
 fn call_async(
     session: Arc<Mutex<Session>>,
     kids: Arc<Mutex<Kids>>,
+    calls: Calls,
     id: Value,
     name: String,
     args: Value,
     limit: Option<Duration>,
 ) {
     let (tx, rx) = mpsc::channel();
-    let expired = Arc::new(AtomicBool::new(false));
-    let (late, stop_kids) = (expired.clone(), kids.clone());
+    let stop = Arc::new(AtomicBool::new(false));
+    let key = id.to_string();
+    calls
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(key.clone(), stop.clone());
+    let late = stop.clone();
     thread::spawn(move || {
         let mut s = session.lock().unwrap_or_else(PoisonError::into_inner);
-        // A call queued past its timer must not start.
+        // A call queued past its timer or its cancel must not start.
         s.who.begin(late.load(Ordering::SeqCst));
         let r = s.call(&name, &args);
         drop(s);
         let _ = tx.send(r);
     });
     thread::spawn(move || {
-        let got = match limit {
-            Some(t) => rx.recv_timeout(t).ok(),
-            None => rx.recv().ok(),
-        };
-        if got.is_none() {
-            // Stop the call's CLI child, so nothing runs after the caller got the error.
-            let mut k = stop_kids.lock().unwrap_or_else(PoisonError::into_inner);
-            expired.store(true, Ordering::SeqCst);
-            k.cancel = true;
-            for pid in k.pids.clone() {
-                kill_tree(pid, false);
+        let deadline = limit.map(|t| std::time::Instant::now() + t);
+        let got = loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(r) => break Some(r),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if stop.load(Ordering::SeqCst)
+                        || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+                    {
+                        break None;
+                    }
+                }
             }
+        };
+        calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        if got.is_none() {
+            stop_call(&stop, &kids);
         }
         let (text, is_error) = got.unwrap_or_else(|| {
             (
@@ -1117,7 +1177,7 @@ pub fn serve(
     }
     let who = Who {
         role,
-        agent: agent.to_lowercase(),
+        agent: agent_name(&agent)?,
         tags,
         exe: std::env::current_exe()?,
         root: std::env::current_dir()?,
@@ -1128,6 +1188,7 @@ pub fn serve(
         current: None,
     }));
     let stop = Arc::new(AtomicBool::new(false));
+    let calls: Calls = Arc::default();
     let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let mut following = false;
     let mut buf = Vec::new();
@@ -1176,6 +1237,18 @@ pub fn serve(
             thread::spawn(move || follow(w, last, c, st));
             continue;
         }
+        if method == "notifications/cancelled" {
+            // The client gave up on a call: stop it the way its timer would.
+            let key = msg["params"]["requestId"].to_string();
+            if let Some(stop) = calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+            {
+                stop.store(true, Ordering::SeqCst);
+            }
+            continue;
+        }
         let Some(id) = msg.get("id").cloned() else {
             continue;
         };
@@ -1218,7 +1291,10 @@ pub fn serve(
                 let name = params["name"].as_str().unwrap_or_default().to_string();
                 let args = params["arguments"].clone();
                 let limit = match limit_arg(&args) {
-                    Ok(l) => l,
+                    Ok(l) => l.map(|t| match name.as_str() {
+                        "exec" | "wait" => t + TOOL_GRACE,
+                        _ => t,
+                    }),
                     Err(e) => {
                         send(
                             &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": e}}),
@@ -1226,7 +1302,15 @@ pub fn serve(
                         continue;
                     }
                 };
-                call_async(session.clone(), who.kids.clone(), id, name, args, limit);
+                call_async(
+                    session.clone(),
+                    who.kids.clone(),
+                    calls.clone(),
+                    id,
+                    name,
+                    args,
+                    limit,
+                );
                 continue;
             }
             _ => {
@@ -1243,10 +1327,14 @@ pub fn serve(
         let _ = c.kill();
         let _ = c.wait();
     }
-    let mut k = who.kids();
-    k.cancel = true;
-    for pid in k.pids.clone() {
-        kill_tree(pid, false);
+    who.kids().cancel = true;
+    // Children get 3 s to finish before the hard kill.
+    let t = std::time::Instant::now();
+    while !who.kids().pids.is_empty() && t.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    for pid in who.kids().pids.clone() {
+        kill_tree(pid, true);
     }
     Ok(())
 }

@@ -287,7 +287,14 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             exit_with,
             cmd,
         } => cmd_exec(engine, &name, timeout, json, exit_with, cmd),
-        Commands::Commit { message, json } => cmd_commit(&engine, &cwd, &message, json),
+        Commands::Commit {
+            name,
+            message,
+            json,
+        } => {
+            let ws = named_or_here(&engine, &cwd, name.as_deref())?;
+            cmd_commit(&engine, &ws, agent, &message, json)
+        }
         Commands::Log { json, ops } => cmd_log(&engine, json, ops),
         Commands::Restore { checkpoint, json } => cmd_restore(&engine, &checkpoint, json),
         Commands::Merge {
@@ -1515,8 +1522,14 @@ pub(crate) fn run_command(
     Ok((status, out, err))
 }
 
-fn cmd_commit(engine: &Engine, cwd: &std::path::Path, message: &str, json: bool) -> Result<()> {
-    let commit = engine.commit(cwd, message)?;
+fn cmd_commit(
+    engine: &Engine,
+    ws: &Workspace,
+    agent: Option<&str>,
+    message: &str,
+    json: bool,
+) -> Result<()> {
+    let commit = engine.commit_as(ws, agent, message)?;
     if json {
         println!("{}", json!({"id": commit.id, "message": message}));
         return Ok(());

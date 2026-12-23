@@ -1093,8 +1093,18 @@ impl Engine {
     /// Save a checkpoint of the workspace whose directory contains `cwd`.
     pub fn commit(&self, cwd: &Path, message: &str) -> Result<Commit> {
         let ws = self.find_by_path(cwd)?;
-        check_unfrozen(&ws)?;
-        let (commit, _) = self.checkpoint(&ws, message)?;
+        self.checkpoint_of(&ws, message)
+    }
+
+    /// Like `commit`, for a named workspace; `agent` must own it.
+    pub fn commit_as(&self, ws: &Workspace, agent: Option<&str>, message: &str) -> Result<Commit> {
+        check_owner(ws, agent)?;
+        self.checkpoint_of(ws, message)
+    }
+
+    fn checkpoint_of(&self, ws: &Workspace, message: &str) -> Result<Commit> {
+        check_unfrozen(ws)?;
+        let (commit, _) = self.checkpoint(ws, message)?;
         self.record(
             Uuid::new_v4(),
             "commit",

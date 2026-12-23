@@ -85,29 +85,39 @@ pub fn alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        use nix::{sys::signal::kill, unistd::Pid};
+        // Pid 0 would mean our own group, so it is never alive here.
+        pid != 0 && kill(Pid::from_raw(pid as i32), None).is_ok()
     }
 }
 
 /// Stops process `pid`, and what it started: on Windows always, on unix with `group`.
 pub fn kill_tree(pid: u32, group: bool) {
-    let mut k = Command::new(if cfg!(windows) { "taskkill" } else { "kill" });
-    if cfg!(windows) {
-        k.args(["/T", "/F", "/PID", &pid.to_string()]);
-    } else if group {
-        k.args(["-KILL", "--", &format!("-{pid}")]);
-    } else {
-        k.args(["-KILL", &pid.to_string()]);
+    #[cfg(windows)]
+    {
+        let _ = group;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
-    let _ = k
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    #[cfg(unix)]
+    {
+        use nix::{
+            sys::signal::{Signal, kill, killpg},
+            unistd::Pid,
+        };
+        // Pid 0 would signal our own group.
+        if pid != 0 {
+            let pid = Pid::from_raw(pid as i32);
+            let _ = if group {
+                killpg(pid, Signal::SIGKILL)
+            } else {
+                kill(pid, Signal::SIGKILL)
+            };
+        }
+    }
 }
 
 pub fn checkout_command(shell: &str, dir: &Path) -> Command {

@@ -22,7 +22,7 @@ sha2 = "0.10"
 rayon = "1.10"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.29", features = ["ioctl", "fs"] }
+nix = { version = "0.29", features = ["ioctl", "fs", "signal"] }
 
 [target.'cfg(windows)'.dependencies]
 junction = "2.1"

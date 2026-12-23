@@ -268,8 +268,9 @@ pub enum Commands {
         #[arg(last = true)]
         cmd: Vec<String>,
     },
-    /// Save the current files of the workspace you are in as a checkpoint.
+    /// Save the current files of the workspace (named, or the one you are in) as a checkpoint.
     Commit {
+        name: Option<String>,
         #[arg(short, long)]
         message: String,
         /// Print the result as JSON.
