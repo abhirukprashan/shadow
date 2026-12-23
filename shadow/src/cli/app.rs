@@ -199,6 +199,9 @@ pub enum Commands {
         /// Keep printing new events as they happen.
         #[arg(long)]
         follow: bool,
+        /// With --follow: stop when this process ends (used by `shadow mcp`).
+        #[arg(long, hide = true, value_name = "PID")]
+        exit_with: Option<u32>,
         #[arg(long)]
         json: bool,
     },
@@ -246,6 +249,9 @@ pub enum Commands {
         /// Print only the changed paths, as JSON.
         #[arg(long)]
         json: bool,
+        /// Only the paths starting with this.
+        #[arg(long, value_name = "PREFIX")]
+        path: Option<String>,
     },
     /// Run a command in a workspace: `shadow exec <name> -- <command>`.
     Exec {
@@ -256,6 +262,9 @@ pub enum Commands {
         /// Print the exit code and the captured output as JSON.
         #[arg(long)]
         json: bool,
+        /// Stop the command when this process ends (used by `shadow mcp`).
+        #[arg(long, hide = true, value_name = "PID")]
+        exit_with: Option<u32>,
         #[arg(last = true)]
         cmd: Vec<String>,
     },
@@ -392,6 +401,23 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Serve shadow to an agent over MCP (stdio): `--lead`, `--worker` or `--reviewer`, with `--agent`.
+    ///
+    /// `--chief` with `--agent` serves as the chief. Tools a role may not use are not listed.
+    Mcp {
+        /// A leader: lead tools for its own tasks.
+        #[arg(long, conflicts_with_all = ["worker", "reviewer"])]
+        lead: bool,
+        /// A worker: claims and works on tasks.
+        #[arg(long, conflicts_with = "reviewer")]
+        worker: bool,
+        /// A reviewer: claims tasks in review.
+        #[arg(long)]
+        reviewer: bool,
+        /// Claim only tasks with all of these tags (repeatable).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+    },
 }
 
 impl Commands {
@@ -425,7 +451,7 @@ impl Commands {
             | Commands::Revert { json, .. }
             | Commands::Drop { json, .. }
             | Commands::Undo { json } => *json,
-            Commands::Checkout { .. } | Commands::Touch { .. } => false,
+            Commands::Checkout { .. } | Commands::Touch { .. } | Commands::Mcp { .. } => false,
         }
     }
 }

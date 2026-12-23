@@ -63,6 +63,53 @@ pub fn ignore_ctrl_c() {
     }
 }
 
+/// Whether process `pid` still runs; a child stops with the process that started it.
+pub fn alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: the handle is only read here, then closed.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code = 0;
+            let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+            CloseHandle(h);
+            running
+        }
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// Stops process `pid`, and what it started: on Windows always, on unix with `group`.
+pub fn kill_tree(pid: u32, group: bool) {
+    let mut k = Command::new(if cfg!(windows) { "taskkill" } else { "kill" });
+    if cfg!(windows) {
+        k.args(["/T", "/F", "/PID", &pid.to_string()]);
+    } else if group {
+        k.args(["-KILL", "--", &format!("-{pid}")]);
+    } else {
+        k.args(["-KILL", &pid.to_string()]);
+    }
+    let _ = k
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 pub fn checkout_command(shell: &str, dir: &Path) -> Command {
     let mut command = Command::new(shell);
     command.current_dir(dir);

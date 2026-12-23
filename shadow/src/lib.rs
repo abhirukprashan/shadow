@@ -15,6 +15,7 @@
 pub mod cli;
 pub mod co_w;
 pub mod engine;
+pub mod mcp;
 pub mod merger;
 pub mod storage;
 pub mod utils;

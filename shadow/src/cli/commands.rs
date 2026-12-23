@@ -2,7 +2,9 @@
 // Copyright (c) 2026 Abhiruk Perera
 
 use crate::cli::app::Commands;
-use crate::cli::process::{checkout_command, find_program, ignore_ctrl_c, shell_path};
+use crate::cli::process::{
+    alive, checkout_command, find_program, ignore_ctrl_c, kill_tree, shell_path,
+};
 use crate::cli::queue::*;
 use crate::co_w::cargo::reuse_dependencies;
 use crate::engine::heartbeat::Heartbeat;
@@ -236,6 +238,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             leader,
             tags,
             follow,
+            exit_with,
             json,
         } => {
             let filter = EventFilter {
@@ -244,7 +247,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
                 leader,
                 tags: tag_list(&tags)?,
             };
-            cmd_events(engine, since, &filter, follow, json)
+            cmd_events(engine, since, &filter, follow, exit_with, json)
         }
         Commands::Task { name, json } => cmd_task(&engine, name.as_deref(), agent, json),
         Commands::Wait {
@@ -276,13 +279,14 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             tags,
             leader,
         } => cmd_status(engine, json, full, &tag_list(&tags)?, leader.as_deref()),
-        Commands::Diff { name, json } => cmd_diff(engine, &name, json),
+        Commands::Diff { name, json, path } => cmd_diff(engine, &name, json, path.as_deref()),
         Commands::Exec {
             name,
             timeout,
             json,
+            exit_with,
             cmd,
-        } => cmd_exec(engine, &name, timeout, json, cmd),
+        } => cmd_exec(engine, &name, timeout, json, exit_with, cmd),
         Commands::Commit { message, json } => cmd_commit(&engine, &cwd, &message, json),
         Commands::Log { json, ops } => cmd_log(&engine, json, ops),
         Commands::Restore { checkpoint, json } => cmd_restore(&engine, &checkpoint, json),
@@ -374,6 +378,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             cmd_drop(&engine, &name, json)
         }
         Commands::Undo { json } => cmd_undo(&engine, json),
+        Commands::Mcp { .. } => anyhow::bail!("shadow mcp is served before the project is opened"),
     }
 }
 
@@ -759,6 +764,7 @@ fn cmd_events(
     since: Option<u64>,
     filter: &EventFilter,
     follow: bool,
+    exit_with: Option<u32>,
     json: bool,
 ) -> Result<()> {
     let db_path = engine.db_path().to_path_buf();
@@ -821,6 +827,9 @@ fn cmd_events(
         // Every 10th poll the database is read anyway, in case a publish failed.
         let mut polls = 0u32;
         while Db::published_seq(&db_path) == published {
+            if exit_with.is_some_and(|pid| !alive(pid)) {
+                return Ok(());
+            }
             std::thread::sleep(Duration::from_secs(1));
             polls += 1;
             if polls.is_multiple_of(10) {
@@ -1227,14 +1236,15 @@ fn changed_files(ws: &Workspace) -> Option<usize> {
     Some(workspace_changes(Path::new(&ws.path)).ok()?.len())
 }
 
-fn cmd_diff(engine: Engine, name: &str, json: bool) -> Result<()> {
+fn cmd_diff(engine: Engine, name: &str, json: bool, path: Option<&str>) -> Result<()> {
     let ws = engine.find(name).and_then(|ws| engine.for_caller(ws))?;
     // Only files are read from here on, so release the database for other commands.
     let _reading = engine.reading_lock()?;
     drop(engine);
     let ws_path = Path::new(&ws.path);
 
-    let changes = workspace_changes(ws_path)?;
+    let mut changes = workspace_changes(ws_path)?;
+    changes.retain(|c| path.is_none_or(|p| c.path.starts_with(p)));
     if json {
         let rows: Vec<_> = changes
             .iter()
@@ -1282,6 +1292,7 @@ fn cmd_exec(
     name: &str,
     timeout: Option<std::time::Duration>,
     json: bool,
+    exit_with: Option<u32>,
     cmd: Vec<String>,
 ) -> Result<()> {
     if cmd.is_empty() {
@@ -1334,9 +1345,14 @@ fn cmd_exec(
     let _guard = Heartbeat::new(ws_path).start_refresher();
 
     ignore_ctrl_c();
-    let (status, stdout, stderr) =
-        run_command(&mut command, timeout, &cmd[0], json.then_some(20_000))
-            .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
+    let (status, stdout, stderr) = run_command(
+        &mut command,
+        timeout,
+        &cmd[0],
+        json.then_some(20_000),
+        exit_with,
+    )
+    .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
     // A timeout is 124, as with timeout(1); a stopped process has no status.
     let code = status.map_or(124, |s| s.code().unwrap_or(1));
     if json {
@@ -1421,8 +1437,9 @@ pub(crate) fn run_command(
     limit: Option<std::time::Duration>,
     program: &str,
     keep: Option<usize>,
+    watch: Option<u32>,
 ) -> std::io::Result<(Option<std::process::ExitStatus>, Captured, Captured)> {
-    if limit.is_none() && keep.is_none() {
+    if limit.is_none() && keep.is_none() && watch.is_none() {
         return Ok((
             Some(command.status()?),
             Captured::default(),
@@ -1432,7 +1449,8 @@ pub(crate) fn run_command(
     // Its own group lets the kill reach its children, but takes it out of reach of
     // Ctrl-C, so only when nobody is at the terminal.
     // shortcut: at a terminal only the command itself is stopped, not what it started.
-    let group = cfg!(unix) && limit.is_some() && !std::io::stdin().is_terminal();
+    let group =
+        cfg!(unix) && (limit.is_some() || watch.is_some()) && !std::io::stdin().is_terminal();
     #[cfg(unix)]
     if group {
         use std::os::unix::process::CommandExt;
@@ -1461,14 +1479,18 @@ pub(crate) fn run_command(
         }
     };
     let mut status = None;
-    if let Some(limit) = limit {
+    if limit.is_some() || watch.is_some() {
         let start = std::time::Instant::now();
+        let mut ticks = 0u32;
         loop {
             if let Some(s) = child.try_wait()? {
                 status = Some(s);
                 break;
             }
-            if start.elapsed() >= limit {
+            // Checked once a second: on unix each check starts a process.
+            ticks += 1;
+            let gone = watch.is_some_and(|pid| ticks.is_multiple_of(10) && !alive(pid));
+            if gone || limit.is_some_and(|l| start.elapsed() >= l) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1477,23 +1499,7 @@ pub(crate) fn run_command(
         status = Some(child.wait()?);
     }
     if status.is_none() {
-        let pid = child.id().to_string();
-        let mut killer = if cfg!(windows) {
-            let mut k = std::process::Command::new("taskkill");
-            k.args(["/T", "/F", "/PID", &pid]);
-            k
-        } else {
-            let mut k = std::process::Command::new("kill");
-            match group {
-                true => k.args(["-KILL", "--", &format!("-{pid}")]),
-                false => k.args(["-KILL", &pid]),
-            };
-            k
-        };
-        let _ = killer
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        kill_tree(child.id(), group);
         child.wait()?;
         if let Some(limit) = limit {
             eprintln!(

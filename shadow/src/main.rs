@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Abhiruk Perera
 
 use clap::Parser;
-use shadow::cli::app::App;
+use shadow::cli::app::{App, Commands};
 
 fn main() {
     // Older Windows consoles print colour codes as text unless asked not to.
@@ -31,6 +31,16 @@ fn run() -> anyhow::Result<()> {
         }
         std::process::exit(code);
     });
+    // The server never opens the project: each tool call runs the CLI itself.
+    if let Commands::Mcp {
+        lead,
+        worker,
+        reviewer,
+        tags,
+    } = app.command
+    {
+        return shadow::mcp::serve(lead, worker, reviewer, tags, app.agent, app.chief);
+    }
     let json = app.command.json();
     let result = shadow::cli::commands::handle_command(app.command, app.agent, app.chief);
     if let (true, Err(e)) = (json, &result) {

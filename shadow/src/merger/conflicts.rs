@@ -1284,6 +1284,7 @@ fn run_check(
             Some(check.timeout),
             check.command,
             Some(4000),
+            None,
         )
         .with_context(|| format!("failed to run check `{}`", check.command))?;
         let exit_code = status.map_or(124, |s| s.code().unwrap_or(1));
