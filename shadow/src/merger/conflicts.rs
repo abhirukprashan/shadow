@@ -1464,9 +1464,27 @@ fn read_manifest(engine: &Engine, key: &str) -> Result<Option<ConflictManifest>>
 
 /// Whether `bytes` has a marker line of any label, which the merge would also refuse.
 fn has_marker_line(bytes: &[u8]) -> bool {
+    marker_line(bytes).is_some()
+}
+
+/// The number of the first marker line.
+fn marker_line(bytes: &[u8]) -> Option<usize> {
     bytes
         .split(|b| *b == b'\n')
-        .any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> "))
+        .position(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> "))
+        .map(|i| i + 1)
+}
+
+/// Refuse `--take edited` while `file` is missing or still has a conflict marker.
+fn check_edited(file: &Path, path: &str) -> Result<()> {
+    let bytes = fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    if let Some(n) = marker_line(&bytes) {
+        anyhow::bail!(
+            "'{path}' still has a conflict marker on line {n} of {}",
+            file.display()
+        );
+    }
+    Ok(())
 }
 
 /// The conflicts pending for merge `key`, or for every merge when it is `None`.
@@ -1522,6 +1540,7 @@ pub fn pending(engine: &Engine, key: Option<&str>) -> Result<Vec<PendingConflict
 }
 
 /// Make the staged file of a conflict the whole file of one side: `project` or a source workspace.
+/// `edited` keeps the file as resolved by hand.
 pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<()> {
     check_key(key)?;
     if read_manifest(engine, key)?.is_none()
@@ -1542,6 +1561,11 @@ pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<(
         manifest.conflicts.iter().any(|c| c.path == path),
         "'{path}' is not a conflict of the merge of '{key}'"
     );
+    // A merge conflict is edited in staging, not in the workspace.
+    if side == "edited" {
+        let staged = engine.staging_dir(key).join(snapshot::rel_path(path));
+        return check_edited(&staged, path);
+    }
     anyhow::ensure!(
         side != "project" || manifest.kind != MergeKind::Integration.as_str(),
         "combining workspaces has no project side; take '{}'",
@@ -1599,13 +1623,17 @@ fn sync_listing(ws: &Workspace) -> Result<Vec<String>> {
 fn take_sync_side(engine: &Engine, ws: &Workspace, path: &str, side: &str) -> Result<()> {
     merger::sanitize_rel(path)?;
     let dir = PathBuf::from(&ws.path);
-    let blob = match side {
-        "workspace" => Blob::read(&dir.join(SYNC_SIDES), path)?,
-        "project" => Blob::read(engine.root(), path)?,
-        _ => anyhow::bail!("--take must be 'workspace' or 'project'"),
-    };
-    let blob = blob.with_context(|| format!("'{side}' has no file '{path}'"))?;
-    blob.write(&dir, path)?;
+    if side == "edited" {
+        check_edited(&dir.join(snapshot::rel_path(path)), path)?;
+    } else {
+        let blob = match side {
+            "workspace" => Blob::read(&dir.join(SYNC_SIDES), path)?,
+            "project" => Blob::read(engine.root(), path)?,
+            _ => anyhow::bail!("--take must be 'workspace', 'project' or 'edited'"),
+        };
+        let blob = blob.with_context(|| format!("'{side}' has no file '{path}'"))?;
+        blob.write(&dir, path)?;
+    }
     let _ = fs::remove_file(dir.join(SYNC_SIDES).join(snapshot::rel_path(path)));
     let left: Vec<String> = sync_listing(ws)?
         .into_iter()

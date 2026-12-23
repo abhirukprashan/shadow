@@ -195,9 +195,19 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             print_step(&ws, &message, json);
             Ok(())
         }
-        Commands::Claim { role, tags, json } => {
-            cmd_claim(&engine, agent, &role, &tag_list(&tags)?, json)
-        }
+        Commands::Claim {
+            name,
+            role,
+            tags,
+            json,
+        } => cmd_claim(
+            &engine,
+            agent,
+            name.as_deref(),
+            &role,
+            &tag_list(&tags)?,
+            json,
+        ),
         Commands::Release {
             name,
             message,
@@ -375,6 +385,8 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             crate::merger::conflicts::take_side(&engine, &name, &path, &take)?;
             if json {
                 println!("{}", json!({"name": name, "path": path, "take": take}));
+            } else if take == "edited" {
+                println!("{} kept your edited '{path}'", "✓".green());
             } else {
                 println!("{} staged '{path}' now holds {take}'s version", "✓".green());
             }
@@ -510,13 +522,23 @@ fn print_step(ws: &Workspace, text: &str, json: bool) {
 fn cmd_claim(
     engine: &Engine,
     agent: Option<&str>,
+    name: Option<&str>,
     role: &str,
     tags: &[String],
     json: bool,
 ) -> Result<()> {
     let agent = agent.context("claim needs --agent <name> (or SHADOW_AGENT)")?;
     let reviewer = role == "reviewer";
-    let Some(ws) = engine.claim(agent, reviewer, tags)? else {
+    let only = name.map(|n| engine.find(n)).transpose()?;
+    let Some(ws) = engine.claim(agent, reviewer, tags, only.as_ref().map(|w| w.id))? else {
+        if let Some(w) = only {
+            anyhow::bail!(
+                "'{}' cannot be claimed as {role} by {agent}: it must be a task open for that role \
+                 and have every requested tag (see `shadow task {}`)",
+                w.name,
+                w.name
+            );
+        }
         if json {
             exit_json("nothing to claim", 3);
         }
@@ -1163,7 +1185,12 @@ fn cmd_status(
         "LINEAGE".bold()
     );
     for (ws, count) in shown.into_iter().zip(counts) {
-        let status = match status_of(ws) {
+        // A task is shown by its state; active or idle says nothing about its progress.
+        let status = match ws.state {
+            Some(state) if ws.status != WorkspaceStatus::Merged => state.as_str(),
+            _ => status_of(ws),
+        };
+        let status = match status {
             "merged" => "merged".blue(),
             "active" => "active".green(),
             other => other.yellow(),

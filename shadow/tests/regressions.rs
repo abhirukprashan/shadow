@@ -4634,6 +4634,47 @@ fn claim_with_a_tag_gets_only_tagged_tasks() {
 }
 
 #[test]
+fn claim_by_name_takes_only_that_task_if_it_is_open() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    for name in ["t-one", "t-two"] {
+        assert!(
+            shadow(p, &["new", name, "--task"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let claim = |agent: &str| {
+        shadow(p, &["claim", "t-two", "--agent", agent, "--json"])
+            .output()
+            .unwrap()
+    };
+    let got = claim("w1");
+    assert!(got.status.success());
+    assert!(String::from_utf8_lossy(&got.stdout).contains("t-two"));
+    let taken = claim("w2");
+    assert_eq!(taken.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&taken.stdout).contains("cannot be claimed"));
+}
+
+#[test]
+fn step_messages_have_aliases() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    for args in [
+        &["new", "dev", "--task", "--owner", "w1"][..],
+        &["promote", "dev", "--summary", "s", "--agent", "w1"],
+        &["demote", "dev", "--note", "n", "--agent", "r1"],
+        &["promote", "dev", "--summary", "s", "--agent", "w1"],
+        &["approve", "dev", "--note", "n", "--agent", "r1"],
+    ] {
+        let out = shadow(p, args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+}
+
+#[test]
 fn tags_are_checked_and_capped() {
     let proj = project(&[("a.txt", "a\n")]);
     assert!(
@@ -5150,6 +5191,33 @@ fn a_sync_conflict_is_listed_and_resolved_with_take() {
 }
 
 #[test]
+fn resolve_take_edited_keeps_the_hand_merge_and_refuses_markers() {
+    let proj = project(&[("a.txt", "base\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws_file = file(&dev_named(p, "dev"), "a.txt");
+    fs::write(&ws_file, "ws\n").unwrap();
+    fs::write(p.join("a.txt"), "root\n").unwrap();
+    assert!(!shadow(p, &["sync", "dev"]).status().unwrap().success());
+
+    let args = ["resolve", "dev", "a.txt", "--take", "edited"];
+    let out = shadow(p, &args).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("line 1"));
+    fs::write(&ws_file, "root and ws\n").unwrap();
+    assert!(shadow(p, &args).status().unwrap().success());
+    assert_eq!(read(&ws_file), "root and ws\n");
+    let merge = ["merge", "dev", "--force"];
+    assert!(shadow(p, &merge).status().unwrap().success());
+    assert_eq!(read(p.join("a.txt")), "root and ws\n");
+}
+
+#[test]
 fn undoing_a_revert_does_not_bring_back_its_copy() {
     let proj = project(&[("a.txt", "a\n")]);
     let p = proj.path();
@@ -5194,6 +5262,30 @@ fn status_keeps_the_name_column_to_the_name() {
     assert!(notes.starts_with("  "), "{text}");
     assert!(
         notes.contains("lead: l1") && notes.contains("tags: ui"),
+        "{text}"
+    );
+}
+
+#[test]
+fn status_shows_the_state_of_a_task_and_active_or_idle_otherwise() {
+    let proj = project(&[("a.txt", "one\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "job", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(shadow(p, &["new", "plain"]).status().unwrap().success());
+    let out = shadow(p, &["status"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let column = |name: &str| {
+        let row = text.lines().find(|l| l.starts_with(name)).unwrap();
+        row.split_whitespace().nth(1).unwrap().to_string()
+    };
+    assert_eq!(column("job"), "working", "{text}");
+    assert!(
+        ["active", "idle"].contains(&column("plain").as_str()),
         "{text}"
     );
 }

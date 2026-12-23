@@ -802,7 +802,14 @@ impl Engine {
 
     /// Hand the oldest task that needs an owner (or, as `reviewer`, a review) to `agent`.
     /// A reviewer also gets a copy of the task to test in.
-    pub fn claim(&self, agent: &str, reviewer: bool, tags: &[String]) -> Result<Option<Workspace>> {
+    /// `only` limits the claim to that one workspace.
+    pub fn claim(
+        &self,
+        agent: &str,
+        reviewer: bool,
+        tags: &[String],
+        only: Option<Uuid>,
+    ) -> Result<Option<Workspace>> {
         let agent = agent_name(agent)?;
         let agent = agent.as_str();
         if reviewer {
@@ -822,7 +829,8 @@ impl Engine {
                 } else {
                     active && w.state == Some(TaskState::Working) && w.owner.is_none()
                 };
-                (eligible && tags.iter().all(|t| w.tags.contains(t))).then(|| {
+                let wanted = only.is_none_or(|id| w.id == id);
+                (wanted && eligible && tags.iter().all(|t| w.tags.contains(t))).then(|| {
                     let mut w = w.clone();
                     if reviewer {
                         w.reviewer = Some(agent.to_string());

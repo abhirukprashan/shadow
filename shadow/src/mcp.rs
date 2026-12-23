@@ -344,6 +344,7 @@ fn def(role: Role, name: &str) -> Value {
                 ("owner", s("Agent that works on it.")),
                 ("reviews", i("Approvals needed before merge (default 1).")),
                 ("task", b("false for a plain workspace.")),
+                ("tags", l("Tags that claim and status select by.")),
             ],
             vec!["name"],
         ),
@@ -351,7 +352,7 @@ fn def(role: Role, name: &str) -> Value {
             "Create several tasks in one call; stops at the first that fails and says which were made.",
             vec![(
                 "tasks",
-                json!({"type": "array", "items": {"type": "object"}, "description": "Each {name, brief?, owner?, reviews?}."}),
+                json!({"type": "array", "items": {"type": "object"}, "description": "Each {name, brief?, owner?, reviews?, tags?: [string]}."}),
             )],
             vec!["tasks"],
         ),
@@ -410,11 +411,16 @@ fn def(role: Role, name: &str) -> Value {
             vec![],
         ),
         (Role::Lead | Role::Chief, "resolve") => (
-            "Take one side's whole file for a conflict, then merge again.",
+            "Take one side's whole file, or your hand edit, for a conflict; then merge again.",
             vec![
                 ("workspace", ws()),
                 ("path", s("The conflicted path.")),
-                ("take", s("'project' or the source workspace name.")),
+                (
+                    "take",
+                    s(
+                        "'project', the source workspace name, or 'edited' to keep a hand-resolved file.",
+                    ),
+                ),
             ],
             vec!["workspace", "path", "take"],
         ),
@@ -462,8 +468,8 @@ fn def(role: Role, name: &str) -> Value {
             vec!["workspace", "lead"],
         ),
         (Role::Worker, "claim") | (Role::Reviewer, "claim") => (
-            "Claim the next task waiting for you. Call first; then edit files in the path it returns.",
-            vec![],
+            "Claim the next task waiting for you, or the one named. Call first; then edit files in the path it returns.",
+            vec![("workspace", s("Claim exactly this task."))],
             vec![],
         ),
         (Role::Worker, "next") | (Role::Reviewer, "next") => (
@@ -599,7 +605,7 @@ impl Session {
             "new_tasks" => {
                 let mut made = Vec::new();
                 let tasks = a.get("tasks").and_then(Value::as_array).ok_or(
-                    "missing argument 'tasks': pass an array of {name, brief, owner, reviews}",
+                    "missing argument 'tasks': pass an array of {name, brief, owner, reviews, tags}",
                 )?;
                 // Every item is checked first, so a bad one creates nothing.
                 let argv = tasks
@@ -714,7 +720,7 @@ impl Session {
 
     fn worker(&mut self, name: &str, a: &Value) -> Reply {
         match name {
-            "claim" => self.claim("worker"),
+            "claim" => self.claim("worker", a),
             "next" => self.next("worker"),
             "switch" => {
                 let ws = arg(a, "workspace")?.to_string();
@@ -768,7 +774,7 @@ impl Session {
 
     fn reviewer(&mut self, name: &str, a: &Value) -> Reply {
         match name {
-            "claim" => self.claim("reviewer"),
+            "claim" => self.claim("reviewer", a),
             "next" => self.next("reviewer"),
             "task" => done(self.who.run(&with(self.who.args("task"), &self.cur()?))),
             "diff" => diff_text(&self.who, &self.cur()?, opt(a, "path")),
@@ -868,13 +874,16 @@ impl Session {
     }
 
     /// Claims a task for `role` and says what it holds, in one result.
-    fn claim(&mut self, role: &str) -> Reply {
+    fn claim(&mut self, role: &str, a: &Value) -> Reply {
         let w = &self.who;
         let mut v = w.args("claim");
         v.push("--role".into());
         v.push(role.into());
         for t in &w.tags {
             v.push(format!("--tag={t}"));
+        }
+        if opt(a, "workspace").is_some() {
+            v = with(v, arg(a, "workspace")?);
         }
         let r = w.run(&v);
         if !r.ok {
@@ -925,7 +934,7 @@ impl Session {
                 let text = format!("current {cur}\n{}", notes_text(&parsed(&r)["notes"]));
                 Ok((text, false))
             }
-            None => self.claim(role),
+            None => self.claim(role, &Value::Null),
         }
     }
 }
@@ -946,6 +955,9 @@ fn new_args(w: &Who, t: &Value) -> Result<Vec<String>, String> {
     }
     if let Some(n) = t.get("reviews").and_then(Value::as_u64) {
         v.push(format!("--reviews={n}"));
+    }
+    for tag in lists(t, "tags")? {
+        v.push(format!("--tag={tag}"));
     }
     v.push("--".into());
     v.push(n.into());

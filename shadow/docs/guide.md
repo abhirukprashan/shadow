@@ -46,13 +46,14 @@ Reviewer:
 ```
 
 Or with the CLI: `claude mcp add shadow -- shadow mcp --worker --agent w1`.
+`shadow claim <task>` (MCP `claim` with `workspace`) takes that one task.
 Add `--tag x` (repeatable) to claim only tasks with that tag. `--chief` with
 `--agent` is for a session that may do anything; you at the terminal are
 already the chief. Each session lists only the tools its role may use.
 
 ## The loop each role runs
 
-- Lead: `new_tasks` (name and brief for each), `wait` (until tasks are approved), `merge` with `approved`.
+- Lead: `new_tasks` (name, brief and optional `tags` for each), `wait` (until tasks are approved), `merge` with `approved`.
 - Worker: `claim`, then edit files in the returned path and run `exec` (tests), then `promote`. Repeat.
 - Reviewer: `claim` (a reviewer gets a private copy), `exec` or `read` to test, then `approve` or `demote` with findings.
 
@@ -67,7 +68,7 @@ You can edit in the project folder or in a workspace of your own
 keeps your edits to the same file when they touch other lines, and stops with
 a conflict (leaving your file as it is) when they touch the same lines.
 
-- `shadow status`: every workspace and its state.
+- `shadow status`: every workspace; a task shows its state (working, review, approved, failed).
 - `shadow events --follow`: a live feed of claims, promotions, approvals and merges.
 - `shadow revert <workspace>`: take a merge back with a new merge, even after later merges.
 - `shadow undo`: roll back the latest operation (use it right after your own).

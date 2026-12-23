@@ -233,6 +233,17 @@ fn a_task_goes_from_lead_to_worker_to_reviewer_and_merges() {
 }
 
 #[test]
+fn claim_takes_the_named_task() {
+    let dir = project();
+    new_task(dir.path(), "one", "", "boss");
+    new_task(dir.path(), "two", "", "boss");
+    let mut worker = Mcp::start(dir.path(), &["--worker", "--agent", "w1"]);
+    worker.handshake();
+    let claimed = worker.tool("claim", json!({"workspace": "two"}));
+    assert!(text(&claimed).contains("claimed two"), "{}", text(&claimed));
+}
+
+#[test]
 fn a_lead_is_notified_when_a_task_is_promoted() {
     let dir = project();
     let mut lead = Mcp::start(dir.path(), &["--lead", "--agent", "boss"]);
@@ -1416,4 +1427,25 @@ fn mcp_refuses_a_bad_agent_name_at_start() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn new_and_new_tasks_tag_the_tasks_they_make() {
+    let dir = project();
+    let mut lead = Mcp::start(dir.path(), &["--lead", "--agent", "boss"]);
+    lead.handshake();
+    let one = lead.tool("new", json!({"name": "one", "tags": ["ui"]}));
+    assert_eq!(one["isError"], false, "{}", text(&one));
+    let many = lead.tool(
+        "new_tasks",
+        json!({"tasks": [{"name": "two", "tags": ["db", "ui"]}]}),
+    );
+    assert_eq!(many["isError"], false, "{}", text(&many));
+    let rows = cli_json(dir.path(), &["status", "--json"]);
+    let tags = |name: &str| {
+        let row = rows.as_array().unwrap().iter().find(|r| r["name"] == name);
+        row.unwrap()["tags"].clone()
+    };
+    assert_eq!(tags("one"), json!(["ui"]));
+    assert_eq!(tags("two"), json!(["db", "ui"]));
 }

@@ -90,7 +90,7 @@ pub enum Commands {
         /// The workspace; the current folder if omitted.
         name: Option<String>,
         /// A one-line message saying why.
-        #[arg(short, long)]
+        #[arg(short, long, visible_alias = "summary")]
         message: String,
         /// Print the result as JSON.
         #[arg(long)]
@@ -103,7 +103,7 @@ pub enum Commands {
         /// The workspace name.
         name: String,
         /// A one-line message saying why.
-        #[arg(short, long)]
+        #[arg(short, long, visible_alias = "note")]
         message: String,
         /// Print the result as JSON.
         #[arg(long)]
@@ -114,7 +114,7 @@ pub enum Commands {
         /// The workspace name.
         name: String,
         /// A one-line message saying why.
-        #[arg(short, long)]
+        #[arg(short, long, visible_alias = "note")]
         message: String,
         /// Print the result as JSON.
         #[arg(long)]
@@ -135,6 +135,8 @@ pub enum Commands {
     ///
     /// Exit 3 when there is nothing to claim. A reviewer gets a copy to test in.
     Claim {
+        /// Claim exactly this task instead of the oldest one.
+        name: Option<String>,
         /// Claim as a `worker` (a task needing an owner) or a `reviewer` (a task in review).
         #[arg(long, value_parser = ["worker", "reviewer"], default_value = "worker")]
         role: String,
@@ -385,13 +387,15 @@ pub enum Commands {
     /// Take one side's whole file for a conflict: `project` or a source workspace.
     ///
     /// Overwrites the staged file; run the merge again to apply it. For a sync conflict
-    /// the sides are `workspace` (its own version) or `project`.
+    /// the sides are `workspace` (its own version) or `project`. `edited` keeps your own fix
+    /// (the workspace file of a sync conflict, the staged file of a merge conflict).
     Resolve {
         /// The workspace (or `<a>+<b>`) with the conflict.
         name: String,
         /// The file, relative to the project.
         path: String,
-        /// Whose version wins: `project` or a source workspace (`workspace` for a sync conflict).
+        /// Whose version wins: `project` or a source workspace (`workspace` for a sync conflict),
+        /// or `edited`.
         #[arg(long)]
         take: String,
         /// Print the result as JSON.
