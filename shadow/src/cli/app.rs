@@ -30,7 +30,7 @@ pub fn parse_duration(text: &str) -> Result<Duration, String> {
     after_help = "Typical use:\n  shadow new fix-login\n  shadow exec fix-login -- npm test\n  shadow diff fix-login\n  shadow merge fix-login\n\nExit status: 0 on success, 1 on errors and merge conflicts, or that of the command run by `exec`."
 )]
 pub struct App {
-    /// Who is acting: the owner, a reviewer or the leader (no name). Also `SHADOW_AGENT`.
+    /// Who is acting: the owner, a reviewer or the leader (no name). Also `SHADOW_AGENT`. Case is ignored.
     #[arg(long, global = true, value_name = "NAME")]
     pub agent: Option<String>,
     #[command(subcommand)]
@@ -227,11 +227,15 @@ pub enum Commands {
     },
     /// Merge a workspace into the project, or two into a new workspace.
     ///
+    /// One workspace merges into the project; several merge one after another
+    /// (first come, first served with `--approved`); two with `--out` combine
+    /// into a new workspace.
+    ///
     /// On conflicts nothing is merged. Edit the staged files it names until no
     /// conflict markers are left, then run the same command again.
     Merge {
-        /// One workspace promotes into the root; two workspaces integrate into
-        /// a new workspace (requires `--out`).
+        /// One workspace promotes into the root; several promote in the order
+        /// given; two with `--out` integrate into a new workspace.
         workspaces: Vec<String>,
         #[arg(long)]
         out: Option<String>,
@@ -244,6 +248,18 @@ pub enum Commands {
         /// Forget the pending conflicts of this merge and its staged files.
         #[arg(long)]
         abort: bool,
+        /// Merge every approved task, first come, first served.
+        #[arg(long)]
+        approved: bool,
+        /// Go on with the merge of several workspaces that stopped at a conflict.
+        #[arg(long = "continue")]
+        resume: bool,
+        /// Run this shell command on the merged result first; a failure merges nothing.
+        #[arg(long)]
+        check: Option<String>,
+        /// Stop the check after this long: a number with s, m or h (default 10m).
+        #[arg(long, value_parser = parse_duration)]
+        check_timeout: Option<Duration>,
         #[arg(long)]
         json: bool,
     },

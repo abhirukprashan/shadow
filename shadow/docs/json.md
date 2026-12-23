@@ -56,7 +56,10 @@ Notation: `string`, `bool`, `int`, `array<T>`, `T|null`.
 - `log` → `array<{id: string, workspace: string|null, message: string, timestamp: string}>`
 - `merge` → the merge report: `{kind: string, merged: bool, written: array<string>, deleted: array<string>, conflicts: array<object>, output_workspace: string|null, conflicts_json: string|null, dry_run: bool}`.
   `merged` is `true` when nothing conflicted (for `--dry-run`, when it would not).
+  With `--check`, it adds `check: null | {command, exit_code, output, passed}`; a failed check prints this report and exits 1, and nothing is merged.
 - `merge --abort` → `{merge: string, aborted: bool}`
+- `merge <a> <b> <c> …` and `merge --approved` (several workspaces, in order) → `{merged: array<string>, sent_back: array<{workspace: string, reason: string}>, skipped: array<{workspace: string, reason: string}>, conflict: null | {workspace: string, conflicts: array<string>}, remaining: array<string>}`. `skipped` lists the names that were no longer mergeable when their turn came (demoted, dropped or merged meanwhile). A conflict of a plain workspace stops the queue (exit 1); `--continue` prints the same shape. With `--check`, it adds `checks: array<{workspace: string, command: string, exit_code: int, output: string, passed: bool}>` (`output` is the last 4000 characters; exit 124 is a timeout); a failed check exits 1 when it stops a plain workspace. `merge --abort` with no names → `{aborted: string|null, merged: array<string>, remaining: array<string>}`.
+- `merge --approved --dry-run` and `merge a b --dry-run` → `{previews: array<{workspace: string, report: object}>}` (each compared with the project as it is now, not cumulative).
 - `conflicts` → `array<{merge: string, path: string, staged_path: string, resolved: bool}>`
 - `resolve` → `{name: string, path: string, take: string}`
 - `sync` → `{updated: array<string>, conflicts: array<string>}`

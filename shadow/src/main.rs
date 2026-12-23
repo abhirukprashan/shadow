@@ -18,7 +18,17 @@ fn run() -> anyhow::Result<()> {
     // clap's own exit code for errors is 2; shadow uses 1 for every failure.
     let app = App::try_parse().unwrap_or_else(|e| {
         let code = if e.use_stderr() { 1 } else { 0 };
-        let _ = e.print();
+        if e.use_stderr() && std::env::args().any(|a| a == "--json") {
+            let line = e.to_string();
+            let line = line
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("error: ");
+            println!("{}", serde_json::json!({"error": line, "code": code}));
+        } else {
+            let _ = e.print();
+        }
         std::process::exit(code);
     });
     let json = app.command.json();

@@ -86,7 +86,19 @@ impl Engine {
         };
         engine.recovered = engine.recover()?;
         engine.clean_creating()?;
+        engine.clean_checks()?;
         Ok(engine)
+    }
+
+    /// Remove the check copies of `merge --check` runs that were killed.
+    fn clean_checks(&self) -> Result<()> {
+        for copy in self.db.workspaces()?.into_iter().filter(|w| w.internal) {
+            let copy = self.locate(copy);
+            if !self.is_alive(&copy) {
+                let _ = self.discard(&copy);
+            }
+        }
+        Ok(())
     }
 
     /// Roll back a merge that was killed half way. The open database proves
@@ -143,20 +155,27 @@ impl Engine {
         Ok(None)
     }
 
-    /// Remove the folders of `new` runs killed before they were recorded. The
-    /// open database proves that no `new` is running.
+    /// Remove the folders of `new` runs killed before they were recorded. A `new`
+    /// still copying keeps a live heartbeat in its folder.
     fn clean_creating(&self) -> Result<()> {
         let Ok(markers) = fs::read_dir(self.root.join(".shadow/creating")) else {
             return Ok(());
         };
+        let mut markers = markers.flatten().peekable();
+        if markers.peek().is_none() {
+            return Ok(());
+        }
         let known: Vec<String> = self
             .list()?
             .iter()
             .map(|ws| Self::dir_name(&ws.name, ws.id))
             .collect();
-        for marker in markers.flatten() {
+        for marker in markers {
             let dir = marker.file_name().to_string_lossy().into_owned();
             let path = self.workspaces_dir.join(&dir);
+            if Heartbeat::new(&path).is_alive() {
+                continue; // another process is still filling it
+            }
             if !known.contains(&dir) && path.exists() && fs::remove_dir_all(&path).is_err() {
                 // In use: keep the marker, so that the next command tries again.
                 continue;
@@ -273,6 +292,28 @@ impl Engine {
         details: &Details,
         extra: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Workspace> {
+        let ws = self.create_unrecorded(name, parent, details, extra)?;
+        let undo = Undo::Create {
+            name: name.to_string(),
+            merged: None,
+        };
+        self.record(
+            Uuid::new_v4(),
+            "new",
+            format!("created workspace '{name}'"),
+            Some(undo),
+        )?;
+        Ok(ws)
+    }
+
+    /// [`Engine::create_with`] without the undo record, for a folder that is not work to undo.
+    pub fn create_unrecorded(
+        &self,
+        name: &str,
+        parent: Option<&str>,
+        details: &Details,
+        extra: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Workspace> {
         for (what, text) in [
             ("owner", &details.owner),
             ("description", &details.description),
@@ -301,10 +342,16 @@ impl Engine {
         let marker = creating.join(&dir);
         fs::write(&marker, "")?;
         fs::create_dir_all(&ws_path)?;
+        // Copying can take minutes: let other agents use the database meanwhile.
+        // The heartbeat tells their cleanup that this folder is still being made.
+        let alive = Heartbeat::new(&ws_path).start_refresher();
+        self.db.release()?;
         if let Err(e) = self
             .fill(name, &base_dir, &ws_path)
             .and_then(|()| extra(&ws_path))
+            .and_then(|()| self.check_new_name(name))
         {
+            drop(alive);
             let _ = fs::remove_dir_all(&ws_path);
             let _ = fs::remove_file(&marker);
             return Err(e);
@@ -328,21 +375,11 @@ impl Engine {
             approvals: Vec::new(),
             reviewer: None,
             review_of: details.review_of,
+            internal: details.internal,
+            reviewed_hash: None,
         };
         self.db.put_workspace(&ws)?;
         let _ = fs::remove_file(&marker);
-
-        let undo = Undo::Create {
-            name: name.to_string(),
-            merged: None,
-        };
-        self.record(
-            Uuid::new_v4(),
-            "new",
-            format!("created workspace '{name}'"),
-            Some(undo),
-        )?;
-
         Ok(ws)
     }
 
@@ -372,6 +409,7 @@ impl Engine {
             .db
             .workspaces()?
             .into_iter()
+            .filter(|ws| !ws.internal)
             .map(|ws| self.locate(ws))
             .collect())
     }
@@ -410,10 +448,30 @@ impl Engine {
             ws.name
         );
         self.check_idle(ws)?;
+        let hash = self.reviewed_hash_of(ws)?;
         self.edit(ws, |w| {
             w.approvals.clear();
+            w.reviewed_hash = Some(hash);
+            // Whoever promotes owns the work, so it cannot also approve it.
+            if w.owner.is_none() {
+                w.owner = agent.map(str::to_string);
+            }
             w.move_to(TaskState::Review, agent, "promote", text);
             Ok(())
+        })
+    }
+
+    /// The hash of the task's files as they are now, to pin what reviewers look at.
+    fn reviewed_hash_of(&self, ws: &Workspace) -> Result<String> {
+        let manifest = self.workspace_manifest(ws)?;
+        Ok(snapshot::sha256(&serde_json::to_vec(&manifest)?))
+    }
+
+    /// Whether the files of a promoted task changed after `promote` pinned them.
+    pub fn changed_since_review(&self, ws: &Workspace) -> Result<bool> {
+        Ok(match &ws.reviewed_hash {
+            Some(hash) => self.reviewed_hash_of(ws)? != *hash,
+            None => false,
         })
     }
 
@@ -422,7 +480,7 @@ impl Engine {
         check_line("summary", text)?;
         let agent = agent.context("approve needs --agent <name>")?;
         anyhow::ensure!(
-            ws.owner.as_deref() != Some(agent),
+            !same(ws.owner.as_deref(), agent),
             "'{}' is owned by '{agent}'; an owner cannot approve its own work",
             ws.name
         );
@@ -432,18 +490,25 @@ impl Engine {
             ws.name
         );
         anyhow::ensure!(
-            !ws.approvals.iter().any(|a| a == agent),
+            !ws.approvals.iter().any(|a| a.eq_ignore_ascii_case(agent)),
             "'{agent}' has already approved '{}'",
             ws.name
         );
         anyhow::ensure!(
-            ws.reviewer.as_deref().is_none_or(|r| r == agent),
+            ws.reviewer
+                .as_deref()
+                .is_none_or(|r| r.eq_ignore_ascii_case(agent)),
             "'{}' is reserved for reviewer '{}'",
             ws.name,
             ws.reviewer.as_deref().unwrap_or_default()
         );
         check_not_copy(ws)?;
         self.check_idle(ws)?;
+        anyhow::ensure!(
+            !self.changed_since_review(ws)?,
+            "'{}' changed after it was promoted; it must be demoted and promoted again",
+            ws.name
+        );
         let done = self.edit(ws, |w| {
             w.approvals.push(agent.to_string());
             w.reviewer = None;
@@ -467,7 +532,7 @@ impl Engine {
             ws.name
         );
         anyhow::ensure!(
-            agent.is_none() || ws.owner.as_deref() != agent,
+            agent.is_none_or(|a| !same(ws.owner.as_deref(), a)),
             "'{}' is owned by '{}'; an owner cannot demote its own work",
             ws.name,
             agent.unwrap_or_default()
@@ -476,6 +541,7 @@ impl Engine {
         let done = self.edit(ws, |w| {
             w.approvals.clear();
             w.reviewer = None;
+            w.reviewed_hash = None;
             w.move_to(TaskState::Working, agent, "demote", text);
             Ok(())
         })?;
@@ -495,6 +561,7 @@ impl Engine {
         );
         let done = self.edit(ws, |w| {
             w.reviewer = None;
+            w.reviewed_hash = None;
             w.move_to(TaskState::Failed, agent, "fail", text);
             Ok(())
         })?;
@@ -521,6 +588,8 @@ impl Engine {
     /// Hand the oldest task that needs an owner (or, as `reviewer`, a review) to `agent`.
     /// A reviewer also gets a copy of the task to test in.
     pub fn claim(&self, agent: &str, reviewer: bool) -> Result<Option<Workspace>> {
+        let agent = agent_name(agent)?;
+        let agent = agent.as_str();
         if reviewer {
             // Fails before the task is claimed if the name cannot make a copy.
             validate_workspace_name(&review_copy_name("x", agent))?;
@@ -530,9 +599,9 @@ impl Engine {
             let eligible = if reviewer {
                 active
                     && w.state == Some(TaskState::Review)
-                    && w.owner.as_deref() != Some(agent)
+                    && !same(w.owner.as_deref(), agent)
                     && w.reviewer.is_none()
-                    && !w.approvals.iter().any(|a| a == agent)
+                    && !w.approvals.iter().any(|a| a.eq_ignore_ascii_case(agent))
             } else {
                 active && w.state == Some(TaskState::Working) && w.owner.is_none()
             };
@@ -574,9 +643,9 @@ impl Engine {
     /// Give back a task `agent` owns, or the review it is reserved for, to the queue.
     pub fn release(&self, ws: &Workspace, agent: &str, text: &str) -> Result<Workspace> {
         check_line("note", text)?;
-        let is_reviewer = ws.reviewer.as_deref() == Some(agent);
+        let is_reviewer = same(ws.reviewer.as_deref(), agent);
         anyhow::ensure!(
-            is_reviewer || ws.owner.as_deref() == Some(agent),
+            is_reviewer || same(ws.owner.as_deref(), agent),
             "'{}' is not held by '{agent}'",
             ws.name
         );
@@ -603,11 +672,11 @@ impl Engine {
 
     /// Give the task to `agent`, which takes over as its owner.
     pub fn reassign(&self, ws: &Workspace, agent: &str) -> Result<Workspace> {
-        check_line("agent", agent)?;
+        let agent = agent_name(agent)?;
         check_not_copy(ws)?;
         anyhow::ensure!(ws.state.is_some(), "'{}' is not a task", ws.name);
         self.edit(ws, |w| {
-            w.owner = Some(agent.to_string());
+            w.owner = Some(agent.clone());
             w.log(None, "reassign", &format!("owner is now {agent}"));
             Ok(())
         })
@@ -629,7 +698,7 @@ impl Engine {
     }
 
     /// Remove a review copy with its checkpoints, outside the undo log: it is not work to undo.
-    fn discard(&self, copy: &Workspace) -> Result<()> {
+    pub fn discard(&self, copy: &Workspace) -> Result<()> {
         self.check_idle(copy)?;
         for c in self.commits_of(copy)? {
             self.db.remove_commit(&c.id.to_string())?;
@@ -1430,21 +1499,28 @@ fn move_entries(from: &Path, to: &Path) {
 /// Owner, description and summary are one line of visible text.
 pub fn check_line(what: &str, text: &str) -> Result<()> {
     // Invisible and direction-changing characters could make `status` lie.
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
-    };
-    if text.trim().is_empty() || text.chars().count() > 200 || text.chars().any(hidden) {
+    if text.trim().is_empty() || text.chars().count() > 200 || text.chars().any(hidden_char) {
         anyhow::bail!("{what} must be one line of at most 200 visible characters");
     }
     Ok(())
 }
 
+/// Control and invisible or direction-changing characters, which `check_line` refuses.
+pub fn hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+}
+
+/// Agent names compare without case: records from before names were lowercased.
+pub fn same(name: Option<&str>, agent: &str) -> bool {
+    name.is_some_and(|n| n.eq_ignore_ascii_case(agent))
+}
+
 /// Only the owner of a task may act on it, when it has one.
 fn check_owner(ws: &Workspace, agent: Option<&str>) -> Result<()> {
     match &ws.owner {
-        Some(owner) if agent != Some(owner.as_str()) => {
+        Some(owner) if !agent.is_some_and(|a| a.eq_ignore_ascii_case(owner)) => {
             anyhow::bail!(
                 "'{}' is owned by '{owner}'; act as it with --agent {owner}",
                 ws.name
@@ -1479,6 +1555,20 @@ pub fn check_not_copy(ws: &Workspace) -> Result<()> {
 /// The workspace a reviewer `agent` works in on the task `ws`.
 pub fn review_copy_name(ws: &str, agent: &str) -> String {
     format!("{ws}.review-{agent}")
+}
+
+/// Agent names are stored lowercase, so `Bob` and `bob` are the same agent.
+pub fn agent_name(name: &str) -> Result<String> {
+    let ok = (1..=64).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    anyhow::ensure!(
+        ok,
+        "agent names are letters, digits, '.', '-' and '_' (up to 64)"
+    );
+    Ok(name.to_ascii_lowercase())
 }
 
 /// Workspace names become directory names and DB keys, so a name like

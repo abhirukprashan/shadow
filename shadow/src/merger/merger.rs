@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::co_w::cow::is_reserved;
+use crate::co_w::cow::{is_reserved, short_alias};
 use crate::co_w::fs_utils::retry_busy;
 use crate::engine::snapshot::{self, rel_path};
 
@@ -25,12 +25,12 @@ pub fn sanitize_rel(rel: &str) -> Result<()> {
     let mut normals = 0usize;
     for comp in Path::new(rel).components() {
         match comp {
-            // Other spellings of a name on Windows, e.g. of `.git`.
+            // Other spellings of a name on Windows: `SHADOW~2` can be `.shadow`.
             Component::Normal(name)
                 if cfg!(windows)
                     && (name.to_string_lossy().contains(':')
                         || name.to_string_lossy().ends_with(['.', ' '])
-                        || name.eq_ignore_ascii_case("git~1")) =>
+                        || short_alias(&name.to_string_lossy(), ".git")) =>
             {
                 anyhow::bail!("refusing unsafe path '{rel}'")
             }
@@ -222,6 +222,32 @@ pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_names_of_reserved_names_are_recognised() {
+        use crate::co_w::cow::short_alias;
+        for name in [
+            "SHADOW~1",
+            "shadow~2",
+            "SHADOW~1.JSO",
+            "SH1A2B~1",
+            "SHADO~12",
+        ] {
+            assert!(short_alias(name, ".shadow-workspaces"), "{name}");
+        }
+        assert!(short_alias("GIT~2", ".git") && short_alias("GI0F3A~1", ".git"));
+        for name in [
+            "a~1.txt",
+            "SHADOWS~1",
+            "SHADOW~",
+            "SHADOW~1x",
+            "SHADOW",
+            "shadow~draft",
+        ] {
+            assert!(!short_alias(name, ".shadow-workspaces"), "{name}");
+        }
+        assert!(!short_alias("a~1.txt", ".git") && !short_alias("SHADOW~1", ".git"));
+    }
 
     #[test]
     #[cfg(windows)]

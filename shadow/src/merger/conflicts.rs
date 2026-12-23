@@ -24,12 +24,14 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::co_w::{cow, fs_utils};
+use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{self, Blob, FileEntry, Kind, sha256};
 use crate::engine::workspace::Engine;
 use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
@@ -98,6 +100,25 @@ pub struct MergeReport {
     /// Nothing was changed: this is what the merge would do.
     #[serde(default)]
     pub dry_run: bool,
+    /// The `--check` command's result, when one ran on this merge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckResult>,
+}
+
+/// A shell command that must pass on the merged result before the merge is applied.
+pub struct Check<'a> {
+    pub command: &'a str,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckResult {
+    pub command: String,
+    /// 124 when the command was stopped at its timeout.
+    pub exit_code: i32,
+    /// The last 4000 characters of its output.
+    pub output: String,
+    pub passed: bool,
 }
 
 impl MergeReport {
@@ -419,9 +440,10 @@ fn merge_onto(
         );
     }
     // The project may have stopped tracking a folder since.
+    let mut seen = Default::default();
     let paths: Vec<String> = paths
         .into_iter()
-        .filter(|path| !cow::in_generated(engine.root(), &rules, path))
+        .filter(|path| !cow::in_generated(engine.root(), &rules, path, &mut seen))
         .collect();
 
     // Baseline manifests are plain files, so treat every key as hostile
@@ -592,6 +614,16 @@ fn apply_saved_edit(
 
 /// Promotion merge: squash a workspace's HEAD into the project root.
 pub fn promote(engine: &Engine, name: &str, dry_run: bool) -> Result<MergeReport> {
+    promote_checked(engine, name, dry_run, None)
+}
+
+/// [`promote`] that first runs `check` on the merged result; a failing check applies nothing.
+pub fn promote_checked(
+    engine: &Engine,
+    name: &str,
+    dry_run: bool,
+    check: Option<&Check>,
+) -> Result<MergeReport> {
     let ws = engine.find(name)?;
     crate::engine::workspace::check_not_copy(&ws)?;
     engine.check_idle(&ws)?;
@@ -612,6 +644,7 @@ pub fn promote(engine: &Engine, name: &str, dry_run: bool) -> Result<MergeReport
         None,
         &used,
         dry_run,
+        check,
     )?;
     if report.clean && !dry_run {
         engine.end_review(&ws)?;
@@ -630,6 +663,7 @@ fn finalize(
     output_workspace: Option<&str>,
     used: &Used,
     dry_run: bool,
+    check: Option<&Check>,
 ) -> Result<MergeReport> {
     let key = merge_key(sources);
     // A preview must not wipe the files of an earlier conflict being resolved.
@@ -713,6 +747,7 @@ fn finalize(
             output_workspace: None,
             conflicts_json: (!dry_run).then_some(json_path),
             dry_run,
+            check: None,
         });
     }
 
@@ -733,6 +768,7 @@ fn finalize(
             output_workspace: output_workspace.map(|s| s.to_string()),
             conflicts_json: None,
             dry_run,
+            check: None,
         });
     }
 
@@ -748,6 +784,61 @@ fn finalize(
             Decision::Delete(path) => delete_paths.push(path.clone()),
             Decision::Conflict(..) => unreachable!("conflicts handled above"),
         }
+    }
+
+    let mut passed = None;
+    if let Some(check) = check {
+        let seen = snapshot::compute(engine.root())?;
+        let seen_ws: Vec<_> = sources
+            .iter()
+            .map(|s| snapshot::compute(Path::new(&s.path)))
+            .collect::<Result<_>>()?;
+        let before: Vec<_> = sources
+            .iter()
+            .map(|s| engine.find(&s.name).map(|w| w.state))
+            .collect::<Result<_>>()?;
+        let result = run_check(
+            engine,
+            check,
+            &sources[0].name,
+            &staging,
+            &write_paths,
+            &delete_paths,
+        )?;
+        if !result.passed {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Ok(MergeReport {
+                kind,
+                clean: false,
+                written: Vec::new(),
+                deleted: Vec::new(),
+                conflicts: Vec::new(),
+                output_workspace: None,
+                conflicts_json: None,
+                dry_run,
+                check: Some(result),
+            });
+        }
+        for (s, was) in sources.iter().zip(&seen_ws) {
+            if snapshot::compute(Path::new(&s.path))? != *was {
+                let _ = std::fs::remove_dir_all(&staging);
+                anyhow::bail!("'{}' changed during the check; run the merge again", s.name);
+            }
+        }
+        // The database was let go during the check: other agents may have acted.
+        let after: Vec<_> = sources
+            .iter()
+            .map(|s| engine.find(&s.name).map(|w| w.state).ok())
+            .collect();
+        if snapshot::compute(engine.root())? != seen
+            || after.into_iter().ne(before.into_iter().map(Some))
+        {
+            let _ = std::fs::remove_dir_all(&staging);
+            anyhow::bail!(
+                "the project or the workspace changed during the check; run the merge again"
+            );
+        }
+        passed = Some(result);
     }
 
     merger::check(engine.root(), &write_paths, &delete_paths)?;
@@ -800,7 +891,80 @@ fn finalize(
         output_workspace: output_workspace.map(|s| s.to_string()),
         conflicts_json: None,
         dry_run,
+        check: passed,
     })
+}
+
+/// Run `check` in a temporary copy of the project with the staged merge applied, then remove the copy.
+fn run_check(
+    engine: &Engine,
+    check: &Check,
+    label: &str,
+    staging: &Path,
+    writes: &[String],
+    deletes: &[String],
+) -> Result<CheckResult> {
+    let name = format!(
+        "check-{}-{}",
+        &label[..label.len().min(40)],
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    // Copies, not moves: the staged files are still needed when the merge is applied.
+    let details = Details {
+        internal: true,
+        ..Details::default()
+    };
+    let copy = engine.create_unrecorded(&name, None, &details, |path| {
+        for rel in writes {
+            // A staged link is copied as a link, not followed.
+            let target = path.join(snapshot::rel_path(rel));
+            crate::co_w::cow::clone_entry(&staging.join(snapshot::rel_path(rel)), &target)
+                .with_context(|| format!("copying '{rel}' for the check"))?;
+        }
+        for rel in deletes {
+            let _ = fs::remove_file(path.join(snapshot::rel_path(rel)));
+        }
+        Ok(())
+    })?;
+    let ran = (|| -> Result<CheckResult> {
+        let _alive = Heartbeat::new(Path::new(&copy.path)).start_refresher();
+        // Other agents keep working while the check runs.
+        engine.db().release()?;
+        let mut command = match cfg!(windows) {
+            true => std::process::Command::new("cmd"),
+            false => std::process::Command::new("sh"),
+        };
+        command.args([if cfg!(windows) { "/C" } else { "-c" }, check.command]);
+        command.current_dir(&copy.path);
+        let (status, out, err) = crate::cli::commands::run_command(
+            &mut command,
+            Some(check.timeout),
+            check.command,
+            Some(4000),
+        )
+        .with_context(|| format!("failed to run check `{}`", check.command))?;
+        let exit_code = status.map_or(124, |s| s.code().unwrap_or(1));
+        let text = format!("{}{}", out.text, err.text);
+        let output: String = text
+            .chars()
+            .rev()
+            .take(4000)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        Ok(CheckResult {
+            command: check.command.to_string(),
+            exit_code,
+            output,
+            passed: exit_code == 0,
+        })
+    })();
+    // Removed whatever the check did: its copy is not work to undo.
+    let removed = engine.discard(&copy);
+    let result = ran?;
+    removed?;
+    Ok(result)
 }
 
 /// Delete saved resolutions untouched for 30 days that no conflicts manifest mentions.
@@ -923,6 +1087,7 @@ pub fn integrate(
         Some(out),
         &used,
         dry_run,
+        None,
     )?;
     if report.clean && !dry_run {
         engine.end_review(&ws1)?;

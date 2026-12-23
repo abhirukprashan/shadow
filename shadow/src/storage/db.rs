@@ -34,10 +34,22 @@ const MAX_RETRIES: u32 = 8;
 const QUIET_WAIT: Duration = Duration::from_secs(3);
 
 /// Handle to the embedded metadata database. Cheap to clone; the underlying
-/// [`redb::Database`] is shared behind an `Arc<Mutex<..>>`.
+/// [`redb::Database`] is shared behind an `Arc<Mutex<..>>`. It can be released
+/// while a long command runs and is opened again on the next use.
 #[derive(Clone)]
 pub struct Db {
-    db: Arc<Mutex<Database>>,
+    path: std::path::PathBuf,
+    db: Arc<Mutex<Option<Database>>>,
+}
+
+/// The open database, held for one use.
+struct Held<'a>(std::sync::MutexGuard<'a, Option<Database>>);
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Database;
+    fn deref(&self) -> &Database {
+        self.0.as_ref().expect("opened by Db::lock")
+    }
 }
 
 /// Whether a redb error is worth retrying (transient I/O only).
@@ -57,6 +69,25 @@ fn is_transient(err: &redb::Error) -> bool {
     }
 }
 
+/// A panic inside redb means the file is damaged: report it as an error, silently.
+// shortcut: swaps the global panic hook while f runs, so other threads' panics are silent too
+fn guard_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    std::panic::set_hook(hook);
+    caught.unwrap_or_else(|payload| {
+        let why = payload
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(anyhow::anyhow!(
+            "the metadata in .shadow/metadata.redb is damaged ({why}); restore it from a backup or remove .shadow to start over"
+        ))
+    })
+}
+
 impl Db {
     /// Open (creating if necessary) the metadata database at `path`.
     ///
@@ -66,6 +97,22 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        Ok(Self {
+            path: path.to_path_buf(),
+            db: Arc::new(Mutex::new(Some(guard_panic(|| Self::wait_open(path))?))),
+        })
+    }
+
+    /// Let other shadow processes use the database until this one needs it again.
+    pub fn release(&self) -> Result<()> {
+        *self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("metadata database mutex poisoned"))? = None;
+        Ok(())
+    }
+
+    fn wait_open(path: &Path) -> Result<Database> {
         let started = Instant::now();
         let mut told = false;
         let db = loop {
@@ -81,6 +128,15 @@ impl Db {
                 other => break other?,
             }
         };
+        // A read-only look avoids an fsync on every open.
+        let have = db.begin_read()?;
+        if have.open_table(WORKSPACES).is_ok()
+            && have.open_table(COMMITS).is_ok()
+            && have.open_table(OPS).is_ok()
+        {
+            return Ok(db);
+        }
+        drop(have);
         {
             let txn = db.begin_write()?;
             let _ = txn.open_table(WORKSPACES)?;
@@ -88,15 +144,18 @@ impl Db {
             let _ = txn.open_table(OPS)?;
             txn.commit()?;
         }
-        Ok(Self {
-            db: Arc::new(Mutex::new(db)),
-        })
+        Ok(db)
     }
 
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Database>> {
-        self.db
+    fn lock(&self) -> Result<Held<'_>> {
+        let mut guard = self
+            .db
             .lock()
-            .map_err(|_| anyhow::anyhow!("metadata database mutex poisoned"))
+            .map_err(|_| anyhow::anyhow!("metadata database mutex poisoned"))?;
+        if guard.is_none() {
+            *guard = Some(guard_panic(|| Self::wait_open(&self.path))?);
+        }
+        Ok(Held(guard))
     }
 
     /// Run a write `f` against the database, retrying with exponential backoff
@@ -109,7 +168,7 @@ impl Db {
         loop {
             attempt += 1;
             let guard = self.lock()?;
-            match f(&guard) {
+            match guard_panic(|| Ok(f(&guard)))? {
                 Ok(value) => return Ok(value),
                 Err(err) if attempt < MAX_RETRIES && is_transient(&err) => {
                     drop(guard);
@@ -142,15 +201,17 @@ impl Db {
     /// out would hide a workspace, or undo the wrong operation.
     fn all<T: DeserializeOwned>(&self, table: Table) -> Result<Vec<T>> {
         let guard = self.lock()?;
-        let txn = guard.begin_read()?;
-        txn.open_table(table)?
-            .iter()?
-            .map(|row| {
-                serde_json::from_slice(row?.1.value()).with_context(|| {
-                    format!("unreadable record in '{table}', perhaps of a newer shadow")
+        guard_panic(|| {
+            let txn = guard.begin_read()?;
+            txn.open_table(table)?
+                .iter()?
+                .map(|row| {
+                    serde_json::from_slice(row?.1.value()).with_context(|| {
+                        format!("unreadable record in '{table}', perhaps of a newer shadow")
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        })
     }
 
     /// Insert or update a workspace record.
@@ -165,26 +226,29 @@ impl Db {
         pick: impl Fn(&Workspace) -> Option<Workspace>,
     ) -> Result<Option<Workspace>> {
         let guard = self.lock()?;
-        let txn = guard.begin_write()?;
-        let mut all: Vec<Workspace> = Vec::new();
-        {
-            let table = txn.open_table(WORKSPACES)?;
-            for row in table.iter()? {
-                let row = row?;
-                all.push(
-                    serde_json::from_slice(row.1.value()).context("unreadable workspace record")?,
-                );
+        guard_panic(|| {
+            let txn = guard.begin_write()?;
+            let mut all: Vec<Workspace> = Vec::new();
+            {
+                let table = txn.open_table(WORKSPACES)?;
+                for row in table.iter()? {
+                    let row = row?;
+                    all.push(
+                        serde_json::from_slice(row.1.value())
+                            .context("unreadable workspace record")?,
+                    );
+                }
             }
-        }
-        all.sort_by_key(|w| w.created_at);
-        let Some(changed) = all.iter().find_map(&pick) else {
-            return Ok(None);
-        };
-        let value = serde_json::to_vec(&changed)?;
-        txn.open_table(WORKSPACES)?
-            .insert(changed.id.to_string().as_str(), value.as_slice())?;
-        txn.commit()?;
-        Ok(Some(changed))
+            all.sort_by_key(|w| w.created_at);
+            let Some(changed) = all.iter().find_map(&pick) else {
+                return Ok(None);
+            };
+            let value = serde_json::to_vec(&changed)?;
+            txn.open_table(WORKSPACES)?
+                .insert(changed.id.to_string().as_str(), value.as_slice())?;
+            txn.commit()?;
+            Ok(Some(changed))
+        })
     }
 
     /// Apply several workspace insertions and removals in a single atomic
@@ -328,6 +392,8 @@ mod tests {
             approvals: Vec::new(),
             reviewer: None,
             review_of: None,
+            internal: false,
+            reviewed_hash: None,
         }
     }
 

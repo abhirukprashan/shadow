@@ -91,6 +91,12 @@ pub struct Workspace {
     /// Set on a reviewer's copy of a task: the id of that task.
     #[serde(default)]
     pub review_of: Option<Uuid>,
+    /// A copy made by `merge --check`: hidden from every name-based command.
+    #[serde(default)]
+    pub internal: bool,
+    /// Hash of the manifest at `promote`: edits after that void the review.
+    #[serde(default)]
+    pub reviewed_hash: Option<String>,
 }
 
 impl Workspace {
@@ -128,6 +134,8 @@ pub struct Details {
     /// Approvals needed before merge; 0 means the default of 1.
     pub reviews: u32,
     pub review_of: Option<Uuid>,
+    /// A `merge --check` copy: see [`Workspace::internal`].
+    pub internal: bool,
 }
 
 /// A lightweight internal checkpoint within a workspace timeline.

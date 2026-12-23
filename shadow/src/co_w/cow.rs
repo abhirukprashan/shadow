@@ -8,7 +8,8 @@ use crate::engine::snapshot::{self, Manifest};
 use crate::utils::fs::canonicalize;
 use anyhow::Result;
 use rayon::prelude::*;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 /// Internal directories that must never be copied into a workspace. This
@@ -40,11 +41,41 @@ pub const RESERVED_FILES: &[&str] = &[
 pub fn is_reserved(rel: &Path) -> bool {
     rel.components().any(|c| {
         let name = c.as_os_str();
-        RESERVED_DIRS
-            .iter()
-            .chain(RESERVED_FILES)
-            .any(|r| name == *r || cfg!(windows) && name.eq_ignore_ascii_case(r))
+        RESERVED_DIRS.iter().chain(RESERVED_FILES).any(|r| {
+            name == *r
+                || cfg!(windows)
+                    && (name.eq_ignore_ascii_case(r) || short_alias(&name.to_string_lossy(), r))
+        })
     })
+}
+
+/// Whether `name` can be the Windows 8.3 short name of `long` (`SHADOW~2` for
+/// `.shadow`): writing through it on NTFS would reach `long` itself.
+pub fn short_alias(name: &str, long: &str) -> bool {
+    let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let Some((stem, digits)) = base.rsplit_once('~') else {
+        return false;
+    };
+    if base.len() > 8
+        || ext.len() > 3
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let stem = stem.to_ascii_uppercase();
+    // Windows drops dots and spaces, then takes the first letters, or with many
+    // similar names two letters and four hex digits.
+    let plain: String = long
+        .chars()
+        .filter(|c| !matches!(c, '.' | ' '))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    !stem.is_empty()
+        && (plain.starts_with(&stem)
+            || stem.len() == 6
+                && plain.starts_with(&stem[..2])
+                && stem[2..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Folders that tools fill with caches and build output.
@@ -151,7 +182,12 @@ fn glob_name(pat: &str, text: &str) -> bool {
 
 /// Whether `rel` lies in a folder below `root` that [`walk`] leaves out, or is
 /// named by `<root>/.shadowignore`.
-pub fn in_generated(root: &Path, rules: &[String], rel: &str) -> bool {
+pub fn in_generated(
+    root: &Path,
+    rules: &[String],
+    rel: &str,
+    seen: &mut HashMap<PathBuf, bool>,
+) -> bool {
     if ignored(rules, rel, false) {
         return true;
     }
@@ -159,7 +195,11 @@ pub fn in_generated(root: &Path, rules: &[String], rel: &str) -> bool {
         .ancestors()
         .skip(1)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .any(|dir| is_generated(&root.join(dir)))
+        .any(|dir| {
+            *seen
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| is_generated(&root.join(dir)))
+        })
 }
 
 /// Walk everything below `root` that belongs to the project, directories before

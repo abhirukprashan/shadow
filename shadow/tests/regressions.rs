@@ -3416,6 +3416,56 @@ fn exec_json_reports_exit_code_output_and_truncation() {
     assert_eq!(out["stdout"].as_str().unwrap().chars().count(), 20_000);
 }
 
+/// On NTFS a workspace folder named like a short name can be another name for
+/// `.shadow` or `.shadow-workspaces` in the project: merging it must not write there.
+#[cfg(windows)]
+#[test]
+fn merge_refuses_short_names_that_could_reach_shadow_state() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    for (i, rel) in [
+        "SH0F3A~1/x.txt",
+        "SHADOW~9/merge-queue.json",
+        "GIT~9/config",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("w{i}");
+        let ws = new_ws(p, &name);
+        let target = ws.join(rel);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, "planted\n").unwrap();
+        // Treated like `.shadow` itself: never part of the workspace, never merged.
+        let _ = shadow(p, &["merge", &name]).output().unwrap();
+        assert!(!p.join(rel).exists(), "{rel} reached the project");
+    }
+    assert!(!p.join(".shadow/merge-queue.json").exists());
+}
+
+#[test]
+fn exec_json_returns_while_a_background_process_runs() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    new_ws(p, "dev");
+    let cmd: &[&str] = if cfg!(windows) {
+        &["cmd", "/C", "start /B ping -n 9 127.0.0.1 >nul & echo hi"]
+    } else {
+        &["sh", "-c", "sleep 8 & echo hi"]
+    };
+    let started = std::time::Instant::now();
+    // .output() reads through pipes, as the MCP server will.
+    let out = shadow(p, &[&["exec", "dev", "--json", "--"], cmd].concat())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("hi"));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[test]
 fn exec_json_reports_a_timeout() {
     let proj = project(&[("a.txt", "a\n")]);
@@ -3441,4 +3491,672 @@ fn exec_json_reports_a_timeout() {
         (out["exit_code"].as_i64(), out["timed_out"].as_bool()),
         (Some(124), Some(true))
     );
+}
+
+/// Path of a new plain workspace `name`.
+fn new_ws(p: &Path, name: &str) -> PathBuf {
+    PathBuf::from(
+        json_out(p, &["new", name, "--json"], 0)["path"]
+            .as_str()
+            .unwrap(),
+    )
+}
+
+/// A task `name` that changes `rel` to `data` and is promoted by alice.
+fn promoted_task(p: &Path, name: &str, rel: &str, data: &str) {
+    let made = json_out(p, &["new", name, "--task", "--json"], 0);
+    fs::write(Path::new(made["path"].as_str().unwrap()).join(rel), data).unwrap();
+    assert!(
+        as_agent(p, "alice", &["promote", name, "-m", "done"])
+            .status
+            .success()
+    );
+}
+
+/// Approve task `name` as bob, who does not own it.
+fn approve_task(p: &Path, name: &str) {
+    assert!(
+        as_agent(p, "bob", &["approve", name, "-m", "ok"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn merging_several_workspaces_goes_in_the_order_given() {
+    let proj = project(&[("f.txt", "1\n2\n3\n4\n5\n")]);
+    let p = proj.path();
+    let x = new_ws(p, "x");
+    let y = new_ws(p, "y");
+    let z = new_ws(p, "z");
+    fs::write(x.join("f.txt"), "X\n2\n3\n4\n5\n").unwrap();
+    fs::write(y.join("f.txt"), "1\n2\n3\n4\nY\n").unwrap();
+    fs::write(z.join("z.txt"), "z\n").unwrap();
+
+    let out = json_out(p, &["merge", "x", "y", "z", "--json"], 0);
+    assert_eq!(out["merged"], serde_json::json!(["x", "y", "z"]));
+    assert_eq!(read(p.join("f.txt")), "X\n2\n3\n4\nY\n");
+    assert_eq!(read(p.join("z.txt")), "z\n");
+}
+
+#[test]
+fn approved_tasks_merge_in_approval_order_and_skip_the_rest() {
+    let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let p = proj.path();
+    promoted_task(p, "a", "a.txt", "A\n");
+    promoted_task(p, "b", "b.txt", "B\n");
+    promoted_task(p, "c", "c.txt", "C\n");
+    approve_task(p, "b");
+    approve_task(p, "a");
+
+    let out = json_out(p, &["merge", "--approved", "--json"], 0);
+    assert_eq!(out["merged"], serde_json::json!(["b", "a"]));
+    assert_eq!(read(p.join("a.txt")), "A\n");
+    assert_eq!(read(p.join("b.txt")), "B\n");
+    assert_eq!(read(p.join("c.txt")), "c\n");
+    assert_eq!(task_row(p, "c")["state"], "review");
+
+    let none = json_out(p, &["merge", "--approved", "--json"], 0);
+    assert_eq!(none["merged"], serde_json::json!([]));
+}
+
+#[test]
+fn a_conflicting_task_is_sent_back_and_the_queue_goes_on() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    promoted_task(p, "t", "f.txt", "TASK\n");
+    approve_task(p, "t");
+    fs::write(new_ws(p, "a").join("f.txt"), "A\n").unwrap();
+    fs::write(new_ws(p, "c").join("c.txt"), "c\n").unwrap();
+
+    let out = json_out(p, &["merge", "a", "t", "c", "--json"], 0);
+    assert_eq!(out["merged"], serde_json::json!(["a", "c"]));
+    assert_eq!(out["sent_back"][0]["workspace"], "t");
+    assert!(
+        out["sent_back"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("f.txt")
+    );
+    assert_eq!(out["remaining"], serde_json::json!([]));
+    assert_eq!(read(p.join("f.txt")), "A\n");
+    assert_eq!(read(p.join("c.txt")), "c\n");
+    assert_eq!(task_row(p, "t")["state"], "working");
+}
+
+#[test]
+fn a_conflict_stops_the_queue_until_resolved_and_continued() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "p1").join("f.txt"), "P1\n").unwrap();
+    fs::write(new_ws(p, "q").join("q.txt"), "q\n").unwrap();
+    fs::write(p.join("f.txt"), "ROOT\n").unwrap();
+
+    let stopped = shadow(p, &["merge", "p1", "q"]).output().unwrap();
+    assert_eq!(stopped.status.code(), Some(1));
+    assert!(p.join(".shadow/merge-queue.json").exists());
+    assert!(!p.join("q.txt").exists());
+
+    fs::write(p.join(".shadow/staging/p1/f.txt"), "RESOLVED\n").unwrap();
+    let done = json_out(p, &["merge", "--continue", "--json"], 0);
+    assert_eq!(done["merged"], serde_json::json!(["p1", "q"]));
+    assert!(!p.join(".shadow/merge-queue.json").exists());
+    assert_eq!(read(p.join("f.txt")), "RESOLVED\n");
+    assert_eq!(read(p.join("q.txt")), "q\n");
+}
+
+#[test]
+fn abort_keeps_the_merges_already_done_and_a_queue_refuses_others() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "a").join("a.txt"), "a\n").unwrap();
+    fs::write(new_ws(p, "p1").join("f.txt"), "P1\n").unwrap();
+    fs::write(new_ws(p, "c").join("c.txt"), "c\n").unwrap();
+    fs::write(p.join("f.txt"), "ROOT\n").unwrap();
+    assert_eq!(
+        shadow(p, &["merge", "a", "p1", "c"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(1)
+    );
+
+    let refused = shadow(p, &["merge", "c"]).output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("in progress"));
+
+    assert!(shadow(p, &["merge", "--abort"]).status().unwrap().success());
+    assert!(!p.join(".shadow/merge-queue.json").exists());
+    assert_eq!(read(p.join("a.txt")), "a\n");
+    assert!(!p.join("c.txt").exists());
+    assert_eq!(read(p.join("f.txt")), "ROOT\n");
+}
+
+#[test]
+fn a_bad_name_in_a_merge_queue_merges_nothing() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "a").join("a.txt"), "changed\n").unwrap();
+
+    let out = shadow(p, &["merge", "a", "nosuch"]).output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(read(p.join("a.txt")), "a\n");
+    assert!(!p.join(".shadow/merge-queue.json").exists());
+}
+
+/// A check that passes when `word` is in `f.txt` of the folder it runs in.
+fn finds_word(word: &str) -> String {
+    if cfg!(windows) {
+        format!("findstr /C:{word} f.txt")
+    } else {
+        format!("grep -q {word} f.txt")
+    }
+}
+
+/// No check copy is left behind, as a workspace or as a folder.
+fn assert_no_check_copies(p: &Path) {
+    let out = shadow(p, &["status", "--json"]).output().unwrap();
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| !r["name"].as_str().unwrap().starts_with("check-"))
+    );
+    let folders = fs::read_dir(p.join(".shadow-workspaces"))
+        .into_iter()
+        .flatten()
+        .flatten();
+    assert!(
+        folders
+            .into_iter()
+            .all(|e| !e.file_name().to_string_lossy().starts_with("check-"))
+    );
+}
+
+#[test]
+fn a_passing_check_sees_the_merged_files_and_merges() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "a").join("f.txt"), "MERGED\n").unwrap();
+
+    let out = json_out(
+        p,
+        &["merge", "a", "--check", &finds_word("MERGED"), "--json"],
+        0,
+    );
+    assert_eq!(out["check"]["passed"], true);
+    assert_eq!(read(p.join("f.txt")), "MERGED\n");
+    assert_no_check_copies(p);
+
+    // The check copy is not work to undo: the merge itself is.
+    assert!(shadow(p, &["undo"]).status().unwrap().success());
+    assert_eq!(read(p.join("f.txt")), "base\n");
+}
+
+#[test]
+fn other_commands_run_while_a_check_runs() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "a").join("f.txt"), "MERGED\n").unwrap();
+    let slow = if cfg!(windows) {
+        "ping -n 5 127.0.0.1 >nul"
+    } else {
+        "sleep 4"
+    };
+    let mut merge = shadow(p, &["merge", "a", "--check", slow]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let started = std::time::Instant::now();
+    assert!(shadow(p, &["status"]).output().unwrap().status.success());
+    let waited = started.elapsed();
+    assert!(merge.wait().unwrap().success());
+    assert!(
+        waited < std::time::Duration::from_secs(2),
+        "status waited {waited:?}"
+    );
+    assert_eq!(read(p.join("f.txt")), "MERGED\n");
+}
+
+#[test]
+fn a_failing_check_merges_nothing_and_sends_the_task_back() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    promoted_task(p, "t", "f.txt", "TASK\n");
+    approve_task(p, "t");
+
+    let out = shadow(p, &["merge", "t", "--check", "exit 3", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (
+            report["check"]["passed"].as_bool(),
+            report["check"]["exit_code"].as_i64()
+        ),
+        (Some(false), Some(3))
+    );
+    assert_eq!(read(p.join("f.txt")), "base\n");
+    assert_eq!(task_row(p, "t")["state"], "working");
+    assert_no_check_copies(p);
+}
+
+#[test]
+fn a_failing_check_stops_a_plain_merge_with_an_error() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "a").join("a.txt"), "a\n").unwrap();
+
+    assert!(
+        !shadow(p, &["merge", "a", "--check", "exit 2"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!p.join("a.txt").exists());
+    assert_no_check_copies(p);
+}
+
+#[test]
+fn a_failing_check_sends_a_queued_task_back_and_reports_the_check() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    promoted_task(p, "t", "f.txt", "TASK\n");
+    approve_task(p, "t");
+
+    let out = json_out(
+        p,
+        &["merge", "--approved", "--check", "exit 2", "--json"],
+        0,
+    );
+    assert_eq!(out["merged"], serde_json::json!([]));
+    assert_eq!(out["sent_back"][0]["workspace"], "t");
+    assert_eq!(out["checks"][0]["passed"], false);
+    assert_eq!(out["checks"][0]["exit_code"], 2);
+    assert_eq!(task_row(p, "t")["state"], "working");
+    assert_eq!(read(p.join("f.txt")), "base\n");
+}
+
+#[test]
+fn merge_abort_with_several_names_or_approved_merges_nothing() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("x.txt"), "x\n").unwrap();
+    fs::write(new_ws(p, "y").join("y.txt"), "y\n").unwrap();
+    let out = shadow(p, &["merge", "x", "y", "--abort"]).output().unwrap();
+    assert!(!out.status.success());
+    let out = shadow(p, &["merge", "--approved", "--abort"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing to abort"));
+    assert!(!p.join("x.txt").exists() && !p.join("y.txt").exists());
+}
+
+#[test]
+fn a_queue_refuses_a_name_listed_twice_before_merging() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("x.txt"), "x\n").unwrap();
+    let out = shadow(p, &["merge", "x", "x"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("listed twice"));
+    assert!(!p.join("x.txt").exists() && !p.join(".shadow/merge-queue.json").exists());
+}
+
+#[test]
+fn a_queue_skips_a_task_demoted_during_an_earlier_check() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    promoted_task(p, "t1", "t1.txt", "1\n");
+    promoted_task(p, "t2", "t2.txt", "2\n");
+    approve_task(p, "t1");
+    approve_task(p, "t2");
+    let demote = format!("{BIN} demote t2 -m found");
+    let out = json_out(p, &["merge", "--approved", "--check", &demote, "--json"], 0);
+    assert_eq!(out["merged"], serde_json::json!(["t1"]));
+    assert_eq!(out["skipped"][0]["workspace"], "t2");
+    assert!(!p.join("t2.txt").exists());
+}
+
+#[test]
+fn a_check_that_changes_its_workspace_merges_nothing() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let ws = new_ws(p, "x");
+    fs::write(ws.join("x.txt"), "x\n").unwrap();
+    let cmd = format!("echo late> {}", ws.join("late.txt").display());
+    let out = shadow(p, &["merge", "x", "--check", &cmd])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("changed during the check"));
+    assert!(!p.join("x.txt").exists());
+}
+
+#[test]
+fn the_queue_file_exists_before_the_first_check() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("x.txt"), "x\n").unwrap();
+    fs::write(new_ws(p, "y").join("y.txt"), "y\n").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let seen = scratch.path().join("seen.txt");
+    let show = if cfg!(windows) { "type" } else { "cat" };
+    let cmd = format!(
+        "{show} {} > {}",
+        p.join(".shadow").join("merge-queue.json").display(),
+        seen.display()
+    );
+    assert!(
+        shadow(p, &["merge", "x", "y", "--check", &cmd])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(read(&seen).contains("remaining"));
+}
+
+#[test]
+fn a_dry_run_refuses_a_check() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("x.txt"), "x\n").unwrap();
+    let out = shadow(p, &["merge", "x", "--dry-run", "--check", "true"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--check does not run in a dry run"));
+    assert!(!p.join("x.txt").exists());
+}
+
+#[test]
+fn a_multi_line_failing_check_leaves_a_one_line_note() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    promoted_task(p, "t", "f.txt", "TASK\n");
+    approve_task(p, "t");
+    let out = json_out(
+        p,
+        &["merge", "--approved", "--check", "exit 5\nexit 6", "--json"],
+        0,
+    );
+    let reason = out["sent_back"][0]["reason"].as_str().unwrap();
+    assert!(
+        !reason.contains('\n') && reason.chars().count() <= 200,
+        "{reason:?}"
+    );
+    assert_eq!(task_row(p, "t")["state"], "working");
+}
+
+#[test]
+fn a_check_does_not_see_its_own_copy_in_status() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("x.txt"), "x\n").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let seen = scratch.path().join("status.json");
+    let cmd = format!("{BIN} status --json > {}", seen.display());
+    assert!(
+        shadow(p, &["merge", "x", "--check", &cmd])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!read(&seen).contains("check-"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_check_copies_an_added_dangling_link_as_a_link() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let ws = new_ws(p, "x");
+    std::os::unix::fs::symlink("missing-target", ws.join("link")).unwrap();
+    let out = shadow(p, &["merge", "x", "--check", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn exec_json_keeps_only_the_last_20000_characters() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let ws = new_ws(p, "dev");
+    fs::write(ws.join("big.txt"), "a".repeat(30000)).unwrap();
+    let mut args = vec!["exec", "dev", "--json", "--"];
+    args.extend(if cfg!(windows) {
+        vec!["cmd", "/C", "type big.txt"]
+    } else {
+        vec!["cat", "big.txt"]
+    });
+    let out = shadow(p, &args).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["stdout"].as_str().unwrap().chars().count(), 20000);
+}
+
+#[test]
+fn a_usage_error_with_json_prints_one_error_object() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let out = shadow(proj.path(), &["new", "--json"]).output().unwrap();
+    assert!(!out.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["error"].as_str().unwrap().contains("required"), "{v}");
+    assert_eq!(v["code"], 1);
+}
+
+#[test]
+fn undo_json_after_a_recovered_merge_prints_the_recovery() {
+    let proj = project(&[("a.txt", "base\n"), ("b.txt", "base\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        fs::write(file(&ws, name), "ws\n").unwrap();
+    }
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
+    let op = engine.db().operations().unwrap().pop().unwrap().id;
+    fs::write(
+        proj.path().join(format!(".shadow/undo/{op}/unfinished")),
+        "",
+    )
+    .unwrap();
+    fs::write(proj.path().join("b.txt"), "base\n").unwrap();
+    drop(engine);
+    let out = shadow(proj.path(), &["undo", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v, serde_json::json!({"recovered": "dev"}));
+}
+
+#[test]
+fn abort_clears_a_queue_whose_first_name_is_invalid() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    new_ws(p, "x");
+    let queue = p.join(".shadow/merge-queue.json");
+    fs::write(
+        &queue,
+        r#"{"remaining":["../../x"],"force":false,"merged":[]}"#,
+    )
+    .unwrap();
+    let out = shadow(p, &["merge", "--abort"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!queue.exists());
+}
+
+#[test]
+fn the_agent_that_promotes_cannot_approve_its_own_work() {
+    let proj = project(&[("f.txt", "f\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "t", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = shadow(p, &["path", "t"]).output().unwrap().stdout;
+    fs::write(
+        Path::new(String::from_utf8_lossy(&out).trim()).join("f.txt"),
+        "work\n",
+    )
+    .unwrap();
+    assert!(
+        shadow(p, &["--agent", "alice", "promote", "t", "-m", "done"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for name in ["alice", "Alice", "ALICE"] {
+        assert!(
+            !shadow(p, &["--agent", name, "approve", "t", "-m", "ok"])
+                .status()
+                .unwrap()
+                .success(),
+            "{name}"
+        );
+    }
+    assert!(
+        shadow(p, &["--agent", "bob", "approve", "t", "-m", "ok"])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[test]
+fn edit_after_approval_is_not_merged() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--owner", "alice"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_of(p), "login.txt"), "fixed\n").unwrap();
+    assert!(
+        as_agent(p, "alice", &["promote", "dev", "-m", "done"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "bob", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+
+    fs::write(file(&dev_of(p), "login.txt"), "sneaked in\n").unwrap();
+    assert!(!shadow(p, &["merge", "dev"]).status().unwrap().success());
+    assert!(!p.join("login.txt").exists());
+
+    // --force still merges the reviewed task.
+    assert!(
+        shadow(p, &["merge", "dev", "--force"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(p.join("login.txt")), "sneaked in\n");
+}
+
+#[test]
+fn edit_during_review_stops_approve() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--owner", "alice"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_of(p), "login.txt"), "fixed\n").unwrap();
+    assert!(
+        as_agent(p, "alice", &["promote", "dev", "-m", "done"])
+            .status
+            .success()
+    );
+
+    fs::write(file(&dev_of(p), "login.txt"), "changed\n").unwrap();
+    assert!(
+        !as_agent(p, "bob", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+    assert_eq!(task_row(p, "dev")["state"], "review");
+    assert_eq!(task_row(p, "dev")["approvals"], serde_json::json!([]));
+}
+
+#[test]
+fn agent_names_are_strict_and_lowercased() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task", "--owner", "alice"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "alice", &["promote", "dev", "-m", "done"])
+            .status
+            .success()
+    );
+
+    for bad in ["bob ", "bo\u{0431}", "bob\u{200b}", "", "a/b"] {
+        assert!(
+            !as_agent(p, bad, &["approve", "dev", "-m", "ok"])
+                .status
+                .success(),
+            "{bad:?}"
+        );
+    }
+    // The owner cannot approve its own work under another case.
+    assert!(
+        !as_agent(p, "Alice", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(p, "Bob", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+    assert_eq!(task_row(p, "dev")["approvals"][0], "bob");
+    // bob and BOB are one reviewer.
+    assert!(
+        !as_agent(p, "BOB", &["approve", "dev", "-m", "again"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn damaged_metadata_is_an_error_not_a_panic() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "dev"]).status().unwrap().success());
+    let db = p.join(".shadow/metadata.redb");
+    let mut bytes = fs::read(&db).unwrap();
+    for b in bytes.iter_mut().skip(64).step_by(7) {
+        *b ^= 0xff;
+    }
+    fs::write(&db, bytes).unwrap();
+
+    let out = shadow(p, &["status", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()), "{v}");
+    assert_eq!(v["code"], 1);
 }

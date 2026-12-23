@@ -7,8 +7,9 @@ use crate::co_w::cargo::reuse_dependencies;
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes};
 use crate::engine::workspace::{
-    BASELINE_DIR, Engine, check_line, check_unfrozen, review_copy_name,
+    BASELINE_DIR, Engine, agent_name, check_not_copy, check_unfrozen, review_copy_name,
 };
+use crate::merger::conflicts;
 use crate::merger::diff3::{as_text, compare};
 use crate::storage::models::{Commit, Details, TaskState, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
@@ -47,10 +48,9 @@ const WARN_TREE_FILES: u64 = 50_000;
 pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
     let agent = agent
         .or_else(|| env::var("SHADOW_AGENT").ok())
-        .filter(|a| !a.is_empty());
-    if let Some(a) = &agent {
-        check_line("agent", a)?;
-    }
+        .filter(|a| !a.is_empty())
+        .map(|a| agent_name(&a))
+        .transpose()?;
     let agent = agent.as_deref();
     let cwd = env::current_dir()?;
     // Only `init`/`new` may bootstrap an engine layout in the current
@@ -79,6 +79,9 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             "!".yellow()
         );
         if matches!(cmd, Commands::Undo { .. }) {
+            if cmd.json() {
+                println!("{}", json!({"recovered": name}));
+            }
             return Ok(());
         }
     }
@@ -110,6 +113,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
                 brief,
                 reviews,
                 review_of: None,
+                ..Details::default()
             };
             cmd_new(&engine, &name, parent.as_deref(), &details, json)
         }
@@ -216,6 +220,10 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             dry_run,
             force,
             abort,
+            approved,
+            resume,
+            check,
+            check_timeout,
             json,
         } => cmd_merge(
             &engine,
@@ -224,6 +232,10 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             dry_run,
             force,
             abort,
+            approved,
+            resume,
+            check.as_deref(),
+            check_timeout.unwrap_or(Duration::from_secs(600)),
             json,
             agent,
         ),
@@ -395,9 +407,9 @@ fn cmd_claim(engine: &Engine, agent: Option<&str>, role: &str, json: bool) -> Re
 
 /// The role `agent` plays in `ws`, if it owns or reviews it.
 fn role_of(ws: &Workspace, agent: &str) -> Option<&'static str> {
-    if ws.owner.as_deref() == Some(agent) {
+    if crate::engine::workspace::same(ws.owner.as_deref(), agent) {
         Some("owner")
-    } else if ws.reviewer.as_deref() == Some(agent) {
+    } else if crate::engine::workspace::same(ws.reviewer.as_deref(), agent) {
         Some("reviewer")
     } else {
         None
@@ -912,16 +924,15 @@ fn cmd_exec(
     let _guard = Heartbeat::new(ws_path).start_refresher();
 
     ignore_ctrl_c();
-    let (status, stdout, stderr) = run_command(&mut command, timeout, &cmd[0], json)
-        .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
+    let (status, stdout, stderr) =
+        run_command(&mut command, timeout, &cmd[0], json.then_some(20_000))
+            .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
     // A timeout is 124, as with timeout(1); a stopped process has no status.
     let code = status.map_or(124, |s| s.code().unwrap_or(1));
     if json {
-        let (stdout, cut_out) = tail_text(&stdout);
-        let (stderr, cut_err) = tail_text(&stderr);
         println!(
             "{}",
-            json!({"exit_code": code, "stdout": stdout, "stderr": stderr, "timed_out": status.is_none(), "truncated": cut_out || cut_err})
+            json!({"exit_code": code, "stdout": stdout.text, "stderr": stderr.text, "timed_out": status.is_none(), "truncated": stdout.truncated || stderr.truncated})
         );
     }
     if code != 0 {
@@ -930,36 +941,83 @@ fn cmd_exec(
     Ok(())
 }
 
-/// The last 20000 characters of a captured stream, and whether anything was cut.
-fn tail_text(bytes: &[u8]) -> (String, bool) {
-    const KEEP: usize = 20_000;
-    let text = String::from_utf8_lossy(bytes);
-    let count = text.chars().count();
-    if count <= KEEP {
-        return (text.into_owned(), false);
-    }
-    (text.chars().skip(count - KEEP).collect(), true)
+/// The last characters a child wrote, and whether earlier ones were cut.
+#[derive(Default)]
+pub(crate) struct Captured {
+    pub text: String,
+    pub truncated: bool,
 }
 
-/// Read a child's pipe on its own thread, so a full pipe never stalls the wait.
-fn read_all(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut pipe, &mut bytes);
-        bytes
-    })
+/// A private temporary file that a child writes its output to. A file, not a
+/// pipe: a background process the command started cannot keep us waiting.
+fn spool() -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    let path = std::env::temp_dir().join(format!("shadow-out-{}", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    Ok((options.open(&path)?, path))
+}
+
+/// Windows hands every inheritable handle to a child, our own stdout pipe too: a
+/// background process the command starts would keep whoever reads us waiting.
+fn keep_own_handles() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: GetStdHandle has no preconditions; a null or invalid handle
+            // only makes SetHandleInformation fail, which is fine here.
+            unsafe {
+                SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+/// The last `keep` characters of a spooled output, and whether earlier ones were cut.
+fn tail_of(path: &std::path::Path, keep: usize) -> Captured {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    let mut start = 0;
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let len = file.metadata().map_or(0, |m| m.len());
+        start = len.saturating_sub(4 * keep as u64 + 4); // a character is at most four bytes
+        let _ = file.seek(SeekFrom::Start(start));
+        let _ = file.take(len - start).read_to_end(&mut bytes);
+    }
+    let _ = std::fs::remove_file(path);
+    let skip = if start > 0 {
+        bytes.iter().take_while(|b| *b & 0xC0 == 0x80).count()
+    } else {
+        0
+    };
+    let text = String::from_utf8_lossy(&bytes[skip..]);
+    let count = text.chars().count();
+    Captured {
+        text: text.chars().skip(count.saturating_sub(keep)).collect(),
+        truncated: start > 0 || count > keep,
+    }
 }
 
 /// Run `command` and wait for it. Past `limit`, its whole process tree is stopped and the
-/// status is `None`. With `capture`, its stdout and stderr are returned instead of shown.
-fn run_command(
+/// status is `None`. With `keep`, the last characters of its stdout and stderr are returned
+/// instead of shown.
+pub(crate) fn run_command(
     command: &mut std::process::Command,
     limit: Option<std::time::Duration>,
     program: &str,
-    capture: bool,
-) -> std::io::Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
-    if limit.is_none() && !capture {
-        return Ok((Some(command.status()?), Vec::new(), Vec::new()));
+    keep: Option<usize>,
+) -> std::io::Result<(Option<std::process::ExitStatus>, Captured, Captured)> {
+    if limit.is_none() && keep.is_none() {
+        return Ok((
+            Some(command.status()?),
+            Captured::default(),
+            Captured::default(),
+        ));
     }
     // Its own group lets the kill reach its children, but takes it out of reach of
     // Ctrl-C, so only when nobody is at the terminal.
@@ -970,14 +1028,19 @@ fn run_command(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    if capture {
-        command
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-    }
+    let spools = match keep {
+        Some(_) => {
+            let ((out, out_path), (err, err_path)) = (spool()?, spool()?);
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(out)
+                .stderr(err);
+            keep_own_handles();
+            Some((out_path, err_path))
+        }
+        None => None,
+    };
     let mut child = command.spawn()?;
-    let out = child.stdout.take().map(read_all);
-    let err = child.stderr.take().map(read_all);
     let mut status = None;
     if let Some(limit) = limit {
         let start = std::time::Instant::now();
@@ -1020,13 +1083,11 @@ fn run_command(
             );
         }
     }
-    let text =
-        |h: Option<std::thread::JoinHandle<Vec<u8>>>| h.map(|h| h.join().unwrap_or_default());
-    Ok((
-        status,
-        text(out).unwrap_or_default(),
-        text(err).unwrap_or_default(),
-    ))
+    let (out, err) = match (spools, keep) {
+        (Some((o, e)), Some(keep)) => (tail_of(&o, keep), tail_of(&e, keep)),
+        _ => Default::default(),
+    };
+    Ok((status, out, err))
 }
 
 fn cmd_commit(engine: &Engine, cwd: &std::path::Path, message: &str, json: bool) -> Result<()> {
@@ -1130,9 +1191,86 @@ fn cmd_merge(
     dry_run: bool,
     force: bool,
     abort: bool,
+    approved: bool,
+    resume: bool,
+    check: Option<&str>,
+    check_timeout: Duration,
     json: bool,
     agent: Option<&str>,
 ) -> Result<()> {
+    anyhow::ensure!(
+        check.is_none() || out.is_none(),
+        "--check works with merges into the project, not with --out"
+    );
+    anyhow::ensure!(
+        !(dry_run && check.is_some()),
+        "--check does not run in a dry run"
+    );
+    if resume {
+        let queue = load_queue(engine)?.context("no merge to continue")?;
+        check_merge_names(engine, &queue.remaining, queue.force)?;
+        return run_queue(engine, queue, json, agent);
+    }
+    let queued = approved || (workspaces.len() > 1 && out.is_none());
+    if abort && queued {
+        return match load_queue(engine)? {
+            Some(queue) => abort_queue(engine, queue, json),
+            None => {
+                anyhow::bail!("nothing to abort: no merge of several workspaces is in progress")
+            }
+        };
+    }
+    if abort
+        && workspaces.is_empty()
+        && let Some(queue) = load_queue(engine)?
+    {
+        return abort_queue(engine, queue, json);
+    }
+    if !dry_run && queue_path(engine).exists() {
+        anyhow::bail!(
+            "a merge of several workspaces is in progress; --continue or --abort it first"
+        );
+    }
+    if queued {
+        anyhow::ensure!(
+            out.is_none(),
+            "several workspaces merge one after another; --out is for two"
+        );
+        let names = match approved {
+            true => {
+                anyhow::ensure!(workspaces.is_empty(), "--approved takes no workspace names");
+                approved_queue(engine)?
+            }
+            false => workspaces.to_vec(),
+        };
+        if names.is_empty() {
+            if json {
+                println!(
+                    "{}",
+                    json!({"merged": [], "sent_back": [], "conflict": null, "remaining": []})
+                );
+            } else {
+                println!("nothing approved to merge");
+            }
+            return Ok(());
+        }
+        for (i, name) in names.iter().enumerate() {
+            anyhow::ensure!(!names[..i].contains(name), "'{name}' is listed twice");
+        }
+        if dry_run {
+            return preview_queue(engine, &names, json);
+        }
+        check_merge_names(engine, &names, force)?;
+        let queue = Queue {
+            remaining: names,
+            force,
+            merged: Vec::new(),
+            check: check.map(str::to_string),
+            check_timeout: check_timeout.as_secs(),
+        };
+        create_queue(engine, &queue)?;
+        return run_queue(engine, queue, json, agent);
+    }
     if abort {
         let key = match (workspaces, out) {
             ([one], None) => one.clone(),
@@ -1154,24 +1292,17 @@ fn cmd_merge(
         }
         return Ok(());
     }
-    if !dry_run && !force {
-        for name in workspaces {
-            match engine.find(name)?.state {
-                Some(TaskState::Working) => anyhow::bail!(
-                    "'{name}' is still working; wait for `shadow promote`, or use --force"
-                ),
-                Some(TaskState::Review) => anyhow::bail!(
-                    "'{name}' is in review; wait for `shadow approve`, or use --force"
-                ),
-                Some(TaskState::Failed) => {
-                    anyhow::bail!("'{name}' failed; merge it only with --force")
-                }
-                Some(TaskState::Approved) | None => {}
-            }
-        }
+    if !dry_run {
+        check_merge_names(engine, workspaces, force)?;
     }
     let report = match (workspaces.len(), out) {
-        (1, None) => crate::merger::conflicts::promote(engine, &workspaces[0], dry_run)?,
+        (1, None) => {
+            let check = check.map(|command| conflicts::Check {
+                command,
+                timeout: check_timeout,
+            });
+            conflicts::promote_checked(engine, &workspaces[0], dry_run, check.as_ref())?
+        }
         (2, Some(out)) => {
             warn_if_large(engine);
             crate::merger::conflicts::integrate(
@@ -1186,6 +1317,19 @@ fn cmd_merge(
         (2, None) => anyhow::bail!("integration merge requires --out <new-workspace>"),
         _ => anyhow::bail!("usage: shadow merge <ws> | shadow merge <ws1> <ws2> --out <new>"),
     };
+    if let Some(result) = report.check.as_ref().filter(|c| !c.passed) {
+        let note = check_note(result);
+        let ws = engine.find(&workspaces[0])?;
+        if matches!(ws.state, Some(TaskState::Review | TaskState::Approved)) {
+            engine.demote(&ws, None, &note)?;
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            std::process::exit(1);
+        }
+        print_check_output(result);
+        anyhow::bail!("{note}; nothing was merged");
+    }
     if !dry_run && report.clean && out.is_none() {
         engine.note_merged(&workspaces[0], agent, "merged into the project")?;
     }
@@ -1274,6 +1418,381 @@ fn cmd_merge(
         "{verb} aborted: {} conflicted file(s); target left untouched",
         report.conflicts.len()
     )
+}
+
+/// Merges still to do, kept in `.shadow/merge-queue.json` while one stops at a conflict.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Queue {
+    remaining: Vec<String>,
+    force: bool,
+    merged: Vec<String>,
+    /// The `--check` command, kept so that `--continue` runs it too.
+    #[serde(default)]
+    check: Option<String>,
+    #[serde(default)]
+    check_timeout: u64,
+}
+
+/// The note a task gets when its check fails, in one line.
+fn check_note(result: &conflicts::CheckResult) -> String {
+    note_text(&format!(
+        "check `{}` failed with exit {}",
+        result.command, result.exit_code
+    ))
+}
+
+/// Text as one visible line of at most 200 characters, for a note.
+fn note_text(text: &str) -> String {
+    let flat: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || crate::engine::workspace::hidden_char(c))
+        .filter(|word| !word.is_empty())
+        .collect();
+    shorten(&flat.join(" "), 200)
+}
+
+fn print_check_output(result: &conflicts::CheckResult) {
+    let lines: Vec<&str> = result.output.lines().collect();
+    for line in &lines[lines.len().saturating_sub(40)..] {
+        eprintln!("  {line}");
+    }
+}
+
+fn check_row(name: &str, result: &conflicts::CheckResult) -> serde_json::Value {
+    json!({
+        "workspace": name,
+        "command": result.command,
+        "exit_code": result.exit_code,
+        "output": result.output,
+        "passed": result.passed,
+    })
+}
+
+#[derive(serde::Serialize)]
+struct SentBack {
+    workspace: String,
+    reason: String,
+}
+
+fn queue_path(engine: &Engine) -> std::path::PathBuf {
+    engine.root().join(".shadow/merge-queue.json")
+}
+
+fn load_queue(engine: &Engine) -> Result<Option<Queue>> {
+    let path = queue_path(engine);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read(&path)?;
+    let queue = serde_json::from_slice(&raw).with_context(|| {
+        format!(
+            "cannot read {}; delete it to forget the merge",
+            path.display()
+        )
+    })?;
+    Ok(Some(queue))
+}
+
+/// Claim the queue file before the first merge, so that a second queue cannot run at once.
+fn create_queue(engine: &Engine, queue: &Queue) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(queue_path(engine))
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => anyhow::anyhow!(
+                "a merge of several workspaces is in progress; --continue or --abort it first"
+            ),
+            _ => e.into(),
+        })?;
+    std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(queue)?)?;
+    Ok(())
+}
+
+fn save_queue(engine: &Engine, queue: &Queue) -> Result<()> {
+    let path = queue_path(engine);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(queue)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// Refuse names that cannot merge: unknown, a review copy, or not ready (unless `force`).
+fn check_merge_names(engine: &Engine, names: &[String], force: bool) -> Result<()> {
+    for name in names {
+        let ws = engine.find(name)?;
+        check_not_copy(&ws)?;
+        if force {
+            continue;
+        }
+        match ws.state {
+            Some(TaskState::Working) => anyhow::bail!(
+                "'{name}' is still working; wait for `shadow promote`, or use --force"
+            ),
+            Some(TaskState::Review) => {
+                anyhow::bail!("'{name}' is in review; wait for `shadow approve`, or use --force")
+            }
+            Some(TaskState::Failed) => anyhow::bail!("'{name}' failed; merge it only with --force"),
+            Some(TaskState::Approved) => anyhow::ensure!(
+                !engine.changed_since_review(&ws)?,
+                "'{name}' changed after approval; demote and promote it again, or use --force"
+            ),
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// An approved task whose files changed after review: the queue sends it back.
+fn changed_after_approval(engine: &Engine, name: &str) -> bool {
+    engine.find(name).is_ok_and(|ws| {
+        ws.state == Some(TaskState::Approved) && engine.changed_since_review(&ws).unwrap_or(true)
+    })
+}
+
+/// Approved tasks, in the order they were approved (ties by when they were made).
+fn approved_queue(engine: &Engine) -> Result<Vec<String>> {
+    let mut tasks: Vec<Workspace> = engine
+        .list()?
+        .into_iter()
+        .filter(|w| {
+            w.status == WorkspaceStatus::Active
+                && w.review_of.is_none()
+                && w.state == Some(TaskState::Approved)
+        })
+        .collect();
+    tasks.sort_by_key(|w| (w.state_at, w.created_at));
+    Ok(tasks.into_iter().map(|w| w.name).collect())
+}
+
+/// What each merge would do against the project as it is now (not cumulative).
+fn preview_queue(engine: &Engine, names: &[String], json: bool) -> Result<()> {
+    let mut previews = Vec::new();
+    for name in names {
+        previews.push((name, conflicts::promote(engine, name, true)?));
+    }
+    if json {
+        let rows: Vec<_> = previews
+            .iter()
+            .map(|(name, report)| json!({"workspace": name, "report": report}))
+            .collect();
+        println!("{}", json!({"previews": rows}));
+        return Ok(());
+    }
+    for (name, report) in &previews {
+        if report.clean {
+            println!(
+                "'{name}' would apply {} file(s), {} deletion(s)",
+                report.written.len(),
+                report.deleted.len()
+            );
+        } else {
+            println!(
+                "'{name}' would conflict in {} file(s)",
+                report.conflicts.len()
+            );
+        }
+    }
+    println!("nothing was changed; each is compared with the project as it is now, not cumulative");
+    Ok(())
+}
+
+/// Why a task went back to work, in one line it can carry.
+fn sent_back_reason(paths: &[String]) -> String {
+    let mut shown = paths.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    if paths.len() > 3 {
+        shown += &format!(" and {} more", paths.len() - 3);
+    }
+    note_text(&format!(
+        "conflicts with the project in {shown}; sync, fix and promote again"
+    ))
+}
+
+/// Merge the queue in order. A task that conflicts is sent back; a plain workspace stops the queue.
+fn run_queue(engine: &Engine, mut queue: Queue, json: bool, agent: Option<&str>) -> Result<()> {
+    let mut sent_back = Vec::new();
+    let mut skipped = Vec::new();
+    let mut checks = Vec::new();
+    let mut stop = None;
+    let command = queue.check.clone();
+    let check = command.as_deref().map(|command| conflicts::Check {
+        command,
+        timeout: Duration::from_secs(queue.check_timeout),
+    });
+    let outcome = drive_queue(
+        engine,
+        &mut queue,
+        &mut Run {
+            sent_back: &mut sent_back,
+            skipped: &mut skipped,
+            checks: &mut checks,
+            stop: &mut stop,
+        },
+        check.as_ref(),
+        agent,
+    );
+    // A stopped queue keeps only what can still merge, so that --continue does not trip over the rest.
+    queue.remaining.retain(|name| engine.find(name).is_ok());
+    if queue.remaining.is_empty() {
+        let _ = std::fs::remove_file(queue_path(engine));
+    } else {
+        save_queue(engine, &queue)?;
+    }
+    outcome?;
+
+    let conflict = stop
+        .as_ref()
+        .map(|(name, paths)| json!({"workspace": name, "conflicts": paths}));
+    if json {
+        println!(
+            "{}",
+            json!({"merged": queue.merged, "sent_back": sent_back, "skipped": skipped, "conflict": conflict, "remaining": queue.remaining, "checks": checks})
+        );
+        if stop.is_some() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    for s in &skipped {
+        println!("{} skipped '{}': {}", "!".yellow(), s.workspace, s.reason);
+    }
+    for s in &sent_back {
+        println!("{} sent back '{}': {}", "!".yellow(), s.workspace, s.reason);
+    }
+    if let Some((name, paths)) = &stop {
+        for path in paths {
+            eprintln!("  {} {}", "!".yellow(), path.bold());
+        }
+        anyhow::bail!(
+            "merge of '{name}' stopped at {} conflict(s); resolve them with `shadow conflicts` and \
+             `shadow resolve`, then `shadow merge --continue` (or `--abort`)",
+            paths.len()
+        );
+    }
+    println!(
+        "{} merged {}: {}",
+        "✓".green(),
+        queue.merged.len(),
+        queue.merged.join(", ")
+    );
+    Ok(())
+}
+
+/// What a queue run reports besides the queue itself.
+struct Run<'a> {
+    sent_back: &'a mut Vec<SentBack>,
+    skipped: &'a mut Vec<SentBack>,
+    checks: &'a mut Vec<serde_json::Value>,
+    stop: &'a mut Option<(String, Vec<String>)>,
+}
+
+fn drive_queue(
+    engine: &Engine,
+    queue: &mut Queue,
+    run: &mut Run,
+    check: Option<&conflicts::Check>,
+    agent: Option<&str>,
+) -> Result<()> {
+    while let Some(name) = queue.remaining.first().cloned() {
+        if !queue.force && changed_after_approval(engine, &name) {
+            let note = format!("'{name}' changed after approval; promote it again");
+            let ws = engine.find(&name)?;
+            engine.demote(&ws, None, &note)?;
+            run.sent_back.push(SentBack {
+                workspace: name,
+                reason: note,
+            });
+            pop(engine, queue)?;
+            continue;
+        }
+        // Checked again now: a reviewer may have demoted or dropped it since the queue was made.
+        if let Err(e) = check_merge_names(engine, std::slice::from_ref(&name), queue.force) {
+            run.skipped.push(SentBack {
+                workspace: name,
+                reason: note_text(&format!("{e:#}")),
+            });
+            pop(engine, queue)?;
+            continue;
+        }
+        let report = conflicts::promote_checked(engine, &name, false, check)?;
+        if let Some(result) = &report.check {
+            run.checks.push(check_row(&name, result));
+        }
+        if let Some(result) = report.check.as_ref().filter(|c| !c.passed) {
+            let note = check_note(result);
+            let ws = engine.find(&name)?;
+            if !matches!(ws.state, Some(TaskState::Review | TaskState::Approved)) {
+                print_check_output(result);
+                anyhow::bail!("'{name}': {note}; nothing was merged");
+            }
+            engine.demote(&ws, None, &note)?;
+            run.sent_back.push(SentBack {
+                workspace: name,
+                reason: note,
+            });
+            pop(engine, queue)?;
+            continue;
+        }
+        if report.clean {
+            engine.note_merged(&name, agent, "merged into the project")?;
+            queue.merged.push(name);
+            pop(engine, queue)?;
+            continue;
+        }
+        let paths: Vec<String> = report.conflicts.iter().map(|c| c.path.clone()).collect();
+        let ws = engine.find(&name)?;
+        if ws.state.is_none() {
+            *run.stop = Some((name, paths));
+            return Ok(());
+        }
+        let reason = sent_back_reason(&paths);
+        conflicts::abort(engine, &name)?;
+        engine.demote(&ws, None, &reason)?;
+        run.sent_back.push(SentBack {
+            workspace: name,
+            reason,
+        });
+        pop(engine, queue)?;
+    }
+    Ok(())
+}
+
+/// Take the first name off the queue and save the queue, so that it survives a stop.
+fn pop(engine: &Engine, queue: &mut Queue) -> Result<()> {
+    queue.remaining.remove(0);
+    save_queue(engine, queue)
+}
+
+fn abort_queue(engine: &Engine, queue: Queue, json: bool) -> Result<()> {
+    let first = queue.remaining.first().cloned();
+    if let Some(name) = &first
+        && let Err(e) = conflicts::abort(engine, name)
+    {
+        eprintln!(
+            "warning: could not clear the conflicts of '{name}' ({e:#}); the queue is removed anyway"
+        );
+    }
+    std::fs::remove_file(queue_path(engine))?;
+    let rest: Vec<&String> = queue.remaining.iter().skip(1).collect();
+    if json {
+        println!(
+            "{}",
+            json!({"aborted": first, "merged": queue.merged, "remaining": rest})
+        );
+        return Ok(());
+    }
+    if let Some(name) = &first {
+        println!(
+            "{} stopped the merge of '{name}' and the rest of the queue",
+            "✓".green()
+        );
+    }
+    if !queue.merged.is_empty() {
+        println!(
+            "merged so far stay in the project: {} (take the latest back with `shadow undo`)",
+            queue.merged.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Build an editor invocation that jumps to the first conflicted hunk.
