@@ -97,6 +97,12 @@ pub struct Workspace {
     /// Hash of the manifest at `promote`: edits after that void the review.
     #[serde(default)]
     pub reviewed_hash: Option<String>,
+    /// The leader in charge of this task; `None` lets any leader act on it.
+    #[serde(default)]
+    pub leader: Option<String>,
+    /// Labels for `claim --tag` and `status --tag`.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl Workspace {
@@ -136,6 +142,8 @@ pub struct Details {
     pub review_of: Option<Uuid>,
     /// A `merge --check` copy: see [`Workspace::internal`].
     pub internal: bool,
+    pub leader: Option<String>,
+    pub tags: Vec<String>,
 }
 
 /// A lightweight internal checkpoint within a workspace timeline.
@@ -145,6 +153,21 @@ pub struct Commit {
     pub workspace_id: Uuid,
     pub message: String,
     pub timestamp: DateTime<Utc>,
+}
+
+/// One change in the event log: what happened to which workspace, and by whom.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Event {
+    pub seq: u64,
+    pub at: DateTime<Utc>,
+    pub kind: String,
+    pub workspace: String,
+    pub by: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub leader: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// An entry in the append-only operation log, used for `shadow undo`.

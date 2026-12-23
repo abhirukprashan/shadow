@@ -12,7 +12,7 @@
 // for a negligible gain on the error path only.
 #![allow(clippy::result_large_err)]
 
-use crate::storage::models::{Commit, OperationLog, Workspace};
+use crate::storage::models::{Commit, Event, OperationLog, Workspace};
 use anyhow::{Context, Result};
 use redb::{Database, DatabaseError, ReadableTable, TableDefinition};
 use serde::Serialize;
@@ -27,6 +27,7 @@ type Table = TableDefinition<'static, &'static str, &'static [u8]>;
 const WORKSPACES: Table = TableDefinition::new("workspaces");
 const COMMITS: Table = TableDefinition::new("commits");
 const OPS: Table = TableDefinition::new("operations");
+const EVENTS: TableDefinition<'static, u64, &'static [u8]> = TableDefinition::new("events");
 
 const MAX_RETRIES: u32 = 8;
 
@@ -133,6 +134,7 @@ impl Db {
         if have.open_table(WORKSPACES).is_ok()
             && have.open_table(COMMITS).is_ok()
             && have.open_table(OPS).is_ok()
+            && have.open_table(EVENTS).is_ok()
         {
             return Ok(db);
         }
@@ -142,6 +144,7 @@ impl Db {
             let _ = txn.open_table(WORKSPACES)?;
             let _ = txn.open_table(COMMITS)?;
             let _ = txn.open_table(OPS)?;
+            let _ = txn.open_table(EVENTS)?;
             txn.commit()?;
         }
         Ok(db)
@@ -339,6 +342,78 @@ impl Db {
         self.remove(OPS, key)
     }
 
+    /// Append an event with the next sequence number, then publish that number
+    /// to `events.seq` so readers can poll the file instead of this database.
+    pub fn record_event(
+        &self,
+        kind: &str,
+        ws: &Workspace,
+        by: Option<&str>,
+        text: &str,
+    ) -> Result<()> {
+        let seq = self.with_retry(|db| {
+            let txn = db.begin_write()?;
+            let seq = {
+                let mut table = txn.open_table(EVENTS)?;
+                let seq = table.last()?.map_or(1, |(k, _)| k.value() + 1);
+                let event = Event {
+                    seq,
+                    at: chrono::Utc::now(),
+                    kind: kind.into(),
+                    workspace: ws.name.clone(),
+                    by: by.map(str::to_string),
+                    text: text.into(),
+                    leader: ws.leader.clone(),
+                    tags: ws.tags.clone(),
+                };
+                let value = serde_json::to_vec(&event).expect("events always serialize");
+                table.insert(seq, value.as_slice())?;
+                seq
+            };
+            txn.commit()?;
+            Ok(seq)
+        })?;
+        // A temp file per process, then rename: concurrent writers never clash.
+        let path = self.path.with_file_name("events.seq");
+        let tmp = path.with_extension(format!("seq.{}", std::process::id()));
+        std::fs::write(&tmp, seq.to_string())?;
+        std::fs::rename(&tmp, &path).context("publishing the event number")
+    }
+
+    /// Events with a sequence number above `after`, oldest first.
+    pub fn events_after(&self, after: u64) -> Result<Vec<Event>> {
+        let guard = self.lock()?;
+        guard_panic(|| {
+            let txn = guard.begin_read()?;
+            txn.open_table(EVENTS)?
+                .range(after + 1..)?
+                .map(|row| {
+                    serde_json::from_slice(row?.1.value()).context("unreadable event record")
+                })
+                .collect()
+        })
+    }
+
+    /// The newest sequence number (0 when there are no events).
+    pub fn last_event_seq(&self) -> Result<u64> {
+        let guard = self.lock()?;
+        guard_panic(|| {
+            let txn = guard.begin_read()?;
+            let table = txn.open_table(EVENTS)?;
+            let last = table.last()?;
+            Ok(last.map_or(0, |(k, _)| k.value()))
+        })
+    }
+
+    /// The sequence number last published next to the database at `db_path`, read
+    /// without opening it (0 when none). Readers poll this file to see changes.
+    pub fn published_seq(db_path: &Path) -> u64 {
+        std::fs::read_to_string(db_path.with_file_name("events.seq"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
     /// Clear the undo data of every operation that `keep` rejects, in one transaction.
     pub fn forget_undo(&self, keep: impl Fn(&OperationLog) -> bool) -> Result<()> {
         let changed: Vec<(String, Vec<u8>)> = self
@@ -394,6 +469,8 @@ mod tests {
             review_of: None,
             internal: false,
             reviewed_hash: None,
+            leader: None,
+            tags: Vec::new(),
         }
     }
 

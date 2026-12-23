@@ -19,5 +19,9 @@ If the merge exits with 1 and lists `conflicts`, nothing was merged. Edit each `
 
 `shadow merge a b c` merges several workspaces in the order given, each on top of the last. `shadow merge --approved` merges every approved task, first come, first served. A task that conflicts is sent back to work with a note; a plain workspace that conflicts stops the queue: resolve it, then `shadow merge --continue` (or `--abort`). While a queue waits, other merges are refused; a task that is demoted or dropped meanwhile is skipped, not merged. `--check "<cmd>"` runs a shell command on the merged result in a temporary copy first (`--check-timeout`, default 10m): if it fails, nothing is merged and a task goes back to work with the note.
 
+`shadow events --json` lists what changed (claims, promotions, approvals, merges, syncs). Each event has a `seq` that only grows: `--since <seq>` returns only newer ones, `--follow` keeps printing them, and `--agent <name>` keeps the events of your tasks and your own.
+
+Leaders: `shadow new <task> --task --agent <leader>` makes that leader the task's lead. A task with a lead can be merged, dropped, reassigned, reverted, tagged or demoted (by someone other than its reviewer) only by that lead, and `sync --all` skips it for others; `--chief` (or `SHADOW_CHIEF=1`) does any of that. A caller with no `--agent` (a person at the terminal) acts as the chief. `shadow reassign <task> <agent> --lead <leader>` hands a task to another lead. `merge --approved --agent <leader>` takes that leader's tasks (and unled ones). `--tag` (repeatable, up to 10, letters digits `-` `_`) on `new`, `claim`, `status`, `wait` and `events` selects by tags; `shadow tag <task> --add x --remove y` changes them.
+
 Only merge or drop your own workspace. `shadow undo` reverses the latest operation of anyone, so use it only right after your own. `shadow status --json` lists all workspaces.
 <!-- shadow:end -->

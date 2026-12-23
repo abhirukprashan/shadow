@@ -4291,3 +4291,527 @@ fn damaged_metadata_is_an_error_not_a_panic() {
     assert!(v["error"].as_str().is_some_and(|e| !e.is_empty()), "{v}");
     assert_eq!(v["code"], 1);
 }
+
+/// The events of `shadow events <args> --json`, one per line.
+fn events_of(root: &Path, args: &[&str]) -> Vec<serde_json::Value> {
+    let mut full = vec!["events"];
+    full.extend_from_slice(args);
+    full.push("--json");
+    let out = shadow(root, &full).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn events_record_promote_approve_and_merge_in_order() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ws = shadow(proj.path(), &["path", "dev"]).output().unwrap();
+    fs::write(
+        Path::new(String::from_utf8_lossy(&ws.stdout).trim()).join("a.txt"),
+        "b\n",
+    )
+    .unwrap();
+    assert!(
+        shadow(proj.path(), &["promote", "dev", "-m", "wrote it"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(proj.path(), "bob", &["approve", "dev", "-m", "fine"])
+            .status
+            .success()
+    );
+    assert!(
+        shadow(proj.path(), &["merge", "dev"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let all = events_of(proj.path(), &[]);
+    let kinds: Vec<&str> = all.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    let at = |k: &str| {
+        kinds
+            .iter()
+            .position(|x| *x == k)
+            .unwrap_or_else(|| panic!("{kinds:?}"))
+    };
+    assert!(at("created") < at("promoted"));
+    assert!(at("promoted") < at("approved"));
+    assert!(at("approved") < at("merged"));
+    let seqs: Vec<u64> = all.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    assert!(
+        all.iter()
+            .all(|e| !e["workspace"].as_str().unwrap().starts_with("check-"))
+    );
+}
+
+#[test]
+fn events_since_and_agent_filters() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(proj.path(), &["promote", "dev", "-m", "x"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(proj.path(), "bob", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+
+    let all = events_of(proj.path(), &[]);
+    let first = all[0]["seq"].as_u64().unwrap();
+    let newer = events_of(proj.path(), &["--since", &first.to_string()]);
+    assert_eq!(newer.len(), all.len() - 1);
+    assert!(newer.iter().all(|e| e["seq"].as_u64().unwrap() > first));
+
+    let bob = events_of(proj.path(), &["--agent", "bob"]);
+    assert!(bob.iter().any(|e| e["kind"] == "approved"));
+    assert!(
+        bob.iter()
+            .all(|e| e["by"] == "bob" || e["workspace"] == "dev")
+    );
+    assert!(events_of(proj.path(), &["--agent", "carol"]).is_empty());
+}
+
+#[test]
+fn events_follow_prints_a_later_event_from_another_process() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out_path = std::env::temp_dir().join(format!("follow-{}.txt", std::process::id()));
+    let mut child = shadow(proj.path(), &["events", "--follow", "--json"])
+        .stdout(fs::File::create(&out_path).unwrap())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(
+        shadow(proj.path(), &["new", "other", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(proj.path(), &["promote", "other", "-m", "later"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let start = std::time::Instant::now();
+    let seen = loop {
+        let text = fs::read_to_string(&out_path).unwrap_or_default();
+        if text.contains("\"kind\":\"promoted\"")
+            || start.elapsed() > std::time::Duration::from_secs(20)
+        {
+            break text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = fs::remove_file(&out_path);
+    assert!(seen.contains("\"kind\":\"promoted\""), "{seen}");
+    assert!(seen.contains("\"workspace\":\"other\""), "{seen}");
+}
+
+#[test]
+fn check_copies_leave_no_events() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(proj.path(), &["promote", "dev", "-m", "x"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(proj.path(), "bob", &["approve", "dev", "-m", "ok"])
+            .status
+            .success()
+    );
+    shadow(proj.path(), &["merge", "dev", "--check", "exit 3"])
+        .output()
+        .unwrap();
+    let after = events_of(proj.path(), &[]);
+    assert!(after.iter().any(|e| e["kind"] == "demoted"));
+    assert!(
+        after
+            .iter()
+            .all(|e| !e["workspace"].as_str().unwrap().starts_with("check-"))
+    );
+}
+
+/// The `status --json` rows, with `extra` arguments such as `--tag ui`.
+fn status_rows(root: &Path, extra: &[&str]) -> Vec<serde_json::Value> {
+    let mut args = vec!["status", "--json"];
+    args.extend_from_slice(extra);
+    let out = shadow(root, &args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// The path of workspace `name`, from `shadow path`.
+fn ws_path(root: &Path, name: &str) -> PathBuf {
+    let out = shadow(root, &["path", name]).output().unwrap();
+    PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+#[test]
+fn only_the_leader_or_the_chief_merges_a_led_task() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "t1", "--task", "--agent", "l1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(ws_path(proj.path(), "t1").join("a.txt"), "b\n").unwrap();
+    assert!(
+        shadow(proj.path(), &["promote", "t1", "-m", "x"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(proj.path(), "bob", &["approve", "t1", "-m", "ok"])
+            .status
+            .success()
+    );
+
+    let row = status_rows(proj.path(), &[])
+        .into_iter()
+        .find(|r| r["name"] == "t1")
+        .unwrap();
+    assert_eq!(row["leader"], "l1");
+    let shown = shadow(proj.path(), &["status"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&shown.stdout).contains("lead: l1"));
+    assert!(!events_of(proj.path(), &["--leader", "l1"]).is_empty());
+
+    let other = as_agent(proj.path(), "l2", &["merge", "t1"]);
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("led by 'l1'"));
+    assert!(
+        shadow(proj.path(), &["--chief", "merge", "t1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(read(proj.path().join("a.txt")), "b\n");
+}
+
+#[test]
+fn approved_queue_takes_only_the_leaders_tasks() {
+    let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "ta", "--task", "--agent", "l1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(proj.path(), &["new", "tb", "--task", "--agent", "l2"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(ws_path(proj.path(), "ta").join("a.txt"), "A\n").unwrap();
+    fs::write(ws_path(proj.path(), "tb").join("b.txt"), "B\n").unwrap();
+    for name in ["ta", "tb"] {
+        assert!(
+            shadow(proj.path(), &["promote", name, "-m", "x"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            as_agent(proj.path(), "bob", &["approve", name, "-m", "ok"])
+                .status
+                .success()
+        );
+    }
+    assert!(
+        as_agent(proj.path(), "l1", &["merge", "--approved"])
+            .status
+            .success()
+    );
+    assert_eq!(read(proj.path().join("a.txt")), "A\n");
+    assert_eq!(read(proj.path().join("b.txt")), "b\n");
+    let tb = status_rows(proj.path(), &[])
+        .into_iter()
+        .find(|r| r["name"] == "tb")
+        .unwrap();
+    assert_eq!(tb["state"], "approved");
+}
+
+#[test]
+fn claim_with_a_tag_gets_only_tagged_tasks() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "u1", "--task", "--tag", "UI"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(proj.path(), &["new", "t2", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let rows = status_rows(proj.path(), &["--tag", "ui"]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "u1");
+    assert_eq!(rows[0]["tags"], serde_json::json!(["ui"]));
+
+    let claimed = as_agent(proj.path(), "w1", &["claim", "--tag", "ui", "--json"]);
+    assert!(claimed.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&claimed.stdout).unwrap();
+    assert_eq!(v["name"], "u1");
+    let none = as_agent(proj.path(), "w2", &["claim", "--tag", "ui", "--json"]);
+    assert_eq!(none.status.code(), Some(3));
+}
+
+#[test]
+fn tags_are_checked_and_capped() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        !shadow(proj.path(), &["new", "bad", "--task", "--tag", "two words"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        !shadow(
+            proj.path(),
+            &["new", "bad", "--task", "--tag", &"x".repeat(31)]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let mut args = vec!["new", "many", "--task"];
+    let tags: Vec<String> = (0..11).map(|i| format!("t{i}")).collect();
+    for t in &tags {
+        args.push("--tag");
+        args.push(t);
+    }
+    assert!(!shadow(proj.path(), &args).status().unwrap().success());
+    assert!(
+        shadow(proj.path(), &["new", "ok", "--task", "--tag", "good-1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        !shadow(proj.path(), &["tag", "ok", "--add", "bad!"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        shadow(
+            proj.path(),
+            &["tag", "ok", "--add", "more", "--remove", "good-1"]
+        )
+        .status()
+        .unwrap()
+        .success()
+    );
+    let row = status_rows(proj.path(), &[])
+        .into_iter()
+        .find(|r| r["name"] == "ok")
+        .unwrap();
+    assert_eq!(row["tags"], serde_json::json!(["more"]));
+}
+
+#[test]
+fn reassign_with_lead_moves_a_task_to_another_leader() {
+    let proj = project(&[("a.txt", "a\n")]);
+    assert!(
+        shadow(proj.path(), &["new", "t3", "--task", "--agent", "l1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(ws_path(proj.path(), "t3").join("a.txt"), "c\n").unwrap();
+    assert!(
+        shadow(proj.path(), &["promote", "t3", "-m", "x"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(proj.path(), "bob", &["approve", "t3", "-m", "ok"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(proj.path(), "l1", &["reassign", "t3", "w9", "--lead", "l2"])
+            .status
+            .success()
+    );
+    let row = status_rows(proj.path(), &[])
+        .into_iter()
+        .find(|r| r["name"] == "t3")
+        .unwrap();
+    assert_eq!(row["leader"], "l2");
+    assert!(
+        !as_agent(proj.path(), "l1", &["merge", "t3"])
+            .status
+            .success()
+    );
+    assert!(
+        as_agent(proj.path(), "l2", &["merge", "t3"])
+            .status
+            .success()
+    );
+    assert_eq!(read(proj.path().join("a.txt")), "c\n");
+}
+
+#[test]
+fn revert_is_refused_when_the_undo_data_is_gone() {
+    let proj = project(&[("f.txt", "one\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["new", "a"]).status().unwrap().success());
+    fs::write(file(&dev_named(p, "a"), "f.txt"), "ONE\n").unwrap();
+    fs::write(file(&dev_named(p, "a"), "new.txt"), "n\n").unwrap();
+    assert!(shadow(p, &["merge", "a"]).status().unwrap().success());
+    fs::remove_dir_all(p.join(".shadow/undo")).unwrap();
+
+    let out = shadow(p, &["revert", "a"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the undo data of that merge is gone"));
+    assert_eq!(read(p.join("f.txt")), "ONE\n");
+    assert_eq!(read(p.join("new.txt")), "n\n");
+}
+
+#[test]
+fn a_leftover_revert_or_check_copy_is_removed_on_the_next_open() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(shadow(p, &["init"]).status().unwrap().success());
+    let junk = p.join(".shadow-workspaces/revert-x-00000000");
+    fs::create_dir_all(&junk).unwrap();
+    let out = shadow(p, &["status"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!junk.exists());
+}
+
+#[test]
+fn a_failed_queue_check_writes_check_failed_and_sent_back() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_named(p, "dev"), "a.txt"), "b\n").unwrap();
+    assert!(
+        shadow(p, &["promote", "dev", "-m", "wrote it"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "bob", &["approve", "dev", "-m", "fine"])
+            .status
+            .success()
+    );
+    let _ = shadow(p, &["merge", "--approved", "--check", "exit 3"])
+        .output()
+        .unwrap();
+
+    let all = events_of(p, &[]);
+    let kinds: Vec<&str> = all.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"sent_back"), "{kinds:?}");
+    let failed = all
+        .iter()
+        .find(|e| e["kind"] == "check_failed")
+        .unwrap_or_else(|| panic!("{kinds:?}"));
+    assert!(failed.to_string().contains("exited 3"), "{failed}");
+    assert_eq!(read(p.join("a.txt")), "a\n");
+}
+
+#[test]
+fn a_caller_without_an_agent_acts_as_the_chief_for_a_led_task() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "t1", "--task", "--agent", "l1"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(file(&dev_named(p, "t1"), "a.txt"), "b\n").unwrap();
+    assert!(
+        shadow(p, &["promote", "t1", "-m", "x"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        as_agent(p, "bob", &["approve", "t1", "-m", "ok"])
+            .status
+            .success()
+    );
+    assert!(shadow(p, &["merge", "t1"]).status().unwrap().success());
+    assert_eq!(read(p.join("a.txt")), "b\n");
+}
+
+#[test]
+fn two_readers_see_the_same_event_sequence() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    assert!(
+        shadow(p, &["new", "dev", "--task"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let first = events_of(p, &["--since", "0"]);
+    let second = events_of(p, &["--since", "0"]);
+    assert!(!first.is_empty());
+    assert_eq!(first, second);
+}

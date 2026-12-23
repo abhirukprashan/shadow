@@ -33,6 +33,9 @@ pub struct App {
     /// Who is acting: the owner, a reviewer or the leader (no name). Also `SHADOW_AGENT`. Case is ignored.
     #[arg(long, global = true, value_name = "NAME")]
     pub agent: Option<String>,
+    /// Act as the chief: any lead action on any task. Also `SHADOW_CHIEF=1`.
+    #[arg(long, global = true)]
+    pub chief: bool,
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -72,6 +75,9 @@ pub enum Commands {
         /// Approvals needed before the task can merge.
         #[arg(long, requires = "task", value_parser = clap::value_parser!(u32).range(1..), default_value = "1")]
         reviews: u32,
+        /// Tag the workspace (repeatable): `claim --tag` and `status --tag` select by tags.
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -121,6 +127,9 @@ pub enum Commands {
     Claim {
         #[arg(long, value_parser = ["worker", "reviewer"], default_value = "worker")]
         role: String,
+        /// Only a task with all of these tags (repeatable).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -138,6 +147,9 @@ pub enum Commands {
         name: String,
         /// The agent that takes the task over.
         to: String,
+        /// Hand the task to this leader too.
+        #[arg(long, value_name = "LEADER")]
+        lead: Option<String>,
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
@@ -160,6 +172,43 @@ pub enum Commands {
         /// Wait only for this state (merged and gone still end the wait).
         #[arg(long, value_parser = ["review", "approved", "failed"])]
         state: Option<String>,
+        /// Only tasks with all of these tags (repeatable), when no names are given.
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show what changed: claims, promotions, approvals, merges and more, oldest first.
+    ///
+    /// Without --since, the last 20. With --agent, only events about tasks that
+    /// agent owns or reviews, and events it made. --json prints one event per
+    /// line (JSON Lines). Each event has a number that only grows.
+    Events {
+        /// Only events after this number.
+        #[arg(long, value_name = "N")]
+        since: Option<u64>,
+        /// Only events about this workspace.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Only events of tasks this leader leads.
+        #[arg(long, value_name = "LEADER")]
+        leader: Option<String>,
+        /// Only events of tasks with all of these tags (repeatable).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Keep printing new events as they happen.
+        #[arg(long)]
+        follow: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set or remove the tags of a workspace (`--add` and `--remove`, repeatable).
+    Tag {
+        name: String,
+        #[arg(long, value_name = "TAG")]
+        add: Vec<String>,
+        #[arg(long, value_name = "TAG")]
+        remove: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -178,6 +227,12 @@ pub enum Commands {
     Touch { name: String },
     /// List the workspaces and how many files each has changed.
     Status {
+        /// Only tasks with all of these tags (repeatable).
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// Only tasks led by this leader.
+        #[arg(long, value_name = "LEADER")]
+        leader: Option<String>,
         #[arg(long)]
         json: bool,
         /// With `--json`: also the brief and the notes of each task.
@@ -342,6 +397,8 @@ impl Commands {
             | Commands::Reassign { json, .. }
             | Commands::Task { json, .. }
             | Commands::Wait { json, .. }
+            | Commands::Events { json, .. }
+            | Commands::Tag { json, .. }
             | Commands::Path { json, .. }
             | Commands::Status { json, .. }
             | Commands::Diff { json, .. }

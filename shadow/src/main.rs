@@ -32,7 +32,7 @@ fn run() -> anyhow::Result<()> {
         std::process::exit(code);
     });
     let json = app.command.json();
-    let result = shadow::cli::commands::handle_command(app.command, app.agent);
+    let result = shadow::cli::commands::handle_command(app.command, app.agent, app.chief);
     if let (true, Err(e)) = (json, &result) {
         println!(
             "{}",

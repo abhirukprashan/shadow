@@ -7,11 +7,13 @@ use crate::co_w::cargo::reuse_dependencies;
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes};
 use crate::engine::workspace::{
-    BASELINE_DIR, Engine, agent_name, check_not_copy, check_unfrozen, review_copy_name,
+    BASELINE_DIR, Engine, MAX_TAGS, agent_name, check_lead, check_not_copy, check_unfrozen,
+    review_copy_name, same, validate_tag,
 };
 use crate::merger::conflicts::{self, CleanSync};
 use crate::merger::diff3::{as_text, compare};
-use crate::storage::models::{Commit, Details, TaskState, Workspace, WorkspaceStatus};
+use crate::storage::db::Db;
+use crate::storage::models::{Commit, Details, Event, TaskState, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -46,13 +48,14 @@ const WARN_TREE_BYTES: u64 = 1 << 30; // 1 GiB
 /// even when their byte size looks modest.
 const WARN_TREE_FILES: u64 = 50_000;
 
-pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
+pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Result<()> {
     let agent = agent
         .or_else(|| env::var("SHADOW_AGENT").ok())
         .filter(|a| !a.is_empty())
         .map(|a| agent_name(&a))
         .transpose()?;
     let agent = agent.as_deref();
+    let chief = chief || env::var("SHADOW_CHIEF").is_ok_and(|v| v == "1");
     let cwd = env::current_dir()?;
     // Only `init`/`new` may bootstrap an engine layout in the current
     // directory; every other command must find an existing project, so a
@@ -98,6 +101,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             brief,
             brief_file,
             reviews,
+            tags,
             json,
         } => {
             let brief = match brief_file {
@@ -114,6 +118,12 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
                 brief,
                 reviews,
                 review_of: None,
+                leader: if task {
+                    agent.map(str::to_string)
+                } else {
+                    None
+                },
+                tags: tag_list(&tags)?,
                 ..Details::default()
             };
             cmd_new(&engine, &name, parent.as_deref(), &details, json)
@@ -144,6 +154,9 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             json,
         } => {
             let ws = engine.find(&name)?;
+            if !same(ws.reviewer.as_deref(), agent.unwrap_or_default()) {
+                check_lead(&ws, agent, chief)?;
+            }
             let ws = engine.demote(&ws, agent, &message)?;
             print_step(&ws, &message, json);
             Ok(())
@@ -158,7 +171,9 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             print_step(&ws, &message, json);
             Ok(())
         }
-        Commands::Claim { role, json } => cmd_claim(&engine, agent, &role, json),
+        Commands::Claim { role, tags, json } => {
+            cmd_claim(&engine, agent, &role, &tag_list(&tags)?, json)
+        }
         Commands::Release {
             name,
             message,
@@ -177,9 +192,15 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Reassign { name, to, json } => {
+        Commands::Reassign {
+            name,
+            to,
+            lead,
+            json,
+        } => {
             let ws = engine.find(&name)?;
-            let ws = engine.reassign(&ws, &to)?;
+            check_lead(&ws, agent, chief)?;
+            let ws = engine.reassign(&ws, &to, lead.as_deref())?;
             if json {
                 println!("{}", json!({"name": ws.name, "owner": to}));
             } else {
@@ -187,11 +208,28 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             }
             Ok(())
         }
+        Commands::Events {
+            since,
+            workspace,
+            leader,
+            tags,
+            follow,
+            json,
+        } => {
+            let filter = EventFilter {
+                workspace,
+                agent: agent.map(str::to_string),
+                leader,
+                tags: tag_list(&tags)?,
+            };
+            cmd_events(engine, since, &filter, follow, json)
+        }
         Commands::Task { name, json } => cmd_task(&engine, name.as_deref(), agent, json),
         Commands::Wait {
             names,
             timeout,
             state,
+            tags,
             json,
         } => {
             let only = state.and_then(|s| {
@@ -199,12 +237,23 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
                     .into_iter()
                     .find(|t| t.as_str() == s)
             });
-            cmd_wait(engine, &names, timeout, only, json)
+            cmd_wait(engine, &names, timeout, only, json, &tag_list(&tags)?)
         }
+        Commands::Tag {
+            name,
+            add,
+            remove,
+            json,
+        } => cmd_tag(&engine, &name, &add, &remove, agent, chief, json),
         Commands::Checkout { name } => cmd_checkout(engine, &name),
         Commands::Path { name, json } => cmd_path(&engine, &name, json),
         Commands::Touch { name } => cmd_touch(&engine, &name),
-        Commands::Status { json, full } => cmd_status(engine, json, full),
+        Commands::Status {
+            json,
+            full,
+            tags,
+            leader,
+        } => cmd_status(engine, json, full, &tag_list(&tags)?, leader.as_deref()),
         Commands::Diff { name, json } => cmd_diff(engine, &name, json),
         Commands::Exec {
             name,
@@ -239,6 +288,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             check_timeout.unwrap_or(Duration::from_secs(600)),
             json,
             agent,
+            chief,
         ),
         Commands::Conflicts { name, json } => cmd_conflicts(&engine, name.as_deref(), json),
         Commands::Sync {
@@ -246,13 +296,24 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             clean_only,
             all,
             json,
-        } => cmd_sync(&engine, name.as_deref(), clean_only, all, json),
+        } => cmd_sync(
+            &engine,
+            name.as_deref(),
+            clean_only,
+            all,
+            json,
+            agent,
+            chief,
+        ),
         Commands::Revert {
             name,
             check,
             check_timeout,
             json,
-        } => cmd_revert(&engine, &name, check.as_deref(), check_timeout, json),
+        } => {
+            check_lead(&latest_record(&engine, &name)?, agent, chief)?;
+            cmd_revert(&engine, &name, check.as_deref(), check_timeout, json)
+        }
         Commands::Resolve {
             name,
             path,
@@ -267,7 +328,10 @@ pub fn handle_command(cmd: Commands, agent: Option<String>) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Drop { name, json } => cmd_drop(&engine, &name, json),
+        Commands::Drop { name, json } => {
+            check_lead(&engine.find(&name)?, agent, chief)?;
+            cmd_drop(&engine, &name, json)
+        }
         Commands::Undo { json } => cmd_undo(&engine, json),
     }
 }
@@ -387,10 +451,16 @@ fn print_step(ws: &Workspace, text: &str, json: bool) {
     println!("{} '{}' is {state}: {text}", "✓".green(), ws.name);
 }
 
-fn cmd_claim(engine: &Engine, agent: Option<&str>, role: &str, json: bool) -> Result<()> {
+fn cmd_claim(
+    engine: &Engine,
+    agent: Option<&str>,
+    role: &str,
+    tags: &[String],
+    json: bool,
+) -> Result<()> {
     let agent = agent.context("claim needs --agent <name> (or SHADOW_AGENT)")?;
     let reviewer = role == "reviewer";
-    let Some(ws) = engine.claim(agent, reviewer)? else {
+    let Some(ws) = engine.claim(agent, reviewer, tags)? else {
         if json {
             exit_json("nothing to claim", 3);
         }
@@ -406,11 +476,12 @@ fn cmd_claim(engine: &Engine, agent: Option<&str>, role: &str, json: bool) -> Re
     let catch_up = if reviewer {
         None
     } else {
-        crate::merger::conflicts::sync_clean(engine, &ws.name).ok()
+        Some(crate::merger::conflicts::sync_clean(engine, &ws.name))
     };
     let (synced, needs_sync) = match catch_up {
-        Some(CleanSync::Updated(files)) => (files, Vec::new()),
-        Some(CleanSync::Conflicts(paths)) => (Vec::new(), paths),
+        Some(Ok(CleanSync::Updated(files))) => (files, Vec::new()),
+        Some(Ok(CleanSync::Conflicts(paths))) => (Vec::new(), paths),
+        Some(Err(e)) => (Vec::new(), vec![format!("{e:#}")]),
         None => (Vec::new(), Vec::new()),
     };
     if json {
@@ -486,6 +557,8 @@ fn cmd_task(engine: &Engine, name: Option<&str>, agent: Option<&str>, json: bool
             "brief": ws.brief,
             "notes": ws.notes,
             "role": role,
+            "leader": ws.leader,
+            "tags": ws.tags,
         });
         println!("{}", serde_json::to_string_pretty(&row)?);
         return Ok(());
@@ -496,6 +569,12 @@ fn cmd_task(engine: &Engine, name: Option<&str>, agent: Option<&str>, json: bool
     }
     if let Some(reviewer) = &ws.reviewer {
         println!("  reviewer: {reviewer}");
+    }
+    if let Some(lead) = &ws.leader {
+        println!("  lead: {lead}");
+    }
+    if !ws.tags.is_empty() {
+        println!("  tags: {}", ws.tags.join(", "));
     }
     if let Some(brief) = &ws.brief {
         println!("  brief: {brief}");
@@ -512,6 +591,157 @@ fn reached(state: TaskState, want: TaskState) -> bool {
     state == want || (want == TaskState::Review && state == TaskState::Approved)
 }
 
+/// `--tag` values, checked and capped like a workspace's tags.
+fn tag_list(tags: &[String]) -> Result<Vec<String>> {
+    let tags: Vec<String> = tags
+        .iter()
+        .map(|t| validate_tag(t))
+        .collect::<Result<_>>()?;
+    anyhow::ensure!(
+        tags.len() <= MAX_TAGS,
+        "a workspace can have at most {MAX_TAGS} tags"
+    );
+    Ok(tags)
+}
+
+/// The newest record named `name`, a merged one included.
+fn latest_record(engine: &Engine, name: &str) -> Result<Workspace> {
+    engine
+        .list()?
+        .into_iter()
+        .filter(|w| w.name == name)
+        .max_by_key(|w| w.created_at)
+        .with_context(|| format!("workspace '{name}' not found"))
+}
+
+/// Whether a task has all of `tags` and, when given, is led by `leader`.
+fn selected(ws: &Workspace, tags: &[String], leader: Option<&str>) -> bool {
+    tags.iter().all(|t| ws.tags.contains(t)) && leader.is_none_or(|l| same(ws.leader.as_deref(), l))
+}
+
+/// The leader and tags of a task, after its name in `status`.
+fn lead_note(ws: &Workspace) -> String {
+    let mut note = String::new();
+    if let Some(lead) = &ws.leader {
+        note += &format!(" lead: {lead}");
+    }
+    if !ws.tags.is_empty() {
+        note += &format!(" tags: {}", ws.tags.join(", "));
+    }
+    note
+}
+
+/// Tag or untag a workspace. Its leader (or the chief) only.
+fn cmd_tag(
+    engine: &Engine,
+    name: &str,
+    add: &[String],
+    remove: &[String],
+    agent: Option<&str>,
+    chief: bool,
+    json: bool,
+) -> Result<()> {
+    let ws = engine.find(name)?;
+    check_lead(&ws, agent, chief)?;
+    let add = tag_list(add)?;
+    let ws = engine.tag(&ws, &add, remove)?;
+    if json {
+        println!("{}", json!({"name": ws.name, "tags": ws.tags}));
+    } else {
+        println!("{} '{}' tags: {}", "✓".green(), ws.name, ws.tags.join(", "));
+    }
+    Ok(())
+}
+
+/// What `events` keeps: one workspace, one agent's view, a leader's tasks, some tags.
+#[derive(Default)]
+struct EventFilter {
+    workspace: Option<String>,
+    agent: Option<String>,
+    leader: Option<String>,
+    tags: Vec<String>,
+}
+
+/// Whether `e` passes `f`. An agent sees the events of tasks it owns or reviews, and its own.
+fn event_wanted(e: &Event, tasks: &[Workspace], f: &EventFilter) -> bool {
+    if f.workspace.as_deref().is_some_and(|w| w != e.workspace) {
+        return false;
+    }
+    if f.leader
+        .as_deref()
+        .is_some_and(|l| !same(e.leader.as_deref(), l))
+    {
+        return false;
+    }
+    if !f.tags.iter().all(|t| e.tags.contains(t)) {
+        return false;
+    }
+    let Some(agent) = f.agent.as_deref() else {
+        return true;
+    };
+    same(e.by.as_deref(), agent)
+        || tasks.iter().any(|t| {
+            t.name == e.workspace
+                && (same(t.owner.as_deref(), agent) || same(t.reviewer.as_deref(), agent))
+        })
+}
+
+/// Print the events after `since` (default: the last 20). With `follow`, keep printing.
+///
+/// The database is opened only for each read: between reads it is released, and
+/// the published event number (`events.seq`) says when there is something new.
+fn cmd_events(
+    engine: Engine,
+    since: Option<u64>,
+    filter: &EventFilter,
+    follow: bool,
+    json: bool,
+) -> Result<()> {
+    let db_path = engine.db_path().to_path_buf();
+    let mut seen = match since {
+        Some(n) => n,
+        None => engine.db().last_event_seq()?.saturating_sub(20),
+    };
+    drop(engine);
+    loop {
+        // Read before the events, so an event written meanwhile is never missed.
+        let published = Db::published_seq(&db_path);
+        let db = Db::open(&db_path)?;
+        let tasks = db.workspaces()?;
+        let events = db.events_after(seen)?;
+        drop(db);
+        seen = events.last().map_or(seen, |e| e.seq);
+        for e in events.iter().filter(|e| event_wanted(e, &tasks, filter)) {
+            if json {
+                println!("{}", serde_json::to_string(e)?);
+            } else {
+                let by =
+                    e.by.as_deref()
+                        .map(|b| format!(" by {b}"))
+                        .unwrap_or_default();
+                let text = if e.text.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", e.text)
+                };
+                println!(
+                    "#{:<5} {} {:<10} {}{by}{text}",
+                    e.seq,
+                    e.at.format("%Y-%m-%d %H:%M:%SZ"),
+                    e.kind,
+                    e.workspace
+                );
+            }
+        }
+        if !follow {
+            return Ok(());
+        }
+        while Db::published_seq(&db_path) == published {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
 /// Wait until the watched workspaces are in review, approved, failed, merged or gone.
 ///
 /// Holds no database between polls, so other commands run meanwhile.
@@ -521,13 +751,16 @@ fn cmd_wait(
     timeout: Option<Duration>,
     only: Option<TaskState>,
     json: bool,
+    tags: &[String],
 ) -> Result<()> {
     let root = engine.root().to_path_buf();
     let watched: Vec<(Uuid, String)> = if names.is_empty() {
         let found: Vec<_> = engine
             .list()?
             .into_iter()
-            .filter(|w| w.status == WorkspaceStatus::Active && w.state.is_some())
+            .filter(|w| {
+                w.status == WorkspaceStatus::Active && w.state.is_some() && selected(w, tags, None)
+            })
             .map(|w| (w.id, w.name))
             .collect();
         if found.is_empty() {
@@ -556,9 +789,16 @@ fn cmd_wait(
     drop(engine);
 
     let start = Instant::now();
+    let db_path = root.join(".shadow/metadata.redb");
+    let mut published = None;
+    let mut all = Vec::new();
     loop {
-        // Opened only for each poll: a waiting command must not lock out the others.
-        let all = Engine::open(&root)?.list()?;
+        // Reopened only when a change was published: a waiting command must not lock out the others.
+        let now = Db::published_seq(&db_path);
+        if published != Some(now) {
+            published = Some(now);
+            all = Engine::open(&root)?.list()?;
+        }
         let mut finished = Vec::new();
         let mut pending = Vec::new();
         for (id, name) in &watched {
@@ -735,10 +975,20 @@ fn last_project_merge(engine: &Engine) -> Result<Option<DateTime<Utc>>> {
 
 /// A task is behind when the project merged after it was made and after its last sync.
 fn behind(ws: &Workspace, last_merge: Option<DateTime<Utc>>) -> bool {
-    last_merge.is_some_and(|t| t > ws.created_at && ws.synced_at.is_none_or(|s| t > s))
+    // Only a live task can fall behind: review and internal copies are not synced.
+    ws.status == WorkspaceStatus::Active
+        && !ws.internal
+        && ws.review_of.is_none()
+        && last_merge.is_some_and(|t| t > ws.created_at && ws.synced_at.is_none_or(|s| t > s))
 }
 
-fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
+fn cmd_status(
+    engine: Engine,
+    json: bool,
+    full: bool,
+    tags: &[String],
+    leader: Option<&str>,
+) -> Result<()> {
     let report = engine.reconcile()?;
     if report.pruned > 0 {
         eprintln!(
@@ -755,6 +1005,9 @@ fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
     drop(engine);
     if json {
         let rows: Vec<_> = shown_workspaces(&workspaces)
+            .into_iter()
+            .filter(|w| selected(w, tags, leader))
+            .collect::<Vec<_>>()
             .par_iter()
             .map(|ws| {
                 let mut row = json!({
@@ -772,6 +1025,8 @@ fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
                     "approvals": ws.approvals,
                     "reviews": ws.reviews_needed(),
                     "behind": behind(ws, last_merge),
+                    "leader": ws.leader,
+                    "tags": ws.tags,
                 });
                 if full {
                     row["brief"] = json!(ws.brief);
@@ -788,8 +1043,12 @@ fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
         return Ok(());
     }
 
-    let shown = shown_workspaces(&workspaces);
-    let hidden = workspaces.len() - shown.len();
+    let all_shown = shown_workspaces(&workspaces);
+    let hidden = workspaces.len() - all_shown.len();
+    let shown: Vec<&Workspace> = all_shown
+        .into_iter()
+        .filter(|w| selected(w, tags, leader))
+        .collect();
     // Counting reads every workspace, so do it in parallel.
     let counts: Vec<Option<usize>> = shown.par_iter().map(|ws| changed_files(ws)).collect();
 
@@ -819,7 +1078,7 @@ fn cmd_status(engine: Engine, json: bool, full: bool) -> Result<()> {
         };
         println!(
             "{:<16} {:<12} {:<10} {:<10} {}",
-            format!("{}{}", label(ws), state_note(ws)),
+            format!("{}{}{}", label(ws), state_note(ws), lead_note(ws)),
             status,
             humanize_age(ws.created_at),
             delta,
@@ -1253,6 +1512,7 @@ fn cmd_merge(
     check_timeout: Duration,
     json: bool,
     agent: Option<&str>,
+    chief: bool,
 ) -> Result<()> {
     anyhow::ensure!(
         check.is_none() || out.is_none(),
@@ -1264,8 +1524,8 @@ fn cmd_merge(
     );
     if resume {
         let queue = load_queue(engine)?.context("no merge to continue")?;
-        check_merge_names(engine, &queue.remaining, queue.force)?;
-        return run_queue(engine, queue, json, agent);
+        check_merge_names(engine, &queue.remaining, queue.force, agent, chief)?;
+        return run_queue(engine, queue, json, agent, chief);
     }
     let queued = approved || (workspaces.len() > 1 && out.is_none());
     if abort && queued {
@@ -1295,7 +1555,7 @@ fn cmd_merge(
         let names = match approved {
             true => {
                 anyhow::ensure!(workspaces.is_empty(), "--approved takes no workspace names");
-                approved_queue(engine)?
+                approved_queue(engine, agent, chief)?
             }
             false => workspaces.to_vec(),
         };
@@ -1316,7 +1576,7 @@ fn cmd_merge(
         if dry_run {
             return preview_queue(engine, &names, json);
         }
-        check_merge_names(engine, &names, force)?;
+        check_merge_names(engine, &names, force, agent, chief)?;
         let queue = Queue {
             remaining: names,
             force,
@@ -1325,7 +1585,7 @@ fn cmd_merge(
             check_timeout: check_timeout.as_secs(),
         };
         create_queue(engine, &queue)?;
-        return run_queue(engine, queue, json, agent);
+        return run_queue(engine, queue, json, agent, chief);
     }
     if abort {
         let key = match (workspaces, out) {
@@ -1349,7 +1609,7 @@ fn cmd_merge(
         return Ok(());
     }
     if !dry_run {
-        check_merge_names(engine, workspaces, force)?;
+        check_merge_names(engine, workspaces, force, agent, chief)?;
     }
     let report = match (workspaces.len(), out) {
         (1, None) => {
@@ -1573,10 +1833,17 @@ fn save_queue(engine: &Engine, queue: &Queue) -> Result<()> {
 }
 
 /// Refuse names that cannot merge: unknown, a review copy, or not ready (unless `force`).
-fn check_merge_names(engine: &Engine, names: &[String], force: bool) -> Result<()> {
+fn check_merge_names(
+    engine: &Engine,
+    names: &[String],
+    force: bool,
+    agent: Option<&str>,
+    chief: bool,
+) -> Result<()> {
     for name in names {
         let ws = engine.find(name)?;
         check_not_copy(&ws)?;
+        check_lead(&ws, agent, chief)?;
         if force {
             continue;
         }
@@ -1606,7 +1873,7 @@ fn changed_after_approval(engine: &Engine, name: &str) -> bool {
 }
 
 /// Approved tasks, in the order they were approved (ties by when they were made).
-fn approved_queue(engine: &Engine) -> Result<Vec<String>> {
+fn approved_queue(engine: &Engine, agent: Option<&str>, chief: bool) -> Result<Vec<String>> {
     let mut tasks: Vec<Workspace> = engine
         .list()?
         .into_iter()
@@ -1614,6 +1881,8 @@ fn approved_queue(engine: &Engine) -> Result<Vec<String>> {
             w.status == WorkspaceStatus::Active
                 && w.review_of.is_none()
                 && w.state == Some(TaskState::Approved)
+                && (chief
+                    || agent.is_none_or(|a| w.leader.is_none() || same(w.leader.as_deref(), a)))
         })
         .collect();
     tasks.sort_by_key(|w| (w.state_at, w.created_at));
@@ -1664,7 +1933,13 @@ fn sent_back_reason(paths: &[String]) -> String {
 }
 
 /// Merge the queue in order. A task that conflicts is sent back; a plain workspace stops the queue.
-fn run_queue(engine: &Engine, mut queue: Queue, json: bool, agent: Option<&str>) -> Result<()> {
+fn run_queue(
+    engine: &Engine,
+    mut queue: Queue,
+    json: bool,
+    agent: Option<&str>,
+    chief: bool,
+) -> Result<()> {
     let mut sent_back = Vec::new();
     let mut skipped = Vec::new();
     let mut checks = Vec::new();
@@ -1685,6 +1960,7 @@ fn run_queue(engine: &Engine, mut queue: Queue, json: bool, agent: Option<&str>)
         },
         check.as_ref(),
         agent,
+        chief,
     );
     // A stopped queue keeps only what can still merge, so that --continue does not trip over the rest.
     queue.remaining.retain(|name| engine.find(name).is_ok());
@@ -1747,12 +2023,14 @@ fn drive_queue(
     run: &mut Run,
     check: Option<&conflicts::Check>,
     agent: Option<&str>,
+    chief: bool,
 ) -> Result<()> {
     while let Some(name) = queue.remaining.first().cloned() {
         if !queue.force && changed_after_approval(engine, &name) {
             let note = format!("'{name}' changed after approval; promote it again");
             let ws = engine.find(&name)?;
             engine.demote(&ws, None, &note)?;
+            engine.log_event("sent_back", &ws, None, &note);
             run.sent_back.push(SentBack {
                 workspace: name,
                 reason: note,
@@ -1761,7 +2039,13 @@ fn drive_queue(
             continue;
         }
         // Checked again now: a reviewer may have demoted or dropped it since the queue was made.
-        if let Err(e) = check_merge_names(engine, std::slice::from_ref(&name), queue.force) {
+        if let Err(e) = check_merge_names(
+            engine,
+            std::slice::from_ref(&name),
+            queue.force,
+            agent,
+            chief,
+        ) {
             run.skipped.push(SentBack {
                 workspace: name,
                 reason: note_text(&format!("{e:#}")),
@@ -1776,11 +2060,14 @@ fn drive_queue(
         if let Some(result) = report.check.as_ref().filter(|c| !c.passed) {
             let note = check_note(result);
             let ws = engine.find(&name)?;
+            let text = format!("`{}` exited {}", result.command, result.exit_code);
+            engine.log_event("check_failed", &ws, None, &text);
             if !matches!(ws.state, Some(TaskState::Review | TaskState::Approved)) {
                 print_check_output(result);
                 anyhow::bail!("'{name}': {note}; nothing was merged");
             }
             engine.demote(&ws, None, &note)?;
+            engine.log_event("sent_back", &ws, None, &note);
             run.sent_back.push(SentBack {
                 workspace: name,
                 reason: note,
@@ -1803,6 +2090,7 @@ fn drive_queue(
         let reason = sent_back_reason(&paths);
         conflicts::abort(engine, &name)?;
         engine.demote(&ws, None, &reason)?;
+        engine.log_event("sent_back", &ws, None, &reason);
         run.sent_back.push(SentBack {
             workspace: name,
             reason,
@@ -1890,9 +2178,11 @@ fn cmd_sync(
     clean_only: bool,
     all: bool,
     json: bool,
+    agent: Option<&str>,
+    chief: bool,
 ) -> Result<()> {
     if all {
-        return cmd_sync_all(engine, json);
+        return cmd_sync_all(engine, json, agent, chief);
     }
     let name = name.context("sync needs a workspace name, or --all")?;
     if clean_only {
@@ -1987,7 +2277,7 @@ fn cmd_sync_clean(engine: &Engine, name: &str, json: bool) -> Result<()> {
 }
 
 /// Clean-sync every idle active task; the ones that cannot sync cleanly are reported, not touched.
-fn cmd_sync_all(engine: &Engine, json: bool) -> Result<()> {
+fn cmd_sync_all(engine: &Engine, json: bool, agent: Option<&str>, chief: bool) -> Result<()> {
     let mut synced: Vec<(String, Vec<String>)> = Vec::new();
     let mut needs_sync: Vec<(String, Vec<String>)> = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
@@ -2002,7 +2292,8 @@ fn cmd_sync_all(engine: &Engine, json: bool) -> Result<()> {
             .err()
             .map(|e| e.to_string());
         let busy = engine.check_idle(&ws).err().map(|e| e.to_string());
-        if let Some(reason) = stacked.or(frozen).or(busy) {
+        let led = check_lead(&ws, agent, chief).err().map(|e| e.to_string());
+        if let Some(reason) = stacked.or(frozen).or(busy).or(led) {
             skipped.push((ws.name, reason));
             continue;
         }

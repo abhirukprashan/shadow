@@ -36,7 +36,7 @@ use crate::engine::snapshot::{self, Blob, FileEntry, Kind, Manifest, sha256};
 use crate::engine::workspace::Engine;
 use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
 use crate::merger::merger;
-use crate::storage::models::{Details, OperationLog, Undo, Workspace};
+use crate::storage::models::{Details, OperationLog, Undo, Workspace, WorkspaceStatus};
 use crate::utils::fs::hash_file;
 
 /// What a merge relied on, to be used up or re-checked when it is applied.
@@ -688,7 +688,24 @@ pub fn revert(engine: &Engine, name: &str, check: Option<&Check>) -> Result<Merg
         }
         Ok(())
     })?;
-    merge_into_project(engine, &ws, false, check)
+    let merged = merge_into_project(engine, &ws, false, check);
+    // Removed on every path, like a check copy; a merged copy was already set aside.
+    let removed = match Path::new(&ws.path).exists() {
+        true => engine.discard(&ws),
+        false => Ok(()),
+    };
+    let report = merged?;
+    removed?;
+    if report.clean
+        && let Some(task) = engine
+            .list()?
+            .into_iter()
+            .filter(|w| w.name == name && w.status == WorkspaceStatus::Merged)
+            .max_by_key(|w| w.created_at)
+    {
+        engine.log_event("reverted", &task, None, "took back its last merge");
+    }
+    Ok(report)
 }
 
 /// Shared finalisation: either abort with markers + JSON, or apply atomically.
@@ -1403,6 +1420,13 @@ pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
         paths,
         plan,
     } = plan_sync(engine, name)?;
+    if paths.is_empty() {
+        engine.mark_synced(&ws)?;
+        return Ok(SyncReport {
+            updated: Vec::new(),
+            conflicts: Vec::new(),
+        });
+    }
     apply_sync(engine, &ws, before, &project, paths, plan)
 }
 
@@ -1430,6 +1454,7 @@ pub fn sync_clean(engine: &Engine, name: &str) -> Result<CleanSync> {
         return Ok(CleanSync::Conflicts(conflicts));
     }
     if paths.is_empty() {
+        engine.mark_synced(&ws)?;
         return Ok(CleanSync::Updated(Vec::new()));
     }
     let report = apply_sync(engine, &ws, before, &project, paths, plan)?;

@@ -40,13 +40,13 @@ Notation: `string`, `bool`, `int`, `array<T>`, `T|null`.
 - `new` → `{name: string, path: string, parent: string|null, owner: string|null, description: string|null}`
 - `promote`, `approve`, `demote`, `fail`, `release` → `{name: string, state: string|null, message: string}`
 - `reassign` → `{name: string, owner: string}`
-- `claim` → `{name: string, role: "worker"|"reviewer", path: string, brief: string|null, synced: array<string>, needs_sync: array<string>}`
+- `claim` → `{name: string, role: "worker"|"reviewer", path: string, brief: string|null, synced: array<string>, needs_sync: array<string>, leader: string|null, tags: array<string>}`
   (for a reviewer, `path` is the review copy; `synced`/`needs_sync` are the catch-up with the project for a worker)
-- `task <name>` → `{name, state: string|null, owner: string|null, reviewer: string|null, approvals: array<string>, reviews: int, brief: string|null, notes: array<object>, role: string|null}`
+- `task <name>` → `{name, state: string|null, owner: string|null, reviewer: string|null, approvals: array<string>, reviews: int, brief: string|null, notes: array<object>, role: string|null, leader: string|null, tags: array<string>}`
 - `task` (no name, with `--agent`) → `array<{name: string, state: string|null, role: string}>`
 - `wait` → `array<{name: string, state: string, summary: string|null, changed_files: int|null}>`
 - `path` → `{name: string, path: string}`
-- `status` → `array<{name, status: "merged"|"active"|"idle", changed_files: int|null, path, parent: string|null, created_at, owner: string|null, description: string|null, state: string|null, summary: string|null, state_at: string|null, approvals: array<string>, reviews: int}>`;
+- `status` → `array<{name, status: "merged"|"active"|"idle", changed_files: int|null, path, parent: string|null, created_at, owner: string|null, description: string|null, state: string|null, summary: string|null, state_at: string|null, approvals: array<string>, reviews: int, leader: string|null, tags: array<string>}>`;
   with `--full`, each row also has `brief: string|null` and `notes: array<object>`; every row has `behind: bool` (the project merged after the task was made and after its last sync)
 - `diff` → `array<{path: string, change: "added"|"modified"|"deleted"}>`
 - `exec` → `{exit_code: int, stdout: string, stderr: string, timed_out: bool, truncated: bool}`.
@@ -68,6 +68,8 @@ Notation: `string`, `bool`, `int`, `array<T>`, `T|null`.
 - `sync --all` → `{synced: array<{workspace, files: array<string>}>, needs_sync: array<{workspace, conflicts: array<string>}>, skipped: array<{workspace, reason}>}`
 - `drop` → `{name: string}`
 - `undo` → `{operation: string, details: string|null}`
+- `tag <name> --json` → `{name: string, tags: array<string>}`
+- `events --json` → JSON Lines, not one value: one `{seq: number, at: string (UTC), kind: string, workspace: string, by: string|null, text: string, leader: string|null, tags: array<string>}` per line. `seq` only grows. `--follow` keeps the stream open and prints new events as they happen.
 
 `checkout` and `touch` take no `--json`.
 
