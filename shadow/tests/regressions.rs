@@ -4007,13 +4007,106 @@ fn a_check_that_changes_its_workspace_merges_nothing() {
     let p = proj.path();
     let ws = new_ws(p, "x");
     fs::write(ws.join("x.txt"), "x\n").unwrap();
-    let cmd = format!("echo late> {}", ws.join("late.txt").display());
+    let cmd = format!("echo late>> {}", ws.join("late.txt").display());
     let out = shadow(p, &["merge", "x", "--check", &cmd])
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("changed during the check"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("changed during the check 3 times"), "{err}");
     assert!(!p.join("x.txt").exists());
+}
+
+#[test]
+fn a_project_edit_during_the_check_is_checked_again_and_kept() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("x.txt"), "x\n").unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let marker = scratch.path().join("ran");
+    let (m, a) = (marker.display(), p.join("a.txt").display().to_string());
+    let cmd = if cfg!(windows) {
+        format!("if not exist {m} (echo person> {a}& echo 1> {m})")
+    } else {
+        format!("test -e {m} || {{ echo person > {a}; touch {m}; }}")
+    };
+    let out = shadow(p, &["merge", "x", "--check", &cmd])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("checking again (2/3)"), "{err}");
+    assert_eq!(read(p.join("x.txt")), "x\n");
+    assert_eq!(read(p.join("a.txt")).trim(), "person");
+}
+
+#[test]
+fn a_project_that_keeps_changing_fails_the_check_after_three_attempts() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("x.txt"), "x\n").unwrap();
+    fs::write(new_ws(p, "y").join("y.txt"), "y\n").unwrap();
+    let cmd = format!("echo more>> {}", p.join("a.txt").display());
+    for names in [&["x"][..], &["x", "y"]] {
+        let out = shadow(p, &[&["merge"], names, &["--check", &cmd]].concat())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(err.contains("checking again (3/3)"), "{err}");
+        assert!(
+            err.contains("3 times; nothing was merged; run the merge again"),
+            "{err}"
+        );
+        assert!(!p.join("x.txt").exists() && !p.join("y.txt").exists());
+        assert!(!p.join(".shadow/merge-queue.json").exists());
+    }
+}
+
+#[test]
+fn a_failed_check_leaves_no_queue_before_the_first_merge_and_names_continue_after() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    fs::write(new_ws(p, "x").join("x.txt"), "x\n").unwrap();
+    fs::write(new_ws(p, "y").join("y.txt"), "y\n").unwrap();
+    let out = shadow(p, &["merge", "x", "y", "--check", "exit 2"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("run the merge again"));
+    // Passes for x, fails for y: something is merged, so the queue stays.
+    let exists = if cfg!(windows) {
+        "if exist y.txt exit 2"
+    } else {
+        "test ! -e y.txt"
+    };
+    let out = shadow(p, &["merge", "x", "y", "--check", exists])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("shadow merge --continue"), "{err}");
+    assert!(p.join("x.txt").exists() && !p.join("y.txt").exists());
+    assert!(p.join(".shadow/merge-queue.json").exists());
+}
+
+#[test]
+fn sync_conflicts_in_a_task_say_to_promote() {
+    let proj = project(&[("f.txt", "base\n")]);
+    let p = proj.path();
+    promoted_task(p, "t", "f.txt", "TASK\n");
+    assert!(
+        shadow(p, &["demote", "t", "-m", "again"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(p.join("f.txt"), "ROOT\n").unwrap();
+    let out = shadow(p, &["sync", "t"]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains('✓'));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--take edited|workspace|project`), then promote"),
+        "{err}"
+    );
 }
 
 #[test]

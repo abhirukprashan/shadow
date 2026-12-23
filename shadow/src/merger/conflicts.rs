@@ -642,13 +642,64 @@ fn merge_into_project(
     gate: &dyn Fn() -> Result<()>,
 ) -> Result<MergeReport> {
     crate::engine::workspace::check_not_copy(ws)?;
-    // Held until the merge is applied, so a checked merge reads the project it applies to.
+    // Held until the merge is applied, also across retries: it blocks other merges, never the person's edits.
     let _turn = (!dry_run).then(|| engine.merge_turn()).transpose()?;
     if !dry_run {
         gate().context("changed while waiting for another merge; run the merge again")?;
     }
-    merge_held(engine, ws, dry_run, check)
+    let mut ws = ws.clone();
+    let mut attempt = 1;
+    loop {
+        let result = merge_held(engine, &ws, dry_run, check);
+        let Some(stop) = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<CheckStopped>())
+            .filter(|stop| stop.changed)
+        else {
+            return result;
+        };
+        if attempt == CHECK_ATTEMPTS {
+            return Err(CheckStopped::stop(format!(
+                "{stop} {CHECK_ATTEMPTS} times; nothing was merged"
+            )));
+        }
+        attempt += 1;
+        eprintln!("{stop}; checking again ({attempt}/{CHECK_ATTEMPTS})");
+        gate().map_err(|e| CheckStopped::stop(format!("{e:#}")))?;
+        ws = engine.find(&ws.name)?;
+    }
 }
+
+const CHECK_ATTEMPTS: u32 = 3;
+
+/// A check that stopped a merge before anything was applied.
+#[derive(Debug)]
+pub struct CheckStopped {
+    message: String,
+    /// Something moved while it ran, so checking again may pass.
+    changed: bool,
+}
+
+impl CheckStopped {
+    pub fn stop(message: String) -> anyhow::Error {
+        let changed = false;
+        Self { message, changed }.into()
+    }
+
+    fn changed(message: String) -> anyhow::Error {
+        let changed = true;
+        Self { message, changed }.into()
+    }
+}
+
+impl std::fmt::Display for CheckStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CheckStopped {}
 
 /// `merge_into_project` for a caller that already holds the merge turn.
 fn merge_held(
@@ -1148,7 +1199,8 @@ fn finalize(
             &staging,
             &write_paths,
             &delete_paths,
-        )?;
+        )
+        .map_err(|e| CheckStopped::stop(format!("{e:#}")))?;
         if !result.passed {
             let _ = std::fs::remove_dir_all(&staging);
             return Ok(MergeReport {
@@ -1167,15 +1219,15 @@ fn finalize(
         for (s, was) in sources.iter().zip(&seen_ws) {
             if snapshot::compute(Path::new(&s.path))? != *was {
                 let _ = std::fs::remove_dir_all(&staging);
-                anyhow::bail!("'{}' changed during the check; run the merge again", s.name);
+                let message = format!("'{}' changed during the check", s.name);
+                return Err(CheckStopped::changed(message));
             }
         }
         // The database was let go during the check: other agents may have acted.
         if snapshot::compute(engine.root())? != seen || states()? != before {
             let _ = std::fs::remove_dir_all(&staging);
-            anyhow::bail!(
-                "the project or the workspace changed during the check; run the merge again"
-            );
+            let message = "project changed during the check".to_string();
+            return Err(CheckStopped::changed(message));
         }
         passed = Some(result);
     }

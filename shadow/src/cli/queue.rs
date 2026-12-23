@@ -268,12 +268,24 @@ pub(super) fn run_queue(
     );
     // A stopped queue keeps only what can still merge, so that --continue does not trip over the rest.
     queue.remaining.retain(|name| engine.find(name).is_ok());
-    if queue.remaining.is_empty() {
+    // A check that stopped the queue before its first merge leaves nothing to continue.
+    let rerun =
+        queue.merged.is_empty() && matches!(&outcome, Err(e) if e.is::<conflicts::CheckStopped>());
+    if queue.remaining.is_empty() || rerun {
         let _ = std::fs::remove_file(queue_path(engine));
     } else {
         save_queue(engine, &queue)?;
     }
-    outcome?;
+    if let Err(e) = outcome {
+        let text = format!("{e:#}");
+        if rerun {
+            anyhow::bail!("{text}; run the merge again");
+        }
+        if queue.remaining.is_empty() || text.contains("merge --continue") {
+            return Err(e);
+        }
+        anyhow::bail!("{text}; run `shadow merge --continue` (or `--abort`)");
+    }
 
     let conflict = stop
         .as_ref()
@@ -375,7 +387,8 @@ pub(super) fn drive_queue(
             engine.log_event("check_failed", &ws, None, &text);
             if !matches!(ws.state, Some(TaskState::Review | TaskState::Approved)) {
                 print_check_output(result);
-                anyhow::bail!("'{name}': {note}; nothing was merged");
+                let message = format!("'{name}': {note}; nothing was merged");
+                return Err(conflicts::CheckStopped::stop(message));
             }
             engine.send_back(&ws, None, &note, "sent_back")?;
             run.sent_back.push(SentBack {

@@ -1789,7 +1789,8 @@ fn cmd_merge(
             });
             conflicts::promote_checked(engine, &workspaces[0], dry_run, check.as_ref(), &|| {
                 check_merge_names(engine, workspaces, force, agent, chief)
-            })?
+            })
+            .map_err(|e| again(e, "merge"))?
         }
         (2, Some(out)) => {
             warn_if_large(engine);
@@ -1954,7 +1955,8 @@ fn cmd_sync(
         return cmd_sync_all(engine, json, agent, chief);
     }
     let name = name.context("sync needs a workspace name, or --all")?;
-    check_lead_or_owner(&engine.find(name)?, agent, chief)?;
+    let ws = engine.find(name)?;
+    check_lead_or_owner(&ws, agent, chief)?;
     if clean_only {
         return cmd_sync_clean(engine, name, json);
     }
@@ -1964,7 +1966,10 @@ fn cmd_sync(
     } else {
         println!(
             "{} synced {} file(s) from the project, {} conflict(s)",
-            "✓".green(),
+            match report.conflicts.is_empty() {
+                true => "✓".green(),
+                false => "!".yellow(),
+            },
             report.updated.len(),
             report.conflicts.len()
         );
@@ -1978,10 +1983,24 @@ fn cmd_sync(
     if json {
         std::process::exit(1);
     }
+    let next = match ws.state {
+        Some(_) => format!(
+            "resolve them (`shadow resolve {name} <file> --take edited|workspace|project`), then promote"
+        ),
+        None => "resolve them, then merge".to_string(),
+    };
     anyhow::bail!(
-        "sync left {} conflicted file(s); resolve them, then merge",
+        "sync left {} conflicted file(s); {next}",
         report.conflicts.len()
     )
+}
+
+/// Name the command to repeat after a check stopped a merge or a revert.
+fn again(e: anyhow::Error, what: &str) -> anyhow::Error {
+    match e.is::<conflicts::CheckStopped>() {
+        true => anyhow::anyhow!("{e:#}; run the {what} again"),
+        false => e,
+    }
 }
 
 /// The arguments of `revert`.
@@ -2000,9 +2019,13 @@ fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<()> {
         timeout: args.timeout.unwrap_or(Duration::from_secs(600)),
     });
     let report = match (args.op, args.sync, args.name) {
-        (Some(op), _, _) => conflicts::revert_op(engine, op, check.as_ref())?,
+        (Some(op), _, _) => {
+            conflicts::revert_op(engine, op, check.as_ref()).map_err(|e| again(e, "revert"))?
+        }
         (None, true, Some(name)) => conflicts::revert_sync(engine, name)?,
-        (None, false, Some(name)) => conflicts::revert(engine, name, check.as_ref())?,
+        (None, false, Some(name)) => {
+            conflicts::revert(engine, name, check.as_ref()).map_err(|e| again(e, "revert"))?
+        }
         (None, _, None) => anyhow::bail!("name a workspace, or give --op <id>"),
     };
     if let Some(copy) = report

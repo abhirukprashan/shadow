@@ -204,6 +204,25 @@ fn done(r: Run) -> Reply {
     Ok((cap(r.text, false), !r.ok))
 }
 
+/// `sync`, naming the next step when it leaves conflicts (the CLI says it only without `--json`).
+fn synced(w: &Who, ws: &str) -> Reply {
+    let mut r = w.run(&with(w.args("sync"), ws));
+    let left = parsed(&r)["conflicts"]
+        .as_array()
+        .is_some_and(|c| !c.is_empty());
+    if left {
+        let task = parsed(&w.run(&with(w.args("task"), ws)));
+        r.text += match (w.role, task["state"].is_null()) {
+            (Role::Worker, _) => "\nremove the conflict markers in those files, then promote",
+            (_, true) => "\nresolve them (resolve tool), then merge",
+            (_, false) => {
+                "\nresolve them (resolve tool, take edited|workspace|project), then promote"
+            }
+        };
+    }
+    done(r)
+}
+
 fn opt<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
     a.get(k)?.as_str().filter(|s| !s.is_empty())
 }
@@ -659,7 +678,11 @@ impl Session {
                 if let Some(c) = opt(a, "check") {
                     v.push(format!("--check={c}"));
                 }
-                done(w.run(&pos(v, lists(a, "workspaces")?)))
+                let mut r = w.run(&pos(v, lists(a, "workspaces")?));
+                if !r.ok && r.text.contains("merge --continue") {
+                    r.text += "\n(here: merge with continue=true or abort=true)";
+                }
+                done(r)
             }
             "conflicts" => {
                 let mut v = w.args("conflicts");
@@ -676,7 +699,7 @@ impl Session {
                 v.push(need(a, "path")?.into());
                 done(w.run(&v))
             }
-            "sync" => done(w.run(&with(w.args("sync"), arg(a, "workspace")?))),
+            "sync" => synced(w, arg(a, "workspace")?),
             "sync_all" => {
                 let mut v = w.args("sync");
                 v.push("--all".into());
@@ -752,7 +775,7 @@ impl Session {
                 self.who
                     .run(&with(self.who.args("restore"), arg(a, "checkpoint")?)),
             ),
-            "sync" => done(self.who.run(&with(self.who.args("sync"), &self.cur()?))),
+            "sync" => synced(&self.who, &self.cur()?),
             "promote" => {
                 let r = message(
                     &self.who,
