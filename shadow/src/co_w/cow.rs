@@ -8,7 +8,8 @@ use crate::engine::snapshot::{self, Manifest};
 use crate::utils::fs::canonicalize;
 use anyhow::Result;
 use rayon::prelude::*;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 /// Internal directories that must never be copied into a workspace. This
@@ -23,24 +24,70 @@ pub const RESERVED_DIRS: &[&str] = &[
     ".shadow-artifacts",
     ".shadow-baseline",
     ".shadow-checkpoints",
+    ".shadow-sync-sides",
     ".git",
     "node_modules",
 ];
 
 /// Engine-internal files that live alongside workspace contents and are never
 /// treated as tracked content.
-pub const RESERVED_FILES: &[&str] = &[".shadow-lock", ".shadow-baseline.json"];
+pub const RESERVED_FILES: &[&str] = &[
+    ".shadow-lock",
+    ".shadow-baseline.json",
+    ".shadow-sync-conflicts.json",
+];
 
 /// Whether any component of `rel` names an engine-internal directory or file.
 ///
 pub fn is_reserved(rel: &Path) -> bool {
     rel.components().any(|c| {
         let name = c.as_os_str();
-        RESERVED_DIRS
+        is_temp_leftover(&name.to_string_lossy())
+            || RESERVED_DIRS.iter().chain(RESERVED_FILES).any(|r| {
+                name == *r
+                    || cfg!(windows)
+                        && (name.eq_ignore_ascii_case(r) || short_alias(&name.to_string_lossy(), r))
+            })
+    })
+}
+
+/// Whether `name` is a `write_atomic` temp file of an engine-internal name.
+pub fn is_temp_leftover(name: &str) -> bool {
+    name.ends_with(".tmp")
+        && RESERVED_DIRS
             .iter()
             .chain(RESERVED_FILES)
-            .any(|r| name == *r || cfg!(windows) && name.eq_ignore_ascii_case(r))
-    })
+            .chain(&["events.seq", "merge-queue.json"])
+            .any(|r| name.starts_with(&format!("{r}.")))
+}
+
+/// Whether `name` can be the Windows 8.3 short name of `long` (`SHADOW~2` for
+/// `.shadow`): writing through it on NTFS would reach `long` itself.
+pub fn short_alias(name: &str, long: &str) -> bool {
+    let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let Some((stem, digits)) = base.rsplit_once('~') else {
+        return false;
+    };
+    if base.len() > 8
+        || ext.len() > 3
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let stem = stem.to_ascii_uppercase();
+    // Windows drops dots and spaces, then takes the first letters, or with many
+    // similar names two letters and four hex digits.
+    let plain: String = long
+        .chars()
+        .filter(|c| !matches!(c, '.' | ' '))
+        .collect::<String>()
+        .to_ascii_uppercase();
+    !stem.is_empty()
+        && (plain.starts_with(&stem)
+            || stem.len() == 6
+                && plain.starts_with(&stem[..2])
+                && stem[2..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Folders that tools fill with caches and build output.
@@ -72,25 +119,115 @@ fn is_generated(dir: &Path) -> bool {
                 .any(|f| dir.with_file_name(f).exists())
 }
 
-/// Whether `rel` lies in a folder below `root` that [`walk`] leaves out.
-pub fn in_generated(root: &Path, rel: &str) -> bool {
-    Path::new(rel)
+/// Rules from `<root>/.shadowignore`: one per line, no `!` negation and no `**`.
+pub fn ignore_rules(root: &Path) -> Vec<String> {
+    // One stray byte or an editor's BOM must not switch off every rule.
+    let bytes = std::fs::read(root.join(".shadowignore")).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    text.trim_start_matches('\u{FEFF}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect()
+}
+
+/// Whether the `/`-separated `rel`, or a folder above it, matches a rule. A rule
+/// without a `/` matches a name at any depth, one with a `/` matches from the
+/// root, and a trailing `/` matches folders only.
+pub fn ignored(rules: &[String], rel: &str, is_dir: bool) -> bool {
+    // Workspaces need the rules too, so the file itself is always tracked.
+    if rel == ".shadowignore" {
+        return false;
+    }
+    let names: Vec<&str> = rel.split('/').filter(|n| !n.is_empty()).collect();
+    rules.iter().any(|rule| {
+        let (raw, folders_only) = match rule.strip_suffix('/') {
+            Some(raw) => (raw, true),
+            None => (rule.as_str(), false),
+        };
+        let pat = raw.trim_start_matches('/');
+        let anchored = raw.contains('/');
+        (1..=names.len()).any(|n| {
+            let folder = n < names.len() || is_dir;
+            let target = if anchored {
+                names[..n].join("/")
+            } else {
+                names[n - 1].to_string()
+            };
+            (folder || !folders_only) && glob(pat, &target)
+        })
+    })
+}
+
+/// `*` matches a run of characters but not `/`, `?` matches one character.
+/// Case is ignored on Windows, as its file names do.
+fn glob(pat: &str, text: &str) -> bool {
+    let (ps, ts): (Vec<&str>, Vec<&str>) = (pat.split('/').collect(), text.split('/').collect());
+    ps.len() == ts.len() && ps.iter().zip(&ts).all(|(p, t)| glob_name(p, t))
+}
+
+/// Glob within one name, by backtracking to the last `*` only: no blow-up.
+fn glob_name(pat: &str, text: &str) -> bool {
+    let fold = |s: &str| -> Vec<char> {
+        match cfg!(windows) {
+            true => s.chars().map(|c| c.to_ascii_lowercase()).collect(),
+            false => s.chars().collect(),
+        }
+    };
+    let (p, t) = (fold(pat), fold(text));
+    let (mut i, mut j, mut star, mut mark) = (0, 0, None, 0);
+    while j < t.len() {
+        if i < p.len() && (p[i] == '?' || p[i] == t[j]) && p[i] != '*' {
+            (i, j) = (i + 1, j + 1);
+        } else if i < p.len() && p[i] == '*' {
+            (star, mark, i) = (Some(i), j, i + 1);
+        } else if let Some(s) = star {
+            mark += 1;
+            (i, j) = (s + 1, mark);
+        } else {
+            return false;
+        }
+    }
+    p[i..].iter().all(|&c| c == '*')
+}
+
+/// Whether `rel` lies in a folder below `root` that [`walk`] leaves out, or is
+/// named by `<root>/.shadowignore`.
+pub fn in_generated(
+    root: &Path,
+    rules: &[String],
+    rel: &str,
+    seen: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    if ignored(rules, rel, false) {
+        return true;
+    }
+    snapshot::rel_path(rel)
         .ancestors()
         .skip(1)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .any(|dir| is_generated(&root.join(dir)))
+        .any(|dir| {
+            *seen
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| is_generated(&root.join(dir)))
+        })
 }
 
 /// Walk everything below `root` that belongs to the project, directories before
 /// their contents. Single source of truth for what the engine copies and tracks.
 pub fn walk(root: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> + '_ {
+    let rules = ignore_rules(root);
     WalkDir::new(root)
         .min_depth(1)
         .follow_links(false)
         .into_iter()
         .filter_entry(move |e| {
-            !is_reserved(e.path().strip_prefix(root).unwrap_or(e.path()))
-                && !(e.file_type().is_dir() && is_generated(e.path()))
+            let rel = e.path().strip_prefix(root).unwrap_or(e.path());
+            let is_dir = e.file_type().is_dir();
+            !is_reserved(rel)
+                && !(is_dir && is_generated(e.path()))
+                && !ignored(&rules, &snapshot::rel_name(rel).unwrap_or_default(), is_dir)
         })
 }
 
@@ -132,7 +269,7 @@ pub fn materialize(src: &Path, base: &Path, ws: &Path) -> Result<Manifest> {
     let entries = files
         .par_iter()
         .map(|rel| {
-            let name = rel.to_string_lossy().replace('\\', "/");
+            let name = snapshot::rel_name(rel)?;
             let found =
                 snapshot::copy_entry(&src.join(rel), &name, &base.join(rel), &ws.join(rel))?;
             Ok(found.map(|e| (name, e)))
@@ -235,7 +372,8 @@ mod tests {
         std::fs::set_permissions(&ro, perm).unwrap();
 
         let (base, ws) = (dir.path().join("base"), dir.path().join("ws"));
-        let manifest = materialize(&src, &base, &ws).unwrap();
+        let mut manifest = materialize(&src, &base, &ws).unwrap();
+        manifest.values_mut().for_each(|e| e.mtime = None);
         assert_eq!(manifest.len(), 3);
         assert_eq!(manifest, snapshot::compute(&base).unwrap());
         assert_eq!(manifest, snapshot::compute(&ws).unwrap());
@@ -266,5 +404,57 @@ mod tests {
         let (bytes, files) = tree_stats(&src).unwrap();
         assert_eq!(files, 2);
         assert_eq!(bytes, 8);
+    }
+}
+
+#[cfg(test)]
+mod ignore_tests {
+    use super::*;
+
+    #[test]
+    fn rules_match_names_paths_and_folders() {
+        let rules: Vec<String> = ["data/", "*.log", "sub/keep.txt", "/top.txt"]
+            .map(String::from)
+            .to_vec();
+        assert!(ignored(&rules, "data", true));
+        assert!(ignored(&rules, "data/x.txt", false));
+        assert!(!ignored(&rules, "data", false));
+        assert!(!ignored(&rules, "datafile", false));
+        assert!(ignored(&rules, "x.log", false));
+        assert!(ignored(&rules, "a/b.log", false));
+        assert!(ignored(&rules, "sub/keep.txt", false));
+        assert!(!ignored(&rules, "sub/other.txt", false));
+        assert!(!ignored(&rules, "a/sub/keep.txt", false));
+        assert!(ignored(&rules, "top.txt", false));
+        assert!(!ignored(&rules, "a/top.txt", false));
+        assert!(!ignored(&[".shadowignore".into()], ".shadowignore", false));
+    }
+
+    #[test]
+    fn glob_does_not_blow_up() {
+        let name = "a".repeat(60);
+        let start = std::time::Instant::now();
+        assert!(!glob(&format!("{}b", "a*".repeat(14)), &name));
+        assert!(glob("a*a*a*", &name));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn rules_survive_a_bom_and_a_stray_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".shadowignore"),
+            b"\xEF\xBB\xBFsecret.txt\r\n# caf\xE9\r\ndata/\r\n",
+        )
+        .unwrap();
+        assert_eq!(ignore_rules(dir.path()), ["secret.txt", "data/"]);
+    }
+
+    #[test]
+    fn glob_wildcards() {
+        assert!(glob("a?c*", "abcdef"));
+        assert!(glob("*", "name"));
+        assert!(!glob("*", "a/b"));
+        assert!(!glob("a?", "a"));
     }
 }

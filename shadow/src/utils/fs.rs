@@ -28,7 +28,7 @@ pub fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
         hasher.update(&buf[..n]);
         size += n as u64;
     }
-    Ok((hex::encode(hasher.finalize()), size))
+    Ok((format!("{:x}", hasher.finalize()), size))
 }
 
 /// Like [`Path::canonicalize`], but on Windows without the `\\?\` prefix, which

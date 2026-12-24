@@ -2,9 +2,19 @@
 // Copyright (c) 2026 Abhiruk Perera
 
 use clap::Parser;
-use shadow::cli::app::App;
+use shadow::cli::app::{App, Commands};
 
 fn main() {
+    // Building the clap parser needs more than Windows' 1 MiB main stack in debug builds.
+    let main = std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(real_main);
+    if !matches!(main.map(|t| t.join()), Ok(Ok(()))) {
+        std::process::exit(101);
+    }
+}
+
+fn real_main() {
     // Older Windows consoles print colour codes as text unless asked not to.
     #[cfg(windows)]
     let _ = colored::control::set_virtual_terminal(true);
@@ -15,6 +25,39 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    let app = App::parse();
-    shadow::cli::commands::handle_command(app.command)
+    // clap's own exit code for errors is 2; shadow uses 1 for every failure.
+    let app = App::try_parse().unwrap_or_else(|e| {
+        let code = if e.use_stderr() { 1 } else { 0 };
+        if e.use_stderr() && std::env::args().any(|a| a == "--json") {
+            let line = e.to_string();
+            let line = line
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("error: ");
+            println!("{}", serde_json::json!({"error": line, "code": code}));
+        } else {
+            let _ = e.print();
+        }
+        std::process::exit(code);
+    });
+    // The server never opens the project: each tool call runs the CLI itself.
+    if let Commands::Mcp {
+        lead,
+        worker,
+        reviewer,
+        tags,
+    } = app.command
+    {
+        return shadow::mcp::serve(lead, worker, reviewer, tags, app.agent, app.chief);
+    }
+    let json = app.command.json();
+    let result = shadow::cli::commands::handle_command(app.command, app.agent, app.chief);
+    if let (true, Err(e)) = (json, &result) {
+        println!(
+            "{}",
+            serde_json::json!({"error": format!("{e:#}"), "code": 1})
+        );
+    }
+    result
 }

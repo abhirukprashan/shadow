@@ -63,6 +63,63 @@ pub fn ignore_ctrl_c() {
     }
 }
 
+/// Whether process `pid` still runs; a child stops with the process that started it.
+pub fn alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: the handle is only read here, then closed.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code = 0;
+            let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
+            CloseHandle(h);
+            running
+        }
+    }
+    #[cfg(unix)]
+    {
+        use nix::{sys::signal::kill, unistd::Pid};
+        // Pid 0 would mean our own group, so it is never alive here.
+        pid != 0 && kill(Pid::from_raw(pid as i32), None).is_ok()
+    }
+}
+
+/// Stops process `pid`, and what it started: on Windows always, on unix with `group`.
+pub fn kill_tree(pid: u32, group: bool) {
+    #[cfg(windows)]
+    {
+        let _ = group;
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        use nix::{
+            sys::signal::{Signal, kill, killpg},
+            unistd::Pid,
+        };
+        // Pid 0 would signal our own group.
+        if pid != 0 {
+            let pid = Pid::from_raw(pid as i32);
+            let _ = if group {
+                killpg(pid, Signal::SIGKILL)
+            } else {
+                kill(pid, Signal::SIGKILL)
+            };
+        }
+    }
+}
+
 pub fn checkout_command(shell: &str, dir: &Path) -> Command {
     let mut command = Command::new(shell);
     command.current_dir(dir);

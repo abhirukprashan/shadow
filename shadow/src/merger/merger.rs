@@ -9,23 +9,28 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::co_w::cow::is_reserved;
+use crate::co_w::cow::{is_reserved, short_alias};
 use crate::co_w::fs_utils::retry_busy;
+use crate::engine::snapshot::{self, rel_path};
 
 /// Manifest keys come from a plain JSON file on disk, so treat them as
 /// hostile until they pass this check.
 pub fn sanitize_rel(rel: &str) -> Result<()> {
     use std::path::Component;
 
+    // A hand-made key could hide '/', '..' or NUL in the stand-ins for raw bytes.
+    if cfg!(unix) && snapshot::rel_name(&rel_path(rel)).ok().as_deref() != Some(rel) {
+        anyhow::bail!("refusing unsafe path '{rel}'");
+    }
     let mut normals = 0usize;
     for comp in Path::new(rel).components() {
         match comp {
-            // Other spellings of a name on Windows, e.g. of `.git`.
+            // Other spellings of a name on Windows: `SHADOW~2` can be `.shadow`.
             Component::Normal(name)
                 if cfg!(windows)
                     && (name.to_string_lossy().contains(':')
                         || name.to_string_lossy().ends_with(['.', ' '])
-                        || name.eq_ignore_ascii_case("git~1")) =>
+                        || short_alias(&name.to_string_lossy(), ".git")) =>
             {
                 anyhow::bail!("refusing unsafe path '{rel}'")
             }
@@ -45,14 +50,32 @@ pub fn sanitize_rel(rel: &str) -> Result<()> {
     Ok(())
 }
 
+/// Refuse staged links that would lead out of `root` once written there.
+pub fn check_links(staging: &Path, root: &Path, writes: &[String]) -> Result<()> {
+    for rel in writes {
+        let staged = staging.join(rel_path(rel));
+        if staged.symlink_metadata().is_ok_and(|md| md.is_symlink()) {
+            let target = fs::read_link(&staged)?;
+            if !snapshot::link_stays_inside(root, &rel_path(rel), &target) {
+                anyhow::bail!(
+                    "'{rel}' is a link that would lead out of {} through a link there; nothing was changed",
+                    root.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The first parent of `rel` below `root` that exists but is no real directory.
 /// Going through a symlink could touch files outside the project.
-fn blocking_parent<'a>(root: &Path, rel: &'a str) -> Option<&'a Path> {
-    Path::new(rel)
-        .ancestors()
+fn blocking_parent(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel_path(rel);
+    rel.ancestors()
         .skip(1)
         .filter(|a| !a.as_os_str().is_empty())
         .find(|a| root.join(a).symlink_metadata().is_ok_and(|md| !md.is_dir()))
+        .map(Path::to_path_buf)
 }
 
 /// On Windows, the name under which the file `rel` is really stored below
@@ -88,7 +111,7 @@ pub fn occupied(root: &Path, rel: &str) -> bool {
     blocking_parent(root, rel).is_none()
         && other_spelling(root, rel).is_none()
         && root
-            .join(rel)
+            .join(rel_path(rel))
             .symlink_metadata()
             .is_ok_and(|md| !md.is_dir())
 }
@@ -97,12 +120,12 @@ pub fn occupied(root: &Path, rel: &str) -> bool {
 pub fn check(root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
     for rel in writes.iter().chain(deletes) {
         sanitize_rel(rel)?;
-        check_not_in_use(&root.join(rel))?;
+        check_not_in_use(&root.join(rel_path(rel)))?;
     }
-    let deleted: BTreeSet<&Path> = deletes.iter().map(Path::new).collect();
+    let deleted: BTreeSet<PathBuf> = deletes.iter().map(|rel| rel_path(rel)).collect();
     for rel in writes {
         if let Some(parent) = blocking_parent(root, rel)
-            && !deleted.contains(parent)
+            && !deleted.contains(&parent)
         {
             anyhow::bail!(
                 "cannot write '{rel}': '{}' is not a directory in {}",
@@ -119,7 +142,7 @@ pub fn check(root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
                 other.display()
             );
         }
-        let target = root.join(rel);
+        let target = root.join(rel_path(rel));
         if !target.symlink_metadata().is_ok_and(|md| md.is_dir()) {
             continue;
         }
@@ -137,18 +160,58 @@ pub fn check(root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Set a file's modified time to now, also when it is read-only.
+fn touch_now(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        fs::File::options()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let file = fs::File::open(path)?;
+    file.set_modified(std::time::SystemTime::now())?;
+    Ok(())
+}
+
+/// Refuse files another program has open for writing: a rename would leave it writing into the old copy.
+#[cfg(windows)]
+pub fn check_not_open(root: &Path, writes: &[String]) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    for rel in writes {
+        let target = root.join(rel_path(rel));
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&target);
+        if open.is_err_and(|e| e.raw_os_error() == Some(32)) {
+            anyhow::bail!(
+                "'{rel}' is open for writing in another program; nothing was changed, try again"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn check_not_open(_: &Path, _: &[String]) -> Result<()> {
+    Ok(())
+}
+
 /// Delete `deletes` from `root`, then move `writes` from `staging` into it, one
 /// atomic rename per file. `staging` must be on the same filesystem.
 pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
     check(root, writes, deletes)?;
     for rel in deletes {
         if occupied(root, rel) {
-            retry_busy(|| fs::remove_file(root.join(rel)))
+            retry_busy(|| fs::remove_file(root.join(rel_path(rel))))
                 .with_context(|| format!("deleting '{rel}'"))?;
         }
     }
     for rel in writes {
-        let target = root.join(rel);
+        let target = root.join(rel_path(rel));
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -168,8 +231,21 @@ pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String])
             permissions.set_readonly(false);
             fs::set_permissions(&target, permissions)?;
         }
-        retry_busy(|| fs::rename(staging.join(rel), &target))
+        // A copy keeps its old time, and build tools would then miss the change.
+        let staged = staging.join(rel_path(rel));
+        // Not through a link: that would touch, or fail on, whatever it points to.
+        if staged.symlink_metadata().is_ok_and(|md| md.is_file()) {
+            touch_now(&staged).with_context(|| format!("timing '{rel}'"))?;
+        }
+        retry_busy(|| fs::rename(&staged, &target))
             .with_context(|| format!("moving '{rel}' into place"))?;
+    }
+    for rel in writes {
+        let target = root.join(rel_path(rel));
+        anyhow::ensure!(
+            target.symlink_metadata().is_ok(),
+            "'{rel}' is missing after the merge"
+        );
     }
     Ok(())
 }
@@ -177,6 +253,32 @@ pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_names_of_reserved_names_are_recognised() {
+        use crate::co_w::cow::short_alias;
+        for name in [
+            "SHADOW~1",
+            "shadow~2",
+            "SHADOW~1.JSO",
+            "SH1A2B~1",
+            "SHADO~12",
+        ] {
+            assert!(short_alias(name, ".shadow-workspaces"), "{name}");
+        }
+        assert!(short_alias("GIT~2", ".git") && short_alias("GI0F3A~1", ".git"));
+        for name in [
+            "a~1.txt",
+            "SHADOWS~1",
+            "SHADOW~",
+            "SHADOW~1x",
+            "SHADOW",
+            "shadow~draft",
+        ] {
+            assert!(!short_alias(name, ".shadow-workspaces"), "{name}");
+        }
+        assert!(!short_alias("a~1.txt", ".git") && !short_alias("SHADOW~1", ".git"));
+    }
 
     #[test]
     #[cfg(windows)]

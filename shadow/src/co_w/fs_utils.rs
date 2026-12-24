@@ -27,9 +27,9 @@ ioctl_write_int!(ficlone, 0x94, 9);
 /// Sharing file contents is only implemented on Linux, so elsewhere every workspace is a full copy.
 pub fn is_problematic_fs(fs: &str) -> bool {
     !cfg!(target_os = "linux")
-        || matches!(
+        || !matches!(
             fs.to_ascii_lowercase().as_str(),
-            "ext4" | "ext3" | "ext2" | "ntfs" | "fat" | "fat32" | "vfat" | "exfat" | "tmpfs"
+            "btrfs" | "xfs" | "bcachefs" | "ocfs2"
         )
 }
 
@@ -77,7 +77,8 @@ pub fn copy_file(src: &Path, dst: &Path) -> Result<()> {
 /// Retry `f` for a moment while Windows reports a file as in use: antivirus and
 /// indexing open new files briefly.
 pub fn retry_busy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    for _ in 0..20 {
+    // Up to 3 s: a program that has a folder open may need that long to let go.
+    for _ in 0..60 {
         match f() {
             // ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION
             Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32)) => {
@@ -87,6 +88,19 @@ pub fn retry_busy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Resu
         }
     }
     f()
+}
+
+/// Write `bytes` to `path` through a temp file, so a kill never leaves a half-written file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    retry_busy(|| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Create a symlink. Links are only tracked on Unix, so elsewhere this is a no-op.
@@ -122,10 +136,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn write_atomic_replaces_the_file_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        write_atomic(&path, b"one").unwrap();
+        write_atomic(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn classifies_filesystems() {
         assert!(is_problematic_fs("ext4"));
         assert!(is_problematic_fs("NTFS"));
-        assert_eq!(is_problematic_fs("ReFS"), !cfg!(target_os = "linux"));
+        assert!(is_problematic_fs("ReFS"));
+        assert!(is_problematic_fs("overlay"));
+        assert!(is_problematic_fs("nfs"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_copy_on_write_filesystems_share_contents() {
+        for fs in ["btrfs", "XFS", "bcachefs", "ocfs2"] {
+            assert!(!is_problematic_fs(fs), "{fs}");
+        }
     }
 
     #[test]

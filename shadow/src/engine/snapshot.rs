@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
 use std::io::{ErrorKind, Read, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::co_w::cow;
 use crate::co_w::fs_utils;
@@ -42,6 +42,9 @@ pub struct FileEntry {
     /// Missing in baselines written by older versions.
     #[serde(default)]
     pub kind: Kind,
+    /// Modified time (ns) of the workspace copy when the baseline was made; lets `status` skip hashing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime: Option<u64>,
 }
 
 /// A tracked path's content, as used while merging.
@@ -61,7 +64,7 @@ impl PartialEq for Blob {
 }
 
 pub fn sha256(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 #[cfg(unix)]
@@ -74,23 +77,54 @@ fn mode_of(_: &Metadata) -> u32 {
     0o644
 }
 
-/// Whether the link at `rel` points inside the project.
+/// Whether the link at `rel` below `root` pointing at `target` stays inside `root`.
 ///
 /// Links leading out are never tracked: promoting one could expose or overwrite
-/// files elsewhere. `..` is only allowed up front, because after a directory
-/// that is itself a link it could climb further than it appears to.
-fn link_stays_inside(rel: &Path, target: &Path) -> bool {
-    let mut ups = 0;
-    let mut descended = false;
-    for c in target.components() {
+/// files elsewhere. A folder on the way that is itself a link could lead
+/// elsewhere, so none but the last component may be one.
+pub fn link_stays_inside(root: &Path, rel: &Path, target: &Path) -> bool {
+    stays_inside(root, rel, target, 8)
+}
+
+fn stays_inside(root: &Path, rel: &Path, target: &Path, depth: u32) -> bool {
+    // `a/` and `a/.` go through `a`, though components() drops the end.
+    let raw = target.as_os_str().as_encoded_bytes();
+    let through = raw.ends_with(b"/") || raw.ends_with(b"/.");
+    let mut cur = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut parts = target.components().peekable();
+    while let Some(c) = parts.next() {
         match c {
             Component::CurDir => {}
-            Component::ParentDir if !descended => ups += 1,
-            Component::Normal(_) => descended = true,
+            Component::ParentDir => {
+                if !cur.pop() {
+                    return false;
+                }
+            }
+            Component::Normal(n) => {
+                cur.push(n);
+                let here = root.join(&cur);
+                if here.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                    if depth == 0 || parts.peek().is_some() || through {
+                        return false;
+                    }
+                    // A link to a link: that one must stay inside too.
+                    match fs::read_link(&here) {
+                        Ok(next) if stays_inside(root, &cur, &next, depth - 1) => {}
+                        _ => return false,
+                    }
+                }
+            }
             _ => return false,
         }
     }
-    ups < rel.components().count()
+    true
+}
+
+/// The tree that `rel` is in, where `path` is `rel` below it.
+fn tree_of<'a>(path: &'a Path, rel: &Path) -> &'a Path {
+    path.ancestors()
+        .nth(rel.components().count())
+        .unwrap_or(path)
 }
 
 /// The metadata and kind of `path`, or `None` when it is absent or untracked
@@ -109,7 +143,10 @@ fn inspect(path: &Path, rel: &Path) -> Result<Option<(Metadata, Kind)>> {
         } else {
             Kind::File
         }
-    } else if cfg!(unix) && md.is_symlink() && link_stays_inside(rel, &fs::read_link(path)?) {
+    } else if cfg!(unix)
+        && md.is_symlink()
+        && link_stays_inside(tree_of(path, rel), rel, &fs::read_link(path)?)
+    {
         Kind::Symlink
     } else {
         return Ok(None);
@@ -123,7 +160,7 @@ fn link_bytes(path: &Path) -> Result<Vec<u8>> {
 
 /// Describe the file or link at `path`, which is `rel` within its tree.
 pub fn entry(path: &Path, rel: &str) -> Result<Option<FileEntry>> {
-    let Some((_, kind)) = inspect(path, Path::new(rel))? else {
+    let Some((_, kind)) = inspect(path, &rel_path(rel))? else {
         return Ok(None);
     };
     let (hash, size) = if kind == Kind::Symlink {
@@ -132,12 +169,18 @@ pub fn entry(path: &Path, rel: &str) -> Result<Option<FileEntry>> {
     } else {
         hash_file(path).with_context(|| format!("reading {}", path.display()))?
     };
-    Ok(Some(FileEntry { size, hash, kind }))
+    Ok(Some(FileEntry {
+        size,
+        hash,
+        kind,
+        mtime: None,
+    }))
 }
 
 /// Permission bits of the tracked file at `rel` below `dir`. Links have none of their own.
 pub fn mode(dir: &Path, rel: &str) -> Result<Option<u32>> {
-    Ok(inspect(&dir.join(rel), Path::new(rel))?
+    let rel = rel_path(rel);
+    Ok(inspect(&dir.join(&rel), &rel)?
         .filter(|(_, kind)| *kind != Kind::Symlink)
         .map(|(md, _)| mode_of(&md)))
 }
@@ -145,7 +188,7 @@ pub fn mode(dir: &Path, rel: &str) -> Result<Option<u32>> {
 /// Copy the file or link at `src` to `base` and `ws`, reading it only once,
 /// and describe the copy. Links out of the project are copied but not described.
 pub fn copy_entry(src: &Path, rel: &str, base: &Path, ws: &Path) -> Result<Option<FileEntry>> {
-    let tracked = inspect(src, Path::new(rel))?;
+    let tracked = inspect(src, &rel_path(rel))?;
     let Some((md, kind)) = tracked.filter(|(_, kind)| *kind != Kind::Symlink) else {
         cow::clone_entry(src, base)?;
         cow::clone_entry(src, ws)?;
@@ -173,16 +216,23 @@ pub fn copy_entry(src: &Path, rel: &str, base: &Path, ws: &Path) -> Result<Optio
         for file in [&a, &b] {
             file.set_permissions(md.permissions())?;
         }
-        (hex::encode(hasher.finalize()), size)
+        (format!("{:x}", hasher.finalize()), size)
     };
-    Ok(Some(FileEntry { size, hash, kind }))
+    let mtime = fs::metadata(ws).ok().and_then(mtime_ns);
+    Ok(Some(FileEntry {
+        size,
+        hash,
+        kind,
+        mtime,
+    }))
 }
 
 impl Blob {
     /// Read `rel` below `dir` without ever following a link at `rel`.
     pub fn read(dir: &Path, rel: &str) -> Result<Option<Self>> {
-        let path = dir.join(rel);
-        let Some((md, kind)) = inspect(&path, Path::new(rel))? else {
+        let rel = rel_path(rel);
+        let path = dir.join(&rel);
+        let Some((md, kind)) = inspect(&path, &rel)? else {
             return Ok(None);
         };
         let bytes = if kind == Kind::Symlink {
@@ -199,7 +249,7 @@ impl Blob {
 
     /// Write to `rel` below `dir`, replacing a file or link already there.
     pub fn write(&self, dir: &Path, rel: &str) -> Result<()> {
-        let path = dir.join(rel);
+        let path = dir.join(rel_path(rel));
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("creating directory {}", parent.display()))?;
@@ -225,6 +275,78 @@ impl Blob {
 
 pub type Manifest = BTreeMap<String, FileEntry>;
 
+/// A relative path as a manifest key: `/` separators on Windows only, and no lossy names.
+///
+/// On Unix, each byte of a non-UTF-8 name maps to a private-use char (see [`rel_path`]).
+#[cfg(unix)]
+pub fn rel_name(rel: &Path) -> Result<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut name = String::new();
+    for chunk in rel.as_os_str().as_bytes().utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if (0x10FF00..=0x10FFFF).contains(&(c as u32)) {
+                anyhow::bail!("'{}' uses a reserved character; rename it", rel.display());
+            }
+            name.push(c);
+        }
+        for &b in chunk.invalid() {
+            name.push(char::from_u32(0x10FF00 + b as u32).unwrap());
+        }
+    }
+    Ok(name)
+}
+
+#[cfg(not(unix))]
+pub fn rel_name(rel: &Path) -> Result<String> {
+    let name = rel.to_str().ok_or_else(|| {
+        anyhow::anyhow!("'{}' is not a valid UTF-8 name; rename it", rel.display())
+    })?;
+    Ok(name.replace('\\', "/"))
+}
+
+/// The inverse of [`rel_name`]: the filesystem path of a manifest key.
+#[cfg(unix)]
+pub fn rel_path(rel: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let mut bytes = Vec::with_capacity(rel.len());
+    let mut buf = [0; 4];
+    for c in rel.chars() {
+        match c as u32 {
+            n @ 0x10FF00..=0x10FFFF => bytes.push((n - 0x10FF00) as u8),
+            _ => bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
+        }
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
+}
+
+#[cfg(not(unix))]
+pub fn rel_path(rel: &str) -> PathBuf {
+    PathBuf::from(rel)
+}
+
+/// Modified time in ns since the epoch.
+fn mtime_ns(md: Metadata) -> Option<u64> {
+    let t = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(t.as_nanos()).ok()
+}
+
+fn cached(known: Option<&Manifest>, rel: &str, path: &Path) -> Option<FileEntry> {
+    let old = known?.get(rel)?;
+    let md = fs::symlink_metadata(path).ok()?;
+    let fresh = old.kind != Kind::Symlink
+        && md.is_file()
+        && md.len() == old.size
+        // `chmod` leaves size and mtime alone.
+        && (mode_of(&md) & 0o100 != 0) == (old.kind == Kind::Executable)
+        && old.mtime.is_some()
+        && mtime_ns(md) == old.mtime;
+    fresh.then(|| old.clone())
+}
+
 /// Compute a manifest for the tree rooted at `root`, skipping engine-internal
 /// files and directories.
 ///
@@ -232,6 +354,13 @@ pub type Manifest = BTreeMap<String, FileEntry>;
 /// files in parallel across all cores. Each file is streamed through SHA-256
 /// in 64 KiB chunks, so peak memory stays constant regardless of file size.
 pub fn compute(root: &Path) -> Result<Manifest> {
+    compute_with(root, None)
+}
+
+/// Like [`compute`], but a file whose size and modified time match its entry in `known`
+/// keeps that entry unhashed.
+// shortcut: an edit that keeps size and mtime is missed, fine for a count
+fn compute_with(root: &Path, known: Option<&Manifest>) -> Result<Manifest> {
     let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
     if !root.exists() {
         return Ok(Manifest::new());
@@ -242,15 +371,17 @@ pub fn compute(root: &Path) -> Result<Manifest> {
             continue;
         }
         let rel = entry.path().strip_prefix(root)?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let rel_str = rel_name(rel)?;
         files.push((rel_str, entry.path().to_path_buf()));
     }
 
     let entries = files
         .par_iter()
-        .filter_map(|(rel, path)| match entry(path, rel) {
-            Ok(found) => found.map(|e| Ok((rel.clone(), e))),
-            Err(e) => Some(Err(e)),
+        .filter_map(|(rel, path)| {
+            match cached(known, rel, path).map_or_else(|| entry(path, rel), |e| Ok(Some(e))) {
+                Ok(found) => found.map(|e| Ok((rel.clone(), e))),
+                Err(e) => Some(Err(e)),
+            }
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -311,13 +442,21 @@ pub fn baseline(ws_dir: &Path) -> Result<Manifest> {
     let raw = fs::read(ws_dir.join(BASELINE_FILE))
         .with_context(|| format!("missing baseline manifest in {}", ws_dir.display()))?;
     let mut manifest: Manifest = serde_json::from_slice(&raw)?;
-    manifest.retain(|rel, _| !cow::in_generated(ws_dir, rel));
+    let rules = cow::ignore_rules(ws_dir);
+    let mut seen = Default::default();
+    manifest.retain(|rel, _| !cow::in_generated(ws_dir, &rules, rel, &mut seen));
     Ok(manifest)
 }
 
 /// What a workspace changed since its baseline, read from its files alone.
 pub fn workspace_changes(ws_dir: &Path) -> Result<Vec<Change>> {
     Ok(diff(&baseline(ws_dir)?, &compute(ws_dir)?))
+}
+
+/// Like [`workspace_changes`], but skips hashing files that kept their size and modified time.
+pub fn workspace_changes_quick(ws_dir: &Path) -> Result<Vec<Change>> {
+    let base = baseline(ws_dir)?;
+    Ok(diff(&base, &compute_with(ws_dir, Some(&base))?))
 }
 
 #[cfg(test)]
@@ -359,15 +498,46 @@ mod tests {
 
     #[test]
     fn only_links_inside_the_project_are_tracked() {
-        let ok = |rel: &str, to: &str| link_stays_inside(Path::new(rel), Path::new(to));
+        let root = Path::new("no-such-root");
+        let ok = |rel: &str, to: &str| link_stays_inside(root, Path::new(rel), Path::new(to));
         assert!(ok("link", "file"));
         assert!(ok("a/link", "../b/file"));
         assert!(ok("a/b/link", "./../../file"));
+        assert!(ok("a/b/link", "dir/../file"));
         assert!(!ok("link", "/etc/passwd"));
         assert!(!ok("link", "../file"));
         assert!(!ok("a/link", "../../file"));
         assert!(!ok("link", "dir/../../file"));
-        assert!(!ok("a/b/link", "dir/../file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_checked_through_the_folders_on_the_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("x"), b"x").unwrap();
+        let ok = |rel: &str, to: &str| link_stays_inside(root, Path::new(rel), Path::new(to));
+        assert!(ok("l", "x"));
+        assert!(ok("l", "sub/x"));
+        assert!(ok("l", "sub/../x"));
+        assert!(!ok("l", "../x"));
+        assert!(!ok("l", "sub/../../x"));
+        // A folder on the way that is a link is refused, but only when it is not the last part.
+        std::os::unix::fs::symlink(dir.path().join("sub"), root.join("a")).unwrap();
+        assert!(!ok("l", "a/x"));
+        assert!(!ok("l", "a/../x"));
+        assert!(!ok("l", "a"));
+        assert!(!ok("l", "a/"));
+        std::os::unix::fs::symlink("sub", root.join("b")).unwrap();
+        assert!(ok("l", "b"));
+        assert!(!ok("l", "b/"));
+        assert!(!ok("l", "b/."));
+        std::os::unix::fs::symlink("b", root.join("c")).unwrap();
+        assert!(ok("l", "c"));
+        std::os::unix::fs::symlink("e", root.join("d")).unwrap();
+        std::os::unix::fs::symlink("d", root.join("e")).unwrap();
+        assert!(!ok("l", "d"));
     }
 
     #[test]
@@ -384,5 +554,18 @@ mod tests {
         let m = compute(dir.path()).unwrap();
         assert_eq!(m["big.bin"].size, big.len() as u64);
         assert_eq!(m["big.bin"].hash.len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_names_round_trip_and_reserved_chars_are_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+        let raw = PathBuf::from(std::ffi::OsStr::from_bytes(b"dir/caf\xe9\xff.txt"));
+        let key = rel_name(&raw).unwrap();
+        assert_eq!(rel_path(&key), raw);
+        assert_eq!(rel_name(Path::new("plain/a.txt")).unwrap(), "plain/a.txt");
+        assert_eq!(rel_path("plain/a.txt"), Path::new("plain/a.txt"));
+        assert!(rel_name(Path::new("x\u{10FF41}y")).is_err());
     }
 }

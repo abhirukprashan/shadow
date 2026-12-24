@@ -24,16 +24,19 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::co_w::{cow, fs_utils};
-use crate::engine::snapshot::{self, Blob, FileEntry, Kind, sha256};
-use crate::engine::workspace::Engine;
+use crate::engine::heartbeat::Heartbeat;
+use crate::engine::snapshot::{self, Blob, FileEntry, Kind, Manifest, sha256};
+use crate::engine::workspace::{BASELINE_DIR, BASELINE_FILE, Engine, check_unfrozen};
 use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
 use crate::merger::merger;
-use crate::storage::models::{OperationLog, Undo, Workspace};
+use crate::storage::models::{Details, OperationLog, Undo, Workspace};
 use crate::utils::fs::hash_file;
 
 /// What a merge relied on, to be used up or re-checked when it is applied.
@@ -94,6 +97,31 @@ pub struct MergeReport {
     pub output_workspace: Option<String>,
     /// Path of the conflict manifest when the merge conflicted.
     pub conflicts_json: Option<PathBuf>,
+    /// Nothing was changed: this is what the merge would do.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// The copy kept for a revert that conflicts; `shadow conflicts` and `merge` take it from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_workspace: Option<String>,
+    /// The `--check` command's result, when one ran on this merge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckResult>,
+}
+
+/// A shell command that must pass on the merged result before the merge is applied.
+pub struct Check<'a> {
+    pub command: &'a str,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckResult {
+    pub command: String,
+    /// 124 when the command was stopped at its timeout.
+    pub exit_code: i32,
+    /// The last 4000 characters of its output.
+    pub output: String,
+    pub passed: bool,
 }
 
 impl MergeReport {
@@ -147,7 +175,7 @@ impl Content {
                 mode,
             } => (source, entry, mode),
         };
-        let path = dir.join(rel);
+        let path = dir.join(snapshot::rel_path(rel));
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -230,6 +258,35 @@ fn crlf(text: &str) -> Option<bool> {
     (crlf == 0 || crlf == lf).then_some(crlf > 0)
 }
 
+/// `ours` in the line endings of `theirs`, when only the workspace changed a text file's CRLF style.
+fn restyle(ours: &[u8], base: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
+    let (o, b, t) = (
+        diff3::as_text(ours)?,
+        diff3::as_text(base)?,
+        diff3::as_text(theirs)?,
+    );
+    let (tb, ob) = (crlf(t)?, crlf(o)?);
+    (crlf(b)? == tb && ob != tb).then(|| {
+        let lf = o.replace("\r\n", "\n");
+        if tb { lf.replace('\n', "\r\n") } else { lf }.into_bytes()
+    })
+}
+
+/// [`restyle`] for files on disk, skipping files of 8 MB or more. `ours` must
+/// still hash to `hash`: a file swapped for a link must not pull in another file.
+fn restyle_files(ours: &Path, hash: &str, base: &Path, theirs: &Path) -> Option<Vec<u8>> {
+    const MAX: u64 = 8 << 20;
+    let small = |p: &Path| fs::metadata(p).is_ok_and(|md| md.len() < MAX);
+    if !(small(ours) && small(base) && small(theirs)) {
+        return None;
+    }
+    let ours = fs::read(ours).ok()?;
+    if sha256(&ours) != hash {
+        return None;
+    }
+    restyle(&ours, &fs::read(base).ok()?, &fs::read(theirs).ok()?)
+}
+
 fn as_lf(text: &str, unify: bool) -> Cow<'_, str> {
     match unify {
         true => Cow::Owned(text.replace("\r\n", "\n")),
@@ -261,19 +318,36 @@ fn merge_path(
 
     if let Some(choice) = pick(&base, &ours, &theirs) {
         return match choice {
-            Some(b) => Decision::Write(
-                path.to_string(),
-                Content::Bytes(with_mode(b.kind, b.bytes.clone())),
-            ),
+            Some(b) => {
+                // Only the workspace changed it: keep the project's line endings.
+                let restyled = match (&base, &ours, &theirs) {
+                    (Some(bs), Some(o), Some(t)) if bs.bytes == t.bytes => {
+                        restyle(&o.bytes, &bs.bytes, &t.bytes)
+                    }
+                    _ => None,
+                };
+                let bytes = restyled.unwrap_or_else(|| b.bytes.clone());
+                Decision::Write(path.to_string(), Content::Bytes(with_mode(b.kind, bytes)))
+            }
             None => Decision::Delete(path.to_string()),
         };
     }
 
     // Both sides changed it, differently. Plain files can still be combined:
     // the executable bit and the content are merged separately.
-    if let (Some(b), Some(o), Some(t)) = (&base, &ours, &theirs)
-        && [b, o, t].iter().all(|blob| blob.kind != Kind::Symlink)
+    // Both sides added the file: merge against an empty base.
+    let empty = Blob {
+        kind: Kind::File,
+        bytes: Vec::new(),
+        mode: 0o644,
+    };
+    if let (Some(o), Some(t)) = (&ours, &theirs)
+        && [base.as_ref(), Some(o), Some(t)]
+            .into_iter()
+            .flatten()
+            .all(|blob| blob.kind != Kind::Symlink)
     {
+        let b = base.as_ref().unwrap_or(&empty);
         let kind = pick(b.kind, o.kind, t.kind).unwrap_or(o.kind);
         if let Some(bytes) = pick(&b.bytes, &o.bytes, &t.bytes) {
             return Decision::Write(
@@ -354,11 +428,25 @@ fn merge_onto(
     let ours_dir = Path::new(&ws.path);
     let base = engine.baseline(ws)?;
     let ours = engine.workspace_manifest(ws)?;
-    let paths: Vec<String> = snapshot::diff(&base, &ours)
+    let rules = cow::ignore_rules(engine.root());
+    let (left_out, paths): (Vec<String>, Vec<String>) = snapshot::diff(&base, &ours)
         .into_iter()
         .map(|c| c.path)
-        // The project may have stopped tracking a folder since.
-        .filter(|path| !cow::in_generated(engine.root(), path))
+        .partition(|path| cow::ignored(&rules, path, false));
+    // Dropping them quietly would lose the work when the workspace is removed.
+    if !left_out.is_empty() {
+        anyhow::bail!(
+            "the project's .shadowignore leaves out {}, changed in '{}'; nothing was merged. \
+             Change .shadowignore or undo those changes in the workspace",
+            left_out.join(", "),
+            ws.name
+        );
+    }
+    // The project may have stopped tracking a folder since.
+    let mut seen = Default::default();
+    let paths: Vec<String> = paths
+        .into_iter()
+        .filter(|path| !cow::in_generated(engine.root(), &rules, path, &mut seen))
         .collect();
 
     // Baseline manifests are plain files, so treat every key as hostile
@@ -380,6 +468,7 @@ fn merge_onto(
                         size: blob.bytes.len() as u64,
                         hash: sha256(&blob.bytes),
                         kind: blob.kind,
+                        mtime: None,
                     };
                     (Some(entry), prior_label)
                 }
@@ -389,7 +478,7 @@ fn merge_onto(
                 Some(_) => (None, prior_label),
                 None => {
                     let entry = match merger::occupied(root, &path) {
-                        true => snapshot::entry(&root.join(&path), &path)?,
+                        true => snapshot::entry(&root.join(snapshot::rel_path(&path)), &path)?,
                         false => None,
                     };
                     (entry, "root")
@@ -410,10 +499,27 @@ fn merge_onto(
                         let mode = snapshot::mode(root, &path)?
                             .or(snapshot::mode(ours_dir, &path)?)
                             .unwrap_or(0o644);
-                        let content = Content::File {
-                            source: ours_dir.join(&path),
-                            entry: oe.clone(),
-                            mode: merged_mode(oe.kind, mode),
+                        let mode = merged_mode(oe.kind, mode);
+                        let restyled = match be {
+                            Some(_) if identity(te.as_ref()) == identity(be) => restyle_files(
+                                &ours_dir.join(snapshot::rel_path(&path)),
+                                &oe.hash,
+                                &base_dir.join(snapshot::rel_path(&path)),
+                                &root.join(snapshot::rel_path(&path)),
+                            ),
+                            _ => None,
+                        };
+                        let content = match restyled {
+                            Some(bytes) => Content::Bytes(Blob {
+                                kind: oe.kind,
+                                bytes,
+                                mode,
+                            }),
+                            None => Content::File {
+                                source: ours_dir.join(snapshot::rel_path(&path)),
+                                entry: oe.clone(),
+                                mode,
+                            },
                         };
                         Decision::Write(path.clone(), content)
                     }
@@ -471,7 +577,7 @@ fn save_staged_edits(engine: &Engine, key: &str) -> Result<()> {
         // The manifest is a plain file: never trust it to name paths. An empty
         // fingerprint means an older version of shadow wrote it.
         merger::sanitize_rel(&c.path)?;
-        if c.fingerprint.len() != 64 || !c.fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_fingerprint(&c.fingerprint) {
             continue;
         }
         if let Some(blob) = Blob::read(&engine.staging_dir(key), &c.path)?
@@ -511,26 +617,429 @@ fn apply_saved_edit(
 }
 
 /// Promotion merge: squash a workspace's HEAD into the project root.
-pub fn promote(engine: &Engine, name: &str) -> Result<MergeReport> {
+pub fn promote(engine: &Engine, name: &str, dry_run: bool) -> Result<MergeReport> {
+    promote_checked(engine, name, dry_run, None, &|| Ok(()))
+}
+
+/// [`promote`] that first runs `check` on the merged result; a failing check applies nothing.
+/// `gate` is asked again once the merge has its turn, since the wait can be long.
+pub fn promote_checked(
+    engine: &Engine,
+    name: &str,
+    dry_run: bool,
+    check: Option<&Check>,
+    gate: &dyn Fn() -> Result<()>,
+) -> Result<MergeReport> {
     let ws = engine.find(name)?;
-    engine.check_idle(&ws)?;
-    save_staged_edits(engine, &merge_key(&[&ws]))?;
+    merge_into_project(engine, &ws, dry_run, check, gate)
+}
+
+fn merge_into_project(
+    engine: &Engine,
+    ws: &Workspace,
+    dry_run: bool,
+    check: Option<&Check>,
+    gate: &dyn Fn() -> Result<()>,
+) -> Result<MergeReport> {
+    crate::engine::workspace::check_not_copy(ws)?;
+    // Held until the merge is applied, also across retries: it blocks other merges, never the person's edits.
+    let _turn = (!dry_run).then(|| engine.merge_turn()).transpose()?;
+    if !dry_run {
+        gate().context("changed while waiting for another merge; run the merge again")?;
+    }
+    let mut ws = ws.clone();
+    let mut attempt = 1;
+    loop {
+        let result = merge_held(engine, &ws, dry_run, check);
+        let Some(stop) = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<CheckStopped>())
+            .filter(|stop| stop.changed)
+        else {
+            return result;
+        };
+        if attempt == CHECK_ATTEMPTS {
+            return Err(CheckStopped::stop(format!(
+                "{stop} {CHECK_ATTEMPTS} times; nothing was merged"
+            )));
+        }
+        attempt += 1;
+        eprintln!("{stop}; checking again ({attempt}/{CHECK_ATTEMPTS})");
+        gate().map_err(|e| CheckStopped::stop(format!("{e:#}")))?;
+        ws = engine.find(&ws.name)?;
+    }
+}
+
+const CHECK_ATTEMPTS: u32 = 3;
+
+/// A check that stopped a merge before anything was applied.
+#[derive(Debug)]
+pub struct CheckStopped {
+    message: String,
+    /// Something moved while it ran, so checking again may pass.
+    changed: bool,
+}
+
+impl CheckStopped {
+    pub fn stop(message: String) -> anyhow::Error {
+        let changed = false;
+        Self { message, changed }.into()
+    }
+
+    fn changed(message: String) -> anyhow::Error {
+        let changed = true;
+        Self { message, changed }.into()
+    }
+}
+
+impl std::fmt::Display for CheckStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CheckStopped {}
+
+/// `merge_into_project` for a caller that already holds the merge turn.
+fn merge_held(
+    engine: &Engine,
+    ws: &Workspace,
+    dry_run: bool,
+    check: Option<&Check>,
+) -> Result<MergeReport> {
+    engine.check_idle(ws)?;
+    if !dry_run {
+        sync_guard(ws)?;
+        save_staged_edits(engine, &merge_key(&[ws]))?;
+    }
 
     let mut used = Used::default();
-    let decisions = merge_onto(engine, &ws, BTreeMap::new(), "root", &mut used)?;
+    let decisions = merge_onto(engine, ws, BTreeMap::new(), "root", &mut used)?;
 
-    finalize(
+    let report = finalize(
         engine,
         MergeKind::Promotion,
         &decisions,
-        &[&ws],
+        &[ws],
         "root",
         None,
         &used,
-    )
+        dry_run,
+        check,
+    )?;
+    if report.clean && !dry_run {
+        engine.end_review(ws)?;
+    }
+    Ok(report)
+}
+
+/// Take back the latest merge of `name` with a new merge, so later work and undo still work.
+pub fn revert(engine: &Engine, name: &str, check: Option<&Check>) -> Result<MergeReport> {
+    crate::engine::workspace::validate_workspace_name(name)?;
+    // The plans read the project, so they are made under the merge turn.
+    let _turn = engine.merge_turn()?;
+    match engine.latest_merge_of(name) {
+        Ok((id, written, deleted)) => revert_merge(engine, id, name, &written, &deleted, check),
+        Err(err) => {
+            let id = engine.latest_integration_of(name).map_err(|_| err)?;
+            let paths = merged_paths(engine, id)?;
+            in_place(engine, id, name, &paths, Before::Root)
+        }
+    }
+}
+
+/// Take back the newest sync of `name` inside that workspace (`revert --sync`).
+pub fn revert_sync(engine: &Engine, name: &str) -> Result<MergeReport> {
+    crate::engine::workspace::validate_workspace_name(name)?;
+    let _turn = engine.merge_turn()?;
+    let (id, paths) = engine.latest_sync_of(&engine.find(name)?)?;
+    in_place(engine, id, name, &paths, Before::Workspace)
+}
+
+/// The workspace an operation (by id or prefix) was about, for the lead check of `revert --op`.
+pub fn op_workspace(engine: &Engine, prefix: &str) -> Result<String> {
+    let op = engine.operation(prefix)?;
+    match op.undo {
+        Some(Undo::Promote { workspace, .. } | Undo::Sync { workspace, .. }) => Ok(workspace.name),
+        Some(Undo::Create { name, .. }) => Ok(name),
+        _ => anyhow::bail!("operation {} ({}) wrote no files", op.id, op.operation),
+    }
+}
+
+/// Take back the operation `prefix` (`revert --op`): a project merge, a `merge --out` or a sync.
+pub fn revert_op(engine: &Engine, prefix: &str, check: Option<&Check>) -> Result<MergeReport> {
+    let _turn = engine.merge_turn()?;
+    let op = engine.operation(prefix)?;
+    match op.undo {
+        Some(Undo::Promote {
+            workspace,
+            written,
+            deleted,
+            ..
+        }) => revert_merge(engine, op.id, &workspace.name, &written, &deleted, check),
+        Some(Undo::Sync {
+            workspace, paths, ..
+        }) => {
+            anyhow::ensure!(
+                engine.find(&workspace.name)?.id == workspace.id,
+                "that sync was of an earlier workspace named '{}'",
+                workspace.name
+            );
+            in_place(engine, op.id, &workspace.name, &paths, Before::Workspace)
+        }
+        Some(Undo::Create {
+            name,
+            merged: Some(_),
+        }) => {
+            let paths = merged_paths(engine, op.id)?;
+            in_place(engine, op.id, &name, &paths, Before::Root)
+        }
+        _ => anyhow::bail!("operation {} ({}) wrote no files", op.id, op.operation),
+    }
+}
+
+/// Where the files a merge or sync found before it are kept.
+#[derive(Clone, Copy)]
+enum Before {
+    /// The workspace before a sync (`ws/` in the undo data).
+    Workspace,
+    /// The project before a `merge --out` (`root/`).
+    Root,
+}
+
+/// The paths a merge or sync of `id` stored its merged files for.
+fn merged_paths(engine: &Engine, id: Uuid) -> Result<Vec<String>> {
+    Ok(snapshot::compute(&engine.undo_dir(id).join("merged"))?
+        .into_keys()
+        .collect())
+}
+
+/// Revert `paths` inside workspace `name` by a three-way merge: base is what the operation wrote,
+/// theirs what it found before, ours the workspace now. Changes nothing when a path overlaps.
+fn in_place(
+    engine: &Engine,
+    id: Uuid,
+    name: &str,
+    paths: &[String],
+    before: Before,
+) -> Result<MergeReport> {
+    let ws = engine.find(name)?;
+    check_unfrozen(&ws)?;
+    engine.check_idle(&ws)?;
+    let dir = engine.undo_dir(id);
+    let theirs = dir.join(match before {
+        Before::Workspace => "ws",
+        Before::Root => "root",
+    });
+    let stage = dir.join("stage");
+    let overlaps = merge_in_place(
+        Path::new(&ws.path),
+        &dir.join("merged"),
+        &theirs,
+        paths,
+        &stage,
+    );
+    let _ = fs::remove_dir_all(&stage);
+    let overlaps = overlaps?;
+    anyhow::ensure!(
+        overlaps.is_empty(),
+        "cannot revert in '{name}': {} changed since; nothing was changed",
+        overlaps.join(", ")
+    );
+    // The baseline goes back too, or the next merge would write the old files over the project.
+    if matches!(before, Before::Workspace) {
+        engine.restore_baseline(id, &ws, paths)?;
+    }
+    Ok(MergeReport {
+        kind: MergeKind::Promotion,
+        clean: true,
+        written: paths.to_vec(),
+        deleted: Vec::new(),
+        conflicts: Vec::new(),
+        output_workspace: None,
+        conflicts_json: None,
+        dry_run: false,
+        check: None,
+        conflict_workspace: None,
+    })
+}
+
+/// Three-way merge of `rels` into `dir`: returns the overlapping paths, and writes nothing if there are any.
+fn merge_in_place(
+    dir: &Path,
+    base: &Path,
+    theirs: &Path,
+    rels: &[String],
+    stage: &Path,
+) -> Result<Vec<String>> {
+    let (mut overlaps, mut writes, mut deletes) = (Vec::new(), Vec::new(), Vec::new());
+    // Engine files (the sync conflict list) are never project content.
+    for rel in rels.iter().filter(|r| !cow::is_reserved(Path::new(r))) {
+        let (b, o, t) = (
+            Blob::read(base, rel)?,
+            Blob::read(dir, rel)?,
+            Blob::read(theirs, rel)?,
+        );
+        match merge_path(
+            rel,
+            b,
+            o,
+            t,
+            "workspace",
+            "before",
+            Uuid::new_v4().to_string(),
+        ) {
+            Decision::Write(path, content) => writes.push((path, content)),
+            Decision::Delete(path) => deletes.push(path),
+            Decision::Conflict(..) => overlaps.push(rel.clone()),
+        }
+    }
+    if !overlaps.is_empty() {
+        return Ok(overlaps);
+    }
+    let _ = fs::remove_dir_all(stage);
+    let mut write_paths = Vec::new();
+    for (path, content) in &writes {
+        match content {
+            Content::Bytes(blob) => blob.write(stage, path)?,
+            Content::File { source, .. } => {
+                cow::clone_entry(source, &stage.join(snapshot::rel_path(path)))?
+            }
+        }
+        write_paths.push(path.clone());
+    }
+    merger::apply(stage, dir, &write_paths, &deletes)?;
+    Ok(Vec::new())
+}
+
+/// The name of a revert copy: `revert-<task>`, then `-2`, `-3`… while taken.
+fn copy_name(engine: &Engine, task: &str) -> Result<String> {
+    let taken: Vec<String> = engine
+        .db()
+        .workspaces()?
+        .into_iter()
+        .filter(|w| w.status == crate::storage::models::WorkspaceStatus::Active)
+        .map(|w| w.name)
+        .collect();
+    let base = format!("revert-{}", &task[..task.len().min(50)]);
+    if !taken.contains(&base) {
+        return Ok(base);
+    }
+    Ok((2..)
+        .map(|n| format!("{base}-{n}"))
+        .find(|c| !taken.contains(c))
+        .expect("an unused number"))
+}
+
+/// Take back merge `id` of `name` (its `written` and `deleted` files) with a new merge into the project.
+fn revert_merge(
+    engine: &Engine,
+    id: Uuid,
+    name: &str,
+    written: &Manifest,
+    deleted: &[String],
+    check: Option<&Check>,
+) -> Result<MergeReport> {
+    let merged_dir = engine.undo_dir(id).join("merged");
+    anyhow::ensure!(
+        merged_dir.exists(),
+        "that merge kept no merged files; revert is not possible"
+    );
+    let backup = engine.undo_dir(id).join("root");
+    let touched: Vec<String> = written.keys().chain(deleted).cloned().collect();
+    let copy = copy_name(engine, name)?;
+    let details = crate::storage::models::Details {
+        internal: true,
+        bare: true,
+        ..Details::default()
+    };
+    let ws = engine.create_unrecorded(&copy, None, &details, |path| {
+        three_way_inputs(path, &backup, &merged_dir, &touched)
+    })?;
+    // The merge below can take long, and other commands remove copies that look dead.
+    let _alive = Heartbeat::new(Path::new(&ws.path)).start_refresher();
+    let merged = merge_held(engine, &ws, false, check);
+    // A conflict of an old merge would be listed forever with no copy to resolve it in;
+    // a three-way revert keeps its copy, so that `resolve` and `merge` can settle it.
+    let keep = matches!(&merged, Ok(report) if !report.conflicts.is_empty());
+    if !keep && matches!(&merged, Ok(report) if !report.clean) {
+        abort(engine, &ws.name)?;
+    }
+    // Removed on every path, like a check copy; a merged copy was already set aside.
+    let removed = match (keep, Path::new(&ws.path).exists()) {
+        (false, true) => engine.discard(&ws),
+        _ => Ok(()),
+    };
+    let mut report = merged?;
+    removed?;
+    if keep {
+        // Listed from now on, so that `shadow conflicts`, `resolve` and `merge` can name it.
+        let kept = Workspace {
+            internal: false,
+            ..ws.clone()
+        };
+        engine.db().put_workspace(&kept)?;
+        report.conflict_workspace = Some(copy);
+        return Ok(report);
+    }
+    if report.clean
+        && let Some(task) = engine.merged_record(name).ok().flatten()
+    {
+        engine.log_event("reverted", &task, None, "took back its last merge");
+    }
+    Ok(report)
+}
+
+/// Keep, for a `merge --out`, the files it wrote (`merged/`) and what the project had at those paths (`root/`).
+fn keep_merge_files(engine: &Engine, op: Uuid, merged: &Path, writes: &[String]) -> Result<()> {
+    let dir = engine.undo_dir(op);
+    for rel in writes {
+        let rp = snapshot::rel_path(rel);
+        if merged.join(&rp).symlink_metadata().is_ok() {
+            cow::clone_entry(&merged.join(&rp), &dir.join("merged").join(&rp))?;
+        }
+        if merger::occupied(engine.root(), rel) {
+            cow::clone_entry(&engine.root().join(&rp), &dir.join("root").join(&rp))?;
+        }
+    }
+    Ok(())
+}
+
+/// Make the revert copy at `path` a three-way input: its files are those from before the merge
+/// (`backup`), and its baseline the files the merge wrote (`merged`).
+fn three_way_inputs(path: &Path, backup: &Path, merged: &Path, touched: &[String]) -> Result<()> {
+    let base_file = path.join(BASELINE_FILE);
+    let mut base: snapshot::Manifest = serde_json::from_slice(&fs::read(&base_file)?)?;
+    let base_dir = path.join(BASELINE_DIR);
+    // Remove all first: on Windows `Foo` and `foo` are one file, and an add must survive a later remove.
+    for rel in touched {
+        remove_entry(path, rel)?;
+        remove_entry(&base_dir, rel)?;
+        base.remove(rel);
+    }
+    for rel in touched {
+        let rp = snapshot::rel_path(rel);
+        if merger::occupied(backup, rel) {
+            cow::clone_entry(&backup.join(&rp), &path.join(&rp))
+                .with_context(|| format!("copying '{rel}' back"))?;
+        }
+        if merger::occupied(merged, rel) {
+            cow::clone_entry(&merged.join(&rp), &base_dir.join(&rp))
+                .with_context(|| format!("saving the base of '{rel}'"))?;
+            let entry = snapshot::entry(&base_dir.join(&rp), rel)?
+                .with_context(|| format!("the base of '{rel}' vanished"))?;
+            base.insert(rel.clone(), entry);
+        }
+    }
+    Ok(fs_utils::write_atomic(
+        &base_file,
+        &serde_json::to_vec(&base)?,
+    )?)
 }
 
 /// Shared finalisation: either abort with markers + JSON, or apply atomically.
+#[allow(clippy::too_many_arguments)] // a dry run is one more flag; a struct would only rename them
 fn finalize(
     engine: &Engine,
     kind: MergeKind,
@@ -539,16 +1048,48 @@ fn finalize(
     target_label: &str,
     output_workspace: Option<&str>,
     used: &Used,
+    dry_run: bool,
+    check: Option<&Check>,
 ) -> Result<MergeReport> {
     let key = merge_key(sources);
-    let staging = engine.reset_staging(&key)?;
+    // A preview must not wipe the files of an earlier conflict being resolved.
+    let staging = engine.reset_staging(&match dry_run {
+        true => format!("{key}.preview"),
+        false => key.clone(),
+    })?;
     let op = uuid::Uuid::new_v4();
     let names: Vec<String> = sources.iter().map(|w| w.name.clone()).collect();
 
+    // A file written where another write needs a folder of the same name.
+    let writes: Vec<&str> = decisions
+        .iter()
+        .filter(|(_, d)| matches!(d, Decision::Write(..)))
+        .map(|(p, _)| p.as_str())
+        .collect();
+    let written: std::collections::BTreeSet<&str> = writes.iter().copied().collect();
+    let clashes: std::collections::BTreeSet<&str> = writes
+        .iter()
+        .flat_map(|q| Path::new(q).ancestors().skip(1))
+        .filter_map(|a| a.to_str().filter(|a| written.contains(a)))
+        .collect();
+
     let mut conflicts: Vec<FileConflict> = Vec::new();
     for d in decisions.values() {
+        if let Decision::Write(path, _) = d
+            && clashes.contains(path.as_str())
+        {
+            let mut hunks = binary_hunks();
+            hunks[0].ours_snippet = "<a file and a folder have the same name>".into();
+            conflicts.push(FileConflict {
+                path: path.clone(),
+                staged_path: staging.join(snapshot::rel_path(path)),
+                hunks,
+                fingerprint: fingerprint(path, None, None, None),
+                staged_hash: None,
+            });
+        }
         if let Decision::Conflict(path, hunks, staged, fingerprint) = d {
-            let staged_path = staging.join(path);
+            let staged_path = staging.join(snapshot::rel_path(path));
             if let Some(blob) = staged {
                 blob.write(&staging, path)?;
             }
@@ -566,18 +1107,23 @@ fn finalize(
         // Keep the target pristine. Persist machine-readable conflicts and
         // leave marker-bearing files in staging for IDE/agent resolution.
         let json_path = engine.conflicts_json_path(&key);
-        write_conflicts_json(&json_path, kind, &names, target_label, &conflicts)?;
-        engine.db().put_operation(&OperationLog {
-            id: op,
-            operation: format!("{}-conflict", kind.as_str()),
-            timestamp: chrono::Utc::now(),
-            details: Some(format!(
-                "{} conflict(s) in {}",
-                conflicts.len(),
-                names.join(", ")
-            )),
-            undo: None,
-        })?;
+        if dry_run {
+            let _ = std::fs::remove_dir_all(&staging);
+        } else {
+            write_conflicts_json(&json_path, kind, &names, target_label, &conflicts)?;
+            prune_resolutions(engine);
+            engine.db().put_operation(&OperationLog {
+                id: op,
+                operation: format!("{}-conflict", kind.as_str()),
+                timestamp: chrono::Utc::now(),
+                details: Some(format!(
+                    "{} conflict(s) in {}",
+                    conflicts.len(),
+                    names.join(", ")
+                )),
+                undo: None,
+            })?;
+        }
         return Ok(MergeReport {
             kind,
             clean: false,
@@ -585,7 +1131,32 @@ fn finalize(
             deleted: Vec::new(),
             conflicts,
             output_workspace: None,
-            conflicts_json: Some(json_path),
+            conflicts_json: (!dry_run).then_some(json_path),
+            dry_run,
+            check: None,
+            conflict_workspace: None,
+        });
+    }
+
+    if dry_run {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Ok(MergeReport {
+            kind,
+            clean: true,
+            written: writes.iter().map(|p| p.to_string()).collect(),
+            deleted: decisions
+                .values()
+                .filter_map(|d| match d {
+                    Decision::Delete(p) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect(),
+            conflicts: Vec::new(),
+            output_workspace: output_workspace.map(|s| s.to_string()),
+            conflicts_json: None,
+            dry_run,
+            check: None,
+            conflict_workspace: None,
         });
     }
 
@@ -603,6 +1174,64 @@ fn finalize(
         }
     }
 
+    let mut passed = None;
+    if let Some(check) = check {
+        let seen = snapshot::compute(engine.root())?;
+        let seen_ws: Vec<_> = sources
+            .iter()
+            .map(|s| snapshot::compute(Path::new(&s.path)))
+            .collect::<Result<_>>()?;
+        // By id: a revert copy is internal, so `find` would not see it.
+        let states = || {
+            sources
+                .iter()
+                .map(|s| {
+                    let all = engine.db().workspaces()?;
+                    Ok(all.into_iter().find(|w| w.id == s.id).map(|w| w.state))
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let before = states()?;
+        let result = run_check(
+            engine,
+            check,
+            &sources[0].name,
+            &staging,
+            &write_paths,
+            &delete_paths,
+        )
+        .map_err(|e| CheckStopped::stop(format!("{e:#}")))?;
+        if !result.passed {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Ok(MergeReport {
+                kind,
+                clean: false,
+                written: Vec::new(),
+                deleted: Vec::new(),
+                conflicts: Vec::new(),
+                output_workspace: None,
+                conflicts_json: None,
+                dry_run,
+                check: Some(result),
+                conflict_workspace: None,
+            });
+        }
+        for (s, was) in sources.iter().zip(&seen_ws) {
+            if snapshot::compute(Path::new(&s.path))? != *was {
+                let _ = std::fs::remove_dir_all(&staging);
+                let message = format!("'{}' changed during the check", s.name);
+                return Err(CheckStopped::changed(message));
+            }
+        }
+        // The database was let go during the check: other agents may have acted.
+        if snapshot::compute(engine.root())? != seen || states()? != before {
+            let _ = std::fs::remove_dir_all(&staging);
+            let message = "project changed during the check".to_string();
+            return Err(CheckStopped::changed(message));
+        }
+        passed = Some(result);
+    }
+
     merger::check(engine.root(), &write_paths, &delete_paths)?;
     let undo = match kind {
         MergeKind::Promotion => engine.promote_staged(
@@ -616,13 +1245,11 @@ fn finalize(
         MergeKind::Integration => {
             let out_name = output_workspace
                 .ok_or_else(|| anyhow::anyhow!("integration merge requires --out"))?;
-            let out = engine.create(out_name, None)?;
-            if let Err(e) =
-                merger::apply(&staging, Path::new(&out.path), &write_paths, &delete_paths)
-            {
-                engine.drop(&out.name)?;
-                return Err(e);
-            }
+            // Applied before the workspace is recorded, so a failure leaves no half-merged workspace.
+            let out = engine.create_with(out_name, None, &Details::default(), |path| {
+                merger::apply(&staging, path, &write_paths, &delete_paths)
+            })?;
+            keep_merge_files(engine, op, Path::new(&out.path), &write_paths)?;
             let merged = engine.workspace_manifest(&out)?;
             Undo::Create {
                 name: out.name,
@@ -645,6 +1272,7 @@ fn finalize(
     }
     let _ = std::fs::remove_file(engine.conflicts_json_path(&key));
     let _ = std::fs::remove_dir_all(&staging);
+    prune_resolutions(engine);
 
     Ok(MergeReport {
         kind,
@@ -654,7 +1282,114 @@ fn finalize(
         conflicts: Vec::new(),
         output_workspace: output_workspace.map(|s| s.to_string()),
         conflicts_json: None,
+        dry_run,
+        check: passed,
+        conflict_workspace: None,
     })
+}
+
+/// A SHA-256 hex digest, as used to name resolution folders.
+fn is_fingerprint(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Run `check` in a temporary copy of the project with the staged merge applied, then remove the copy.
+fn run_check(
+    engine: &Engine,
+    check: &Check,
+    label: &str,
+    staging: &Path,
+    writes: &[String],
+    deletes: &[String],
+) -> Result<CheckResult> {
+    let name = format!(
+        "check-{}-{}",
+        &label[..label.len().min(40)],
+        &Uuid::new_v4().simple().to_string()[..8]
+    );
+    // Copies, not moves: the staged files are still needed when the merge is applied.
+    let details = Details {
+        internal: true,
+        ..Details::default()
+    };
+    let copy = engine.create_unrecorded(&name, None, &details, |path| {
+        for rel in writes {
+            // A staged link is copied as a link, not followed.
+            let target = path.join(snapshot::rel_path(rel));
+            crate::co_w::cow::clone_entry(&staging.join(snapshot::rel_path(rel)), &target)
+                .with_context(|| format!("copying '{rel}' for the check"))?;
+        }
+        for rel in deletes {
+            let _ = fs::remove_file(path.join(snapshot::rel_path(rel)));
+        }
+        Ok(())
+    })?;
+    let ran = (|| -> Result<CheckResult> {
+        let _alive = Heartbeat::new(Path::new(&copy.path)).start_refresher();
+        // Other agents keep working while the check runs.
+        engine.db().release()?;
+        let mut command = match cfg!(windows) {
+            true => std::process::Command::new("cmd"),
+            false => std::process::Command::new("sh"),
+        };
+        command.args([if cfg!(windows) { "/C" } else { "-c" }, check.command]);
+        command.current_dir(&copy.path);
+        let (status, out, err) = crate::cli::commands::run_command(
+            &mut command,
+            Some(check.timeout),
+            check.command,
+            Some(4000),
+            None,
+        )
+        .with_context(|| format!("failed to run check `{}`", check.command))?;
+        let exit_code = status.map_or(124, |s| s.code().unwrap_or(1));
+        let text = format!("{}{}", out.text, err.text);
+        let output: String = text
+            .chars()
+            .rev()
+            .take(4000)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        Ok(CheckResult {
+            command: check.command.to_string(),
+            exit_code,
+            output,
+            passed: exit_code == 0,
+        })
+    })();
+    // Removed whatever the check did: its copy is not work to undo.
+    let removed = engine.discard(&copy);
+    let result = ran?;
+    removed?;
+    Ok(result)
+}
+
+/// Delete saved resolutions untouched for 30 days that no conflicts manifest mentions.
+fn prune_resolutions(engine: &Engine) {
+    let Ok(entries) = std::fs::read_dir(engine.resolutions_dir()) else {
+        return;
+    };
+    let manifests: String = std::fs::read_dir(engine.root().join(".shadow/conflicts"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect();
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let newest = walkdir::WalkDir::new(entry.path())
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .filter_map(|e| e.metadata().ok()?.modified().ok())
+            .max();
+        if newest.is_some_and(|t| t < cutoff) && !manifests.contains(&name) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Serialisable manifest written to `.shadow/conflicts/<workspaces>.json`.
@@ -704,7 +1439,7 @@ fn write_conflicts_json(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_vec_pretty(&manifest)?)
+    crate::co_w::fs_utils::write_atomic(path, &serde_json::to_vec_pretty(&manifest)?)
         .with_context(|| format!("writing conflicts manifest to {}", path.display()))?;
     Ok(())
 }
@@ -715,18 +1450,34 @@ fn write_conflicts_json(
 /// what it changed since its *own* baseline, exactly as promoting them one
 /// after the other would. The sources may have been created at different times
 /// and the root may have moved on since.
-pub fn integrate(engine: &Engine, first: &str, second: &str, out: &str) -> Result<MergeReport> {
+pub fn integrate(
+    engine: &Engine,
+    first: &str,
+    second: &str,
+    out: &str,
+    dry_run: bool,
+) -> Result<MergeReport> {
     let ws1 = engine.find(first)?;
     let ws2 = engine.find(second)?;
+    crate::engine::workspace::check_not_copy(&ws1)?;
+    crate::engine::workspace::check_not_copy(&ws2)?;
+    engine.check_idle(&ws1)?;
+    engine.check_idle(&ws2)?;
 
-    save_staged_edits(engine, &merge_key(&[&ws1, &ws2]))?;
+    if dry_run {
+        engine.check_new_name(out)?;
+    } else {
+        sync_guard(&ws1)?;
+        sync_guard(&ws2)?;
+        save_staged_edits(engine, &merge_key(&[&ws1, &ws2]))?;
+    }
 
     let mut used = Used::default();
     // Second goes first so that conflicts read `<<<<<<< first` / `>>>>>>> second`.
     let decisions = merge_onto(engine, &ws2, BTreeMap::new(), "root", &mut used)?;
     let decisions = merge_onto(engine, &ws1, decisions, second, &mut used)?;
 
-    finalize(
+    let report = finalize(
         engine,
         MergeKind::Integration,
         &decisions,
@@ -734,5 +1485,514 @@ pub fn integrate(engine: &Engine, first: &str, second: &str, out: &str) -> Resul
         out,
         Some(out),
         &used,
-    )
+        dry_run,
+        None,
+    )?;
+    if report.clean && !dry_run {
+        engine.end_review(&ws1)?;
+        engine.end_review(&ws2)?;
+    }
+    Ok(report)
+}
+
+/// A conflict of a merge that has not been completed yet.
+#[derive(Debug, Serialize)]
+pub struct PendingConflict {
+    /// `merge`, or `sync` for a workspace's sync conflict (then `merge` is the workspace).
+    pub kind: String,
+    pub merge: String,
+    pub path: String,
+    pub staged_path: String,
+    /// The staged file no longer has conflict markers.
+    pub resolved: bool,
+}
+
+/// A merge key is `<ws>`, or `<a>+<b>` for an integration.
+fn check_key(key: &str) -> Result<()> {
+    anyhow::ensure!(key.split('+').count() <= 2, "'{key}' is not a merge key");
+    key.split('+')
+        .try_for_each(crate::engine::workspace::validate_workspace_name)
+}
+
+fn read_manifest(engine: &Engine, key: &str) -> Result<Option<ConflictManifest>> {
+    let path = engine.conflicts_json_path(key);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let manifest = serde_json::from_slice(&fs::read(&path)?)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    Ok(Some(manifest))
+}
+
+/// Whether `bytes` has a marker line of any label, which the merge would also refuse.
+fn has_marker_line(bytes: &[u8]) -> bool {
+    marker_line(bytes).is_some()
+}
+
+/// The number of the first marker line.
+fn marker_line(bytes: &[u8]) -> Option<usize> {
+    bytes
+        .split(|b| *b == b'\n')
+        .position(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> "))
+        .map(|i| i + 1)
+}
+
+/// Refuse `--take edited` while `file` is missing or still has a conflict marker.
+fn check_edited(file: &Path, path: &str) -> Result<()> {
+    let bytes = fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    if let Some(n) = marker_line(&bytes) {
+        anyhow::bail!(
+            "'{path}' still has a conflict marker on line {n} of {}",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+/// The conflicts pending for merge `key`, or for every merge when it is `None`.
+pub fn pending(engine: &Engine, key: Option<&str>) -> Result<Vec<PendingConflict>> {
+    let keys: Vec<String> = match key {
+        Some(key) => {
+            check_key(key)?;
+            vec![key.to_string()]
+        }
+        None => fs::read_dir(engine.root().join(".shadow/conflicts"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".json").map(str::to_string)
+            })
+            .collect(),
+    };
+    let mut rows = Vec::new();
+    for ws in engine.list()? {
+        if key.is_some_and(|k| k != ws.name) {
+            continue;
+        }
+        for rel in sync_listing(&ws)? {
+            let file = Path::new(&ws.path).join(snapshot::rel_path(&rel));
+            rows.push(PendingConflict {
+                kind: "sync".into(),
+                merge: ws.name.clone(),
+                resolved: fs::read(&file).is_ok_and(|b| !has_marker_line(&b)),
+                staged_path: file.to_string_lossy().into_owned(),
+                path: rel,
+            });
+        }
+    }
+    for key in keys {
+        let Some(manifest) = read_manifest(engine, &key)? else {
+            continue;
+        };
+        for c in manifest.conflicts {
+            merger::sanitize_rel(&c.path)?;
+            let staged = engine.staging_dir(&key).join(snapshot::rel_path(&c.path));
+            rows.push(PendingConflict {
+                kind: "merge".into(),
+                merge: key.clone(),
+                resolved: fs::read(&staged).is_ok_and(|b| !has_marker_line(&b)),
+                staged_path: staged.to_string_lossy().into_owned(),
+                path: c.path,
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// Make the staged file of a conflict the whole file of one side: `project` or a source workspace.
+/// `edited` keeps the file as resolved by hand.
+pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<()> {
+    check_key(key)?;
+    if read_manifest(engine, key)?.is_none()
+        && let Ok(ws) = engine.find(key)
+        && sync_listing(&ws)?.iter().any(|p| p == path)
+    {
+        return take_sync_side(engine, &ws, path, side);
+    }
+    for part in key.split('+') {
+        if let Ok(ws) = engine.find(part) {
+            crate::engine::workspace::check_not_copy(&ws)?;
+        }
+    }
+    merger::sanitize_rel(path)?;
+    let manifest = read_manifest(engine, key)?
+        .with_context(|| format!("no conflicts are pending for '{key}'"))?;
+    anyhow::ensure!(
+        manifest.conflicts.iter().any(|c| c.path == path),
+        "'{path}' is not a conflict of the merge of '{key}'"
+    );
+    // A merge conflict is edited in staging, not in the workspace.
+    if side == "edited" {
+        let staged = engine.staging_dir(key).join(snapshot::rel_path(path));
+        check_edited(&staged, path)?;
+        // An untouched file is not saved, so the next merge would conflict again.
+        let now = Blob::read(&engine.staging_dir(key), path)?.map(|b| sha256(&b.bytes));
+        anyhow::ensure!(
+            !manifest
+                .conflicts
+                .iter()
+                .any(|c| c.path == path && c.staged_hash == now),
+            "'{path}' was not edited; change {} or take a side by name",
+            staged.display()
+        );
+        return Ok(());
+    }
+    anyhow::ensure!(
+        side != "project" || manifest.kind != MergeKind::Integration.as_str(),
+        "combining workspaces has no project side; take '{}'",
+        manifest.sources.join("' or '")
+    );
+    let dir = if side == "project" {
+        engine.root().to_path_buf()
+    } else {
+        anyhow::ensure!(
+            manifest.sources.iter().any(|s| s == side),
+            "'{side}' is not a source of the merge of '{key}' (sources: {})",
+            manifest.sources.join(", ")
+        );
+        PathBuf::from(engine.find(side)?.path)
+    };
+    let blob = Blob::read(&dir, path)?.with_context(|| {
+        format!(
+            "'{side}' has no file '{path}' (it was deleted there); edit the staged file instead"
+        )
+    })?;
+    // Saved here too: the next merge cannot tell a side that equals the staged file from no edit.
+    for c in manifest.conflicts.iter().filter(|c| c.path == path) {
+        if is_fingerprint(&c.fingerprint) {
+            blob.write(&engine.resolutions_dir().join(&c.fingerprint), path)?;
+        }
+    }
+    blob.write(&engine.staging_dir(key), path)
+}
+
+/// Forget merge `key`: its conflicts, staging and saved resolutions. Returns false when none were pending.
+pub fn abort(engine: &Engine, key: &str) -> Result<bool> {
+    check_key(key)?;
+    let Some(manifest) = read_manifest(engine, key)? else {
+        return Ok(false);
+    };
+    for c in &manifest.conflicts {
+        if is_fingerprint(&c.fingerprint) {
+            let _ = fs::remove_dir_all(engine.resolutions_dir().join(&c.fingerprint));
+        }
+    }
+    let _ = fs::remove_dir_all(engine.staging_dir(key));
+    fs::remove_file(engine.conflicts_json_path(key))?;
+    Ok(true)
+}
+
+/// Name of the file in a workspace listing the paths its last sync left in conflict.
+pub const SYNC_CONFLICTS: &str = ".shadow-sync-conflicts.json";
+
+/// Folder in a workspace holding its own version of each sync conflict.
+pub const SYNC_SIDES: &str = ".shadow-sync-sides";
+
+/// The paths `ws` listed as sync conflicts, whether or not they still have markers.
+fn sync_listing(ws: &Workspace) -> Result<Vec<String>> {
+    match fs::read(Path::new(&ws.path).join(SYNC_CONFLICTS)) {
+        Ok(raw) => Ok(serde_json::from_slice(&raw)?),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// Settle sync conflict `path` of `ws` by writing one side's whole file, then forget it.
+fn take_sync_side(engine: &Engine, ws: &Workspace, path: &str, side: &str) -> Result<()> {
+    merger::sanitize_rel(path)?;
+    let dir = PathBuf::from(&ws.path);
+    if side == "edited" {
+        check_edited(&dir.join(snapshot::rel_path(path)), path)?;
+    } else {
+        let blob = match side {
+            "workspace" => Blob::read(&dir.join(SYNC_SIDES), path)?,
+            "project" => Blob::read(engine.root(), path)?,
+            _ => anyhow::bail!("--take must be 'workspace', 'project' or 'edited'"),
+        };
+        let blob = blob.with_context(|| format!("'{side}' has no file '{path}'"))?;
+        blob.write(&dir, path)?;
+    }
+    let _ = fs::remove_file(dir.join(SYNC_SIDES).join(snapshot::rel_path(path)));
+    let left: Vec<String> = sync_listing(ws)?
+        .into_iter()
+        .filter(|p| p != path)
+        .collect();
+    if left.is_empty() {
+        let _ = fs::remove_file(dir.join(SYNC_CONFLICTS));
+        let _ = fs::remove_dir_all(dir.join(SYNC_SIDES));
+    } else {
+        crate::co_w::fs_utils::write_atomic(
+            &dir.join(SYNC_CONFLICTS),
+            &serde_json::to_vec(&left)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// What a sync did: the paths it updated and the ones it left in conflict.
+#[derive(Debug, Serialize)]
+pub struct SyncReport {
+    pub updated: Vec<String>,
+    pub conflicts: Vec<String>,
+}
+
+/// The sync conflicts of `ws` whose files still have conflict markers.
+fn unresolved_sync_conflicts(ws: &Workspace) -> Result<Vec<String>> {
+    let mut left = Vec::new();
+    for rel in sync_listing(ws)? {
+        merger::sanitize_rel(&rel)?;
+        let file = Path::new(&ws.path).join(snapshot::rel_path(&rel));
+        if fs::read(file).is_ok_and(|b| has_marker_line(&b)) {
+            left.push(rel);
+        }
+    }
+    Ok(left)
+}
+
+/// Refuse a merge while sync conflicts of `ws` are unresolved; once none are, forget them.
+fn sync_guard(ws: &Workspace) -> Result<()> {
+    let left = unresolved_sync_conflicts(ws)?;
+    if !left.is_empty() {
+        anyhow::bail!(
+            "'{}' has sync conflicts; resolve the sync conflicts in {} first",
+            ws.name,
+            left.join(", ")
+        );
+    }
+    let _ = fs::remove_file(Path::new(&ws.path).join(SYNC_CONFLICTS));
+    Ok(())
+}
+
+/// A folder where the file goes, or a file or link where a folder goes: the
+/// workspace's shape wins, so sync keeps it and calls it a conflict.
+fn blocked(dir: &Path, rel: &str) -> bool {
+    let path = dir.join(snapshot::rel_path(rel));
+    path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || path
+            .ancestors()
+            .skip(1)
+            .take_while(|a| *a != dir)
+            .any(|a| a.symlink_metadata().is_ok_and(|m| !m.is_dir()))
+}
+
+fn remove_entry(dir: &Path, rel: &str) -> Result<()> {
+    let path = dir.join(snapshot::rel_path(rel));
+    if path.symlink_metadata().is_ok() {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+/// Bring the project's changes since the workspace's baseline into the workspace.
+///
+/// Each changed path is merged like a workspace change: where only the project
+/// changed it, the project's version is copied in. The baseline then moves to
+/// the project's state, so a later merge carries only the workspace's own work.
+/// What a sync would do: the project's changes since the baseline, decided per path.
+struct SyncPlan {
+    ws: Workspace,
+    before: Manifest,
+    project: Manifest,
+    paths: Vec<String>,
+    plan: Vec<(String, Decision, Option<Blob>)>,
+}
+
+fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
+    let ws = engine.find(name)?;
+    crate::engine::workspace::check_not_copy(&ws)?;
+    crate::engine::workspace::check_unfrozen(&ws)?;
+    engine.check_idle(&ws)?;
+    // Its baseline is its parent's work, which the project does not have yet.
+    if ws.parent_id.is_some() {
+        anyhow::bail!(
+            "'{name}' was started from another workspace; sync works only on workspaces \
+             started from the project"
+        );
+    }
+    let left = unresolved_sync_conflicts(&ws)?;
+    if !left.is_empty() {
+        anyhow::bail!(
+            "'{name}' has sync conflicts; resolve the sync conflicts in {} first",
+            left.join(", ")
+        );
+    }
+    let (root, ws_dir) = (engine.root(), PathBuf::from(&ws.path));
+    let base_dir = engine.baseline_dir(&ws);
+    let before = engine.baseline(&ws)?;
+    let project = snapshot::compute(root)?;
+    let ours = engine.workspace_manifest(&ws)?;
+
+    let paths: Vec<String> = snapshot::diff(&before, &project)
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    let mut plan = Vec::new();
+    for rel in &paths {
+        merger::sanitize_rel(rel)?;
+        let theirs = Blob::read(root, rel)?;
+        let id = fingerprint(rel, before.get(rel), ours.get(rel), project.get(rel));
+        if blocked(&ws_dir, rel) {
+            plan.push((
+                rel.clone(),
+                Decision::Conflict(rel.clone(), binary_hunks(), None, id),
+                theirs,
+            ));
+            continue;
+        }
+        let decision = merge_path(
+            rel,
+            Blob::read(&base_dir, rel)?,
+            Blob::read(&ws_dir, rel)?,
+            theirs.clone(),
+            "workspace",
+            "project",
+            id,
+        );
+        plan.push((rel.clone(), decision, theirs));
+    }
+    Ok(SyncPlan {
+        ws,
+        before,
+        project,
+        paths,
+        plan,
+    })
+}
+
+pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
+    let SyncPlan {
+        ws,
+        before,
+        project,
+        paths,
+        plan,
+    } = plan_sync(engine, name)?;
+    if paths.is_empty() {
+        engine.mark_synced(&ws)?;
+        return Ok(SyncReport {
+            updated: Vec::new(),
+            conflicts: Vec::new(),
+        });
+    }
+    apply_sync(engine, &ws, before, &project, paths, plan)
+}
+
+/// What `sync_clean` did: the paths it brought in, or the paths that conflict (nothing changed).
+pub enum CleanSync {
+    Updated(Vec<String>),
+    Conflicts(Vec<String>),
+}
+
+/// Sync only when no path conflicts; otherwise change nothing and name the conflicting paths.
+pub fn sync_clean(engine: &Engine, name: &str) -> Result<CleanSync> {
+    let SyncPlan {
+        ws,
+        before,
+        project,
+        paths,
+        plan,
+    } = plan_sync(engine, name)?;
+    let conflicts: Vec<String> = plan
+        .iter()
+        .filter(|(_, d, _)| matches!(d, Decision::Conflict(..)))
+        .map(|(rel, _, _)| rel.clone())
+        .collect();
+    if !conflicts.is_empty() {
+        return Ok(CleanSync::Conflicts(conflicts));
+    }
+    if paths.is_empty() {
+        engine.mark_synced(&ws)?;
+        return Ok(CleanSync::Updated(Vec::new()));
+    }
+    let report = apply_sync(engine, &ws, before, &project, paths, plan)?;
+    Ok(CleanSync::Updated(report.updated))
+}
+
+fn apply_sync(
+    engine: &Engine,
+    ws: &Workspace,
+    before: Manifest,
+    project: &Manifest,
+    paths: Vec<String>,
+    plan: Vec<(String, Decision, Option<Blob>)>,
+) -> Result<SyncReport> {
+    let ws_dir = PathBuf::from(&ws.path);
+    let base_dir = engine.baseline_dir(ws);
+    let op = Uuid::new_v4();
+    let mut touched = paths.clone();
+    touched.push(SYNC_CONFLICTS.to_string());
+    engine.keep_for_sync(op, ws, &touched)?;
+
+    let applied = (|| -> Result<SyncReport> {
+        let mut baseline = before.clone();
+        let mut report = SyncReport {
+            updated: Vec::new(),
+            conflicts: Vec::new(),
+        };
+        for (rel, decision, theirs) in plan {
+            let advance = match decision {
+                Decision::Write(_, content) => {
+                    content.write(&ws_dir, &rel)?;
+                    report.updated.push(rel.clone());
+                    true
+                }
+                Decision::Delete(_) => {
+                    remove_entry(&ws_dir, &rel)?;
+                    report.updated.push(rel.clone());
+                    true
+                }
+                // Markers: the staged file is what the user resolves. Anything else (binary, link)
+                // keeps the workspace file, and its baseline stays so that a merge conflicts again.
+                Decision::Conflict(_, _, Some(staged), _) if has_marker_line(&staged.bytes) => {
+                    // Kept for `resolve --take workspace`, before the markers replace it.
+                    if let Some(own) = Blob::read(&ws_dir, &rel)? {
+                        own.write(&ws_dir.join(SYNC_SIDES), &rel)?;
+                    }
+                    staged.write(&ws_dir, &rel)?;
+                    report.conflicts.push(rel.clone());
+                    true
+                }
+                Decision::Conflict(..) => {
+                    report.conflicts.push(rel.clone());
+                    false
+                }
+            };
+            if advance {
+                match (theirs, project.get(&rel)) {
+                    (Some(blob), Some(entry)) => {
+                        blob.write(&base_dir, &rel)?;
+                        baseline.insert(rel.clone(), entry.clone());
+                    }
+                    _ => {
+                        remove_entry(&base_dir, &rel)?;
+                        baseline.remove(&rel);
+                    }
+                }
+            }
+        }
+
+        crate::co_w::fs_utils::write_atomic(
+            &ws_dir.join(crate::engine::workspace::BASELINE_FILE),
+            &serde_json::to_vec(&baseline)?,
+        )?;
+        let listing = ws_dir.join(SYNC_CONFLICTS);
+        if report.conflicts.is_empty() {
+            let _ = fs::remove_file(&listing);
+            let _ = fs::remove_dir_all(ws_dir.join(SYNC_SIDES));
+        } else {
+            crate::co_w::fs_utils::write_atomic(&listing, &serde_json::to_vec(&report.conflicts)?)?;
+        }
+        Ok(report)
+    })();
+    let report = match applied {
+        Ok(report) => report,
+        Err(e) => {
+            // Nothing is recorded yet: put back what was written so far.
+            let _ = engine.unsync(op, ws, &touched, &before);
+            return Err(e);
+        }
+    };
+    engine.finish_sync(op, ws, touched, before)?;
+    Ok(report)
 }
