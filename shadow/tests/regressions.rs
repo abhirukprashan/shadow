@@ -426,6 +426,83 @@ fn checkpoints_can_be_restored_and_the_restore_undone() {
 }
 
 #[test]
+fn a_checkpoint_stores_only_the_changed_files_and_restores_the_rest() {
+    let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    let dir = Path::new(&ws.path);
+    fs::write(file(&ws, "a.txt"), "edited\n").unwrap();
+    let one = engine.commit(dir, "one").unwrap();
+
+    let saved = dir
+        .join(".shadow-checkpoints")
+        .join(one.id.to_string())
+        .join("files");
+    let names: Vec<_> = fs::read_dir(saved)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["a.txt"]);
+
+    // b.txt and c.txt were unchanged in the checkpoint, so it has no copy of them.
+    fs::write(file(&ws, "a.txt"), "later\n").unwrap();
+    fs::write(file(&ws, "b.txt"), "later\n").unwrap();
+    fs::remove_file(file(&ws, "c.txt")).unwrap();
+    engine.restore(&one.id.to_string()).unwrap();
+    assert_eq!(read(file(&ws, "a.txt")), "edited\n");
+    assert_eq!(read(file(&ws, "b.txt")), "b\n");
+    assert_eq!(read(file(&ws, "c.txt")), "c\n");
+}
+
+#[test]
+fn restore_brings_back_files_ignored_since_the_checkpoint() {
+    for (rel, cause, text) in [
+        ("b.txt", ".shadowignore", "b.txt\n"),
+        ("target/notes.md", "Cargo.toml", "[package]\n"),
+    ] {
+        let proj = project(&[("a.txt", "a\n")]);
+        fs::create_dir_all(proj.path().join("target")).unwrap();
+        fs::write(proj.path().join(rel), "base\n").unwrap();
+        let engine = Engine::open(proj.path()).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        let one = engine.commit(Path::new(&ws.path), "one").unwrap();
+
+        fs::write(file(&ws, cause), text).unwrap();
+        fs::remove_file(file(&ws, rel)).unwrap();
+        engine.restore(&one.id.to_string()).unwrap();
+        assert_eq!(read(file(&ws, rel)), "base\n");
+        assert!(!file(&ws, cause).exists());
+    }
+}
+
+#[test]
+fn restore_works_after_an_undone_sync_that_ran_with_new_ignore_rules() {
+    for (rel, cause, text) in [
+        ("b.txt", ".shadowignore", "b.txt\n"),
+        ("target/notes.md", "Cargo.toml", "[package]\n"),
+    ] {
+        let proj = project(&[("a.txt", "a\n")]);
+        fs::create_dir_all(proj.path().join("target")).unwrap();
+        fs::write(proj.path().join(rel), "base\n").unwrap();
+        let engine = Engine::open(proj.path()).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        let recorded = read(file(&ws, ".shadow-baseline.json"));
+        let one = engine.commit(Path::new(&ws.path), "one").unwrap();
+
+        fs::write(file(&ws, cause), text).unwrap();
+        fs::write(proj.path().join("a.txt"), "project\n").unwrap();
+        conflicts::sync(&engine, "dev").unwrap();
+        assert_eq!(read(file(&ws, "a.txt")), "project\n");
+        engine.undo().unwrap();
+        fs::remove_file(file(&ws, rel)).unwrap();
+        engine.restore(&one.id.to_string()).unwrap();
+        assert_eq!(read(file(&ws, rel)), "base\n");
+        assert_eq!(read(file(&ws, "a.txt")), "a\n");
+        assert_eq!(read(file(&ws, ".shadow-baseline.json")), recorded);
+    }
+}
+
+#[test]
 fn undo_commit_removes_only_the_checkpoint() {
     let proj = project(&[("f.txt", "base\n")]);
     let engine = Engine::open(proj.path()).unwrap();

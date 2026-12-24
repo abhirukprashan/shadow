@@ -1935,6 +1935,8 @@ fn apply_sync(
 ) -> Result<SyncReport> {
     let ws_dir = PathBuf::from(&ws.path);
     let base_dir = engine.baseline_dir(ws);
+    // Undo puts back the whole baseline; `before` lacks the paths ignored since.
+    let recorded = snapshot::recorded_baseline(&ws_dir)?;
     let op = Uuid::new_v4();
     let mut touched = paths.clone();
     touched.push(SYNC_CONFLICTS.to_string());
@@ -2005,10 +2007,10 @@ fn apply_sync(
         Ok(report) => report,
         Err(e) => {
             // Nothing is recorded yet: put back what was written so far.
-            let _ = engine.unsync(op, ws, &touched, &before);
+            let _ = engine.unsync(op, ws, &touched, &recorded);
             return Err(e);
         }
     };
-    engine.finish_sync(op, ws, touched, before)?;
+    engine.finish_sync(op, ws, touched, recorded)?;
     Ok(report)
 }
