@@ -47,8 +47,9 @@ Contributions are welcome. Development happens on the `dev` branch; `main` holds
 - Keep changes focused, and add or update tests for behaviour changes.
 - Follow the style of the surrounding code.
 - Update `README.md` when behaviour or commands change.
-- Shadow is licensed under GPL-3.0-only; by contributing you agree that your changes are
-  released under the same license.
+- Shadow is dual-licensed under the Apache License, Version 2.0 or the MIT license, at
+  your option; by contributing you agree that your changes are released under the same
+  terms.
 
 ## Working on
 
@@ -106,6 +107,11 @@ cargo test --test integration
 
 ## License
 
-Licensed under the GNU General Public License v3.0 only (GPL-3.0-only). See `LICENSE` for details.
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
 
 Copyright (c) 2026 Abhiruk Perera.
