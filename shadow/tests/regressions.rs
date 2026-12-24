@@ -365,10 +365,18 @@ fn folders_that_stop_being_tracked_are_not_deleted_or_overwritten() {
         fs::remove_file(file(&ws, "target/y")).unwrap();
         fs::write(file(&ws, "f.txt"), "ws\n").unwrap();
 
-        let report = conflicts::promote(&engine, "dev", false).unwrap();
-        assert!(report.clean, "{marked}");
-        assert_eq!(report.written, ["f.txt"], "{marked}");
-        assert!(report.deleted.is_empty(), "{marked}");
+        let result = conflicts::promote(&engine, "dev", false);
+        if marked == "root" {
+            // Changed in the workspace, so leaving it out quietly would lose the work.
+            let err = format!("{:#}", result.unwrap_err());
+            assert!(err.contains("target/x, target/y"), "{err}");
+            assert_eq!(read(proj.path().join("f.txt")), "base\n");
+        } else {
+            let report = result.unwrap();
+            assert!(report.clean);
+            assert_eq!(report.written, ["f.txt"]);
+            assert!(report.deleted.is_empty());
+        }
         assert_eq!(read(proj.path().join("target/x")), "base\n");
         assert_eq!(read(proj.path().join("target/y")), "base\n");
     }
@@ -423,6 +431,83 @@ fn checkpoints_can_be_restored_and_the_restore_undone() {
     assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert!(!proj.path().join(".shadow-checkpoints").exists());
     assert!(engine.restore(&one.id.to_string()).is_err());
+}
+
+#[test]
+fn a_checkpoint_stores_only_the_changed_files_and_restores_the_rest() {
+    let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")]);
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    let dir = Path::new(&ws.path);
+    fs::write(file(&ws, "a.txt"), "edited\n").unwrap();
+    let one = engine.commit(dir, "one").unwrap();
+
+    let saved = dir
+        .join(".shadow-checkpoints")
+        .join(one.id.to_string())
+        .join("files");
+    let names: Vec<_> = fs::read_dir(saved)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["a.txt"]);
+
+    // b.txt and c.txt were unchanged in the checkpoint, so it has no copy of them.
+    fs::write(file(&ws, "a.txt"), "later\n").unwrap();
+    fs::write(file(&ws, "b.txt"), "later\n").unwrap();
+    fs::remove_file(file(&ws, "c.txt")).unwrap();
+    engine.restore(&one.id.to_string()).unwrap();
+    assert_eq!(read(file(&ws, "a.txt")), "edited\n");
+    assert_eq!(read(file(&ws, "b.txt")), "b\n");
+    assert_eq!(read(file(&ws, "c.txt")), "c\n");
+}
+
+#[test]
+fn restore_brings_back_files_ignored_since_the_checkpoint() {
+    for (rel, cause, text) in [
+        ("b.txt", ".shadowignore", "b.txt\n"),
+        ("target/notes.md", "Cargo.toml", "[package]\n"),
+    ] {
+        let proj = project(&[("a.txt", "a\n")]);
+        fs::create_dir_all(proj.path().join("target")).unwrap();
+        fs::write(proj.path().join(rel), "base\n").unwrap();
+        let engine = Engine::open(proj.path()).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        let one = engine.commit(Path::new(&ws.path), "one").unwrap();
+
+        fs::write(file(&ws, cause), text).unwrap();
+        fs::remove_file(file(&ws, rel)).unwrap();
+        engine.restore(&one.id.to_string()).unwrap();
+        assert_eq!(read(file(&ws, rel)), "base\n");
+        assert!(!file(&ws, cause).exists());
+    }
+}
+
+#[test]
+fn restore_works_after_an_undone_sync_that_ran_with_new_ignore_rules() {
+    for (rel, cause, text) in [
+        ("b.txt", ".shadowignore", "b.txt\n"),
+        ("target/notes.md", "Cargo.toml", "[package]\n"),
+    ] {
+        let proj = project(&[("a.txt", "a\n")]);
+        fs::create_dir_all(proj.path().join("target")).unwrap();
+        fs::write(proj.path().join(rel), "base\n").unwrap();
+        let engine = Engine::open(proj.path()).unwrap();
+        let ws = engine.create("dev", None).unwrap();
+        let recorded = read(file(&ws, ".shadow-baseline.json"));
+        let one = engine.commit(Path::new(&ws.path), "one").unwrap();
+
+        fs::write(file(&ws, cause), text).unwrap();
+        fs::write(proj.path().join("a.txt"), "project\n").unwrap();
+        conflicts::sync(&engine, "dev").unwrap();
+        assert_eq!(read(file(&ws, "a.txt")), "project\n");
+        engine.undo().unwrap();
+        fs::remove_file(file(&ws, rel)).unwrap();
+        engine.restore(&one.id.to_string()).unwrap();
+        assert_eq!(read(file(&ws, rel)), "base\n");
+        assert_eq!(read(file(&ws, "a.txt")), "a\n");
+        assert_eq!(read(file(&ws, ".shadow-baseline.json")), recorded);
+    }
 }
 
 #[test]
@@ -1818,6 +1903,148 @@ fn a_merge_refuses_changes_the_project_now_ignores() {
     );
     assert_eq!(read(file(&ws, "a.rs")), "edited\n");
     assert!(engine.find("dev").is_ok());
+}
+
+#[test]
+fn a_merge_refuses_changes_in_a_folder_that_became_build_output_in_the_project() {
+    let proj = project(&[("a.txt", "a\n")]);
+    put(proj.path(), "target/keep.md", "keep\n");
+    let engine = Engine::open(proj.path()).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    let other = engine.create("other", None).unwrap();
+    let idle = engine.create("idle", None).unwrap();
+    fs::write(file(&ws, "target/notes.md"), "notes\n").unwrap();
+    fs::write(file(&ws, "b.txt"), "b\n").unwrap();
+    fs::write(file(&other, "a.txt"), "other\n").unwrap();
+    fs::write(proj.path().join("Cargo.toml"), "").unwrap();
+
+    for dry_run in [true, false] {
+        let err = conflicts::promote(&engine, "dev", dry_run).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("target/notes.md"), "{err}");
+        assert!(!err.contains("keep.md") && !err.contains("b.txt"), "{err}");
+    }
+    assert!(!proj.path().join("b.txt").exists());
+    assert_eq!(read(file(&ws, "target/notes.md")), "notes\n");
+
+    // A workspace that changed nothing in there is not blocked.
+    assert!(conflicts::promote(&engine, "other", false).unwrap().clean);
+    assert!(conflicts::revert(&engine, "other", None).unwrap().clean);
+    assert_eq!(read(proj.path().join("a.txt")), "a\n");
+    conflicts::sync(&engine, "idle").unwrap();
+    assert!(Path::new(&idle.path).join("Cargo.toml").exists());
+
+    // Doing what the message says makes the merge go through.
+    fs::rename(file(&ws, "target/notes.md"), file(&ws, "notes.md")).unwrap();
+    assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
+    assert_eq!(read(proj.path().join("notes.md")), "notes\n");
+    assert_eq!(read(proj.path().join("target/keep.md")), "keep\n");
+}
+
+#[test]
+fn a_sync_or_promote_refuses_to_bring_in_rules_that_hide_the_workspaces_edits() {
+    // The project starts to treat the edited file as build output, or to ignore it.
+    for (edited, rule, content) in [
+        ("target/notes.md", "Cargo.toml", ""),
+        ("notes.log", ".shadowignore", "*.log\n"),
+    ] {
+        let proj = project(&[("a.txt", "a\n")]);
+        let p = proj.path();
+        json_out(p, &["new", "t", "--task", "--json"], 0);
+        let free = new_ws(p, "free");
+        let w = PathBuf::from(dev_named(p, "t").path);
+        put(&w, edited, "work\n");
+        fs::write(p.join(rule), content).unwrap();
+
+        for args in [
+            &["sync", "t"][..],
+            &["sync", "t", "--clean-only"],
+            &["promote", "t", "-m", "done"],
+        ] {
+            let out = shadow(p, args).output().unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{args:?} hid {edited}");
+            assert!(err.contains(edited), "{args:?}: {err}");
+        }
+        // Claim and `sync --all` still work, and report it.
+        let claimed = as_agent(p, "bob", &["claim", "--json"]);
+        assert!(claimed.status.success());
+        let row: serde_json::Value = serde_json::from_slice(&claimed.stdout).unwrap();
+        assert!(row["needs_sync"].to_string().contains(edited), "{row}");
+        let all = json_out(p, &["sync", "--all", "--json"], 0);
+        assert_eq!(all["skipped"][0]["workspace"], "t", "{all}");
+        assert!(all["skipped"].to_string().contains(edited), "{all}");
+
+        assert!(!w.join(rule).exists());
+        let diff = json_out(p, &["diff", "t", "--json"], 0).to_string();
+        assert!(diff.contains(edited), "{diff}");
+        // A workspace without such edits was updated.
+        assert_eq!(all["synced"][0]["workspace"], "free", "{all}");
+        assert!(free.join(rule).exists());
+    }
+}
+
+#[test]
+fn files_the_workspace_did_not_change_never_block_it_when_the_project_hides_them() {
+    // A build marker stays in the project; an ignore rule comes along with the sync.
+    for (kept, rule, content) in [
+        ("target/x.txt", "target/CACHEDIR.TAG", ""),
+        ("target/x.txt", "Cargo.toml", ""),
+        ("env/x.txt", "env/pyvenv.cfg", ""),
+        ("x.log", ".shadowignore", "*.log\n"),
+    ] {
+        let proj = project(&[("a.txt", "a\n")]);
+        let p = proj.path();
+        put(p, kept, "kept\n");
+        json_out(p, &["new", "t", "--task", "--json"], 0);
+        let w = PathBuf::from(dev_named(p, "t").path);
+        fs::write(w.join("a.txt"), "task\n").unwrap();
+        fs::write(p.join(rule), content).unwrap();
+        // Something else to sync, so that there is a sync to undo.
+        fs::write(p.join("b.txt"), "b\n").unwrap();
+
+        let changed = || {
+            let rows = json_out(p, &["diff", "t", "--json"], 0);
+            assert!(!rows.to_string().contains(kept), "{kept}: {rows}");
+        };
+        json_out(p, &["sync", "t", "--json"], 0);
+        changed();
+        assert!(shadow(p, &["undo"]).status().unwrap().success(), "{kept}");
+        assert!(!w.join("b.txt").exists());
+        changed();
+        json_out(p, &["sync", "t", "--json"], 0);
+        json_out(p, &["sync", "t", "--json"], 0);
+        changed();
+        assert_eq!(read(w.join(kept)), "kept\n");
+
+        let out = as_agent(p, "alice", &["promote", "t", "-m", "done"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{kept}: {err}");
+        approve_task(p, "t");
+        let merged = json_out(p, &["merge", "t", "--json"], 0);
+        assert_eq!(merged["written"], serde_json::json!(["a.txt"]), "{kept}");
+        assert_eq!(merged["deleted"], serde_json::json!([]), "{kept}");
+        assert_eq!(read(p.join(kept)), "kept\n");
+    }
+}
+
+#[test]
+fn a_task_with_hidden_edits_is_sent_back_and_the_queue_goes_on() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    promoted_task(p, "t", "notes.log", "work\n");
+    approve_task(p, "t");
+    promoted_task(p, "u", "u.txt", "u\n");
+    approve_task(p, "u");
+    fs::write(p.join(".shadowignore"), "*.log\n").unwrap();
+
+    let out = json_out(p, &["merge", "--approved", "--json"], 0);
+    assert_eq!(out["merged"], serde_json::json!(["u"]), "{out}");
+    assert_eq!(out["sent_back"][0]["workspace"], "t", "{out}");
+    let reason = out["sent_back"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("notes.log"), "{reason}");
+    assert_eq!(task_row(p, "t")["state"], "working");
+    assert_eq!(read(file(&dev_named(p, "t"), "notes.log")), "work\n");
 }
 
 #[test]
@@ -6666,4 +6893,60 @@ fn status_counts_a_chmod_only_change() {
     fs::set_permissions(w.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
     let rows = json_out(p, &["status", "--json", "--full"], 0);
     assert!(rows.to_string().contains("\"changed_files\":1"), "{rows}");
+}
+
+/// Workspaces `a` (first line of zzz.txt) and `b` (its own file), for a merge with `--out`.
+fn two_for_out(p: &Path) {
+    fs::write(new_ws(p, "a").join("zzz.txt"), "A\n2\n3\n4\n5\n").unwrap();
+    fs::write(new_ws(p, "b").join("b.txt"), "b\n").unwrap();
+}
+
+#[test]
+fn a_merge_out_waits_its_turn_and_keeps_edits_made_meanwhile() {
+    let proj = project(&[("zzz.txt", "1\n2\n3\n4\n5\n")]);
+    let p = proj.path();
+    two_for_out(p);
+    let holder = fs::File::create(p.join(".shadow/merge.lock")).unwrap();
+    holder.lock().unwrap();
+    let mut child = shadow(p, &["merge", "a", "b", "--out", "c"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let waited = child.try_wait().unwrap().is_none();
+    fs::write(p.join("zzz.txt"), "1\n2\n3\n4\nEDIT\n").unwrap();
+    drop(holder);
+    assert!(child.wait().unwrap().success());
+    assert!(waited, "did not wait for the other merge");
+    assert!(shadow(p, &["merge", "c"]).status().unwrap().success());
+    assert_eq!(read(p.join("zzz.txt")), "A\n2\n3\n4\nEDIT\n");
+}
+
+#[test]
+fn a_project_edit_during_a_merge_out_is_never_erased() {
+    let proj = project(&[("zzz.txt", "1\n2\n3\n4\n5\n")]);
+    let p = proj.path();
+    // Enough files that the project is still being copied when the edit lands.
+    for i in 0..400 {
+        put(p, &format!("many/{i}.txt"), &format!("{i}\n"));
+    }
+    two_for_out(p);
+    let mut child = shadow(p, &["merge", "a", "b", "--out", "c"])
+        .spawn()
+        .unwrap();
+    let staged = p.join(".shadow/staging/a+b/zzz.txt");
+    while !staged.exists() && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    fs::write(p.join("zzz.txt"), "1\n2\n3\n4\nEDIT\n").unwrap();
+    if child.wait().unwrap().success() {
+        assert!(shadow(p, &["merge", "c"]).status().unwrap().success());
+        assert_eq!(read(p.join("zzz.txt")), "A\n2\n3\n4\nEDIT\n");
+    } else {
+        assert_eq!(read(p.join("zzz.txt")), "1\n2\n3\n4\nEDIT\n");
+        let rows = json_out(p, &["status", "--json"], 0).to_string();
+        assert!(!rows.contains("\"name\":\"c\""), "{rows}");
+        let left = fs::read_dir(p.join(".shadow-workspaces")).unwrap();
+        let mut names = left.map(|e| e.unwrap().file_name());
+        assert!(!names.any(|n| n.to_string_lossy().starts_with("c_")));
+    }
 }

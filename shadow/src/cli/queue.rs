@@ -368,7 +368,7 @@ pub(super) fn drive_queue(
             pop(engine, queue)?;
             continue;
         }
-        let report = conflicts::promote_checked(engine, &name, false, check, &|| {
+        let result = conflicts::promote_checked(engine, &name, false, check, &|| {
             check_merge_names(
                 engine,
                 std::slice::from_ref(&name),
@@ -376,7 +376,23 @@ pub(super) fn drive_queue(
                 agent,
                 chief,
             )
-        })?;
+        });
+        // Only its worker can move or undo the files, so the tasks behind it go on.
+        if let Err(e) = &result
+            && e.is::<conflicts::LeftOut>()
+            && let ws = engine.find(&name)?
+            && matches!(ws.state, Some(TaskState::Review | TaskState::Approved))
+        {
+            let reason = note_text(&format!("{e:#}"));
+            engine.send_back(&ws, None, &reason, "sent_back")?;
+            run.sent_back.push(SentBack {
+                workspace: name,
+                reason,
+            });
+            pop(engine, queue)?;
+            continue;
+        }
+        let report = result?;
         if let Some(result) = &report.check {
             run.checks.push(check_row(&name, result));
         }

@@ -1408,6 +1408,58 @@ fn a_cancelled_wait_stops_and_frees_the_session() {
     );
 }
 
+/// A 6 s exec with a `task` call queued behind it, which `stop_queued` then gives up on.
+fn exec_survives_a_stopped_queued_call(task_args: Value, stop_queued: impl FnOnce(&mut Mcp)) {
+    let dir = project();
+    new_task(dir.path(), "wk", "", "boss");
+    let mut w = Mcp::start(dir.path(), &["--worker", "--agent", "w1"]);
+    w.handshake();
+    assert_eq!(w.tool("claim", json!({}))["isError"], false);
+    let command = match cfg!(windows) {
+        true => json!(["ping", "-n", "7", "127.0.0.1"]),
+        false => json!(["sleep", "6"]),
+    };
+    w.req(
+        60,
+        "tools/call",
+        json!({"name": "exec", "arguments": {"command": command}}),
+    );
+    thread::sleep(Duration::from_millis(500));
+    w.req(
+        61,
+        "tools/call",
+        json!({"name": "task", "arguments": task_args}),
+    );
+    stop_queued(&mut w);
+    let next = || loop {
+        let r = w.reply(60).expect("a reply");
+        if r["id"] == 60 || r["id"] == 61 {
+            break r;
+        }
+    };
+    let queued = next();
+    assert_eq!(queued["id"], 61, "{queued}");
+    assert_eq!(queued["result"]["isError"], true, "{queued}");
+    let exec = next();
+    assert_eq!(exec["id"], 60, "{exec}");
+    assert_eq!(exec["result"]["isError"], false, "{exec}");
+}
+
+#[test]
+fn a_queued_call_that_times_out_leaves_the_running_one_alone() {
+    exec_survives_a_stopped_queued_call(json!({"timeout": "1"}), |_| {});
+}
+
+#[test]
+fn a_queued_call_that_is_cancelled_leaves_the_running_one_alone() {
+    exec_survives_a_stopped_queued_call(json!({}), |w| {
+        w.send_raw(
+            &json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 61}})
+                .to_string(),
+        );
+    });
+}
+
 /// A timeout must stop its command even where no `kill` program exists on PATH.
 #[cfg(unix)]
 #[test]

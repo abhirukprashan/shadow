@@ -403,7 +403,7 @@ pub struct Change {
 }
 
 /// Whether two entries have the same content and kind.
-fn same(a: &FileEntry, b: &FileEntry) -> bool {
+pub(crate) fn same(a: &FileEntry, b: &FileEntry) -> bool {
     a.hash == b.hash && a.kind == b.kind
 }
 
@@ -434,14 +434,19 @@ pub fn diff(base: &Manifest, other: &Manifest) -> Vec<Change> {
     changes
 }
 
+/// The baseline manifest as recorded, with the paths ignored since then.
+pub fn recorded_baseline(ws_dir: &Path) -> Result<Manifest> {
+    let raw = fs::read(ws_dir.join(BASELINE_FILE))
+        .with_context(|| format!("missing baseline manifest in {}", ws_dir.display()))?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
 /// Load the baseline manifest recorded when the workspace was created.
 ///
 /// Leaves out folders that are no longer tracked in the workspace, or their
 /// files would look deleted and a merge would delete them from the project.
 pub fn baseline(ws_dir: &Path) -> Result<Manifest> {
-    let raw = fs::read(ws_dir.join(BASELINE_FILE))
-        .with_context(|| format!("missing baseline manifest in {}", ws_dir.display()))?;
-    let mut manifest: Manifest = serde_json::from_slice(&raw)?;
+    let mut manifest = recorded_baseline(ws_dir)?;
     let rules = cow::ignore_rules(ws_dir);
     let mut seen = Default::default();
     manifest.retain(|rel, _| !cow::in_generated(ws_dir, &rules, rel, &mut seen));

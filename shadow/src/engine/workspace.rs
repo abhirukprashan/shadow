@@ -1142,7 +1142,7 @@ impl Engine {
         let base = self.baseline(ws)?;
         let mut manifest = self.workspace_manifest(ws)?;
         for (rel, entry) in &mut manifest {
-            if base.get(rel) == Some(entry) {
+            if base.get(rel).is_some_and(|b| snapshot::same(b, entry)) {
                 continue;
             }
             let saved = dir.join("files").join(snapshot::rel_path(rel));
@@ -1197,11 +1197,15 @@ impl Engine {
 
         let ws_path = Path::new(&ws.path);
         merger::check(ws_path, &writes, &deletes)?;
-        let base = self.baseline(&ws)?;
+        // Unfiltered: a path ignored since the checkpoint was not copied into it either.
+        let base = snapshot::recorded_baseline(ws_path)?;
         let op = Uuid::new_v4();
         let staged = self.undo_dir(op).join("restore");
         for rel in &writes {
-            let source = if base.get(rel) == wanted.get(rel) {
+            let source = if base
+                .get(rel)
+                .is_some_and(|b| snapshot::same(b, &wanted[rel]))
+            {
                 self.baseline_dir(&ws)
             } else {
                 dir.join("files")

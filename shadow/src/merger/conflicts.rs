@@ -408,6 +408,61 @@ fn binary_hunks() -> Vec<ConflictHunk> {
     }]
 }
 
+/// The project's rules leave out files that the workspace changed.
+#[derive(Debug)]
+pub struct LeftOut(String);
+
+impl std::fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LeftOut {}
+
+/// What `ws` changed, or an error naming the changed files that the project's rules leave out:
+/// dropping them quietly would lose the work when the workspace is removed.
+fn changed_paths(
+    engine: &Engine,
+    ws: &Workspace,
+    base: &Manifest,
+    ours: &Manifest,
+) -> Result<Vec<String>> {
+    let root = engine.root();
+    let rules = cow::ignore_rules(root);
+    let paths: Vec<String> = snapshot::diff(base, ours)
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    let mut seen = Default::default();
+    let named = paths.iter().map(String::as_str);
+    let (ignored, rest): (Vec<&str>, Vec<&str>) =
+        named.partition(|p| cow::ignored(&rules, p, false));
+    if !ignored.is_empty() {
+        return Err(LeftOut(format!(
+            "the project's .shadowignore leaves out {}, changed in '{}'; nothing was done. \
+             Change .shadowignore or undo those changes in the workspace",
+            ignored.join(", "),
+            ws.name
+        ))
+        .into());
+    }
+    let generated: Vec<&str> = rest
+        .into_iter()
+        .filter(|p| cow::in_generated(root, &rules, p, &mut seen))
+        .collect();
+    if !generated.is_empty() {
+        return Err(LeftOut(format!(
+            "the project now treats the folder of {} as build output, changed in '{}'; nothing \
+             was done. Move those files to another folder or undo those changes in the workspace",
+            generated.join(", "),
+            ws.name
+        ))
+        .into());
+    }
+    Ok(paths)
+}
+
 /// Merge everything `ws` changed since its own baseline onto the project root.
 ///
 /// `prior` (with the label of the workspace it came from) holds decisions
@@ -428,26 +483,7 @@ fn merge_onto(
     let ours_dir = Path::new(&ws.path);
     let base = engine.baseline(ws)?;
     let ours = engine.workspace_manifest(ws)?;
-    let rules = cow::ignore_rules(engine.root());
-    let (left_out, paths): (Vec<String>, Vec<String>) = snapshot::diff(&base, &ours)
-        .into_iter()
-        .map(|c| c.path)
-        .partition(|path| cow::ignored(&rules, path, false));
-    // Dropping them quietly would lose the work when the workspace is removed.
-    if !left_out.is_empty() {
-        anyhow::bail!(
-            "the project's .shadowignore leaves out {}, changed in '{}'; nothing was merged. \
-             Change .shadowignore or undo those changes in the workspace",
-            left_out.join(", "),
-            ws.name
-        );
-    }
-    // The project may have stopped tracking a folder since.
-    let mut seen = Default::default();
-    let paths: Vec<String> = paths
-        .into_iter()
-        .filter(|path| !cow::in_generated(engine.root(), &rules, path, &mut seen))
-        .collect();
+    let paths = changed_paths(engine, ws, &base, &ours)?;
 
     // Baseline manifests are plain files, so treat every key as hostile
     // before it touches the filesystem.
@@ -1247,6 +1283,20 @@ fn finalize(
                 .ok_or_else(|| anyhow::anyhow!("integration merge requires --out"))?;
             // Applied before the workspace is recorded, so a failure leaves no half-merged workspace.
             let out = engine.create_with(out_name, None, &Details::default(), |path| {
+                // An edit the merge did not see is in this copy, and would be overwritten here.
+                let copied = path.join(BASELINE_DIR);
+                for rel in write_paths.iter().chain(&delete_paths) {
+                    let now = match merger::occupied(&copied, rel) {
+                        true => snapshot::entry(&copied.join(snapshot::rel_path(rel)), rel)?,
+                        false => None,
+                    };
+                    if used.root.get(rel).is_some_and(|seen| *seen != now) {
+                        anyhow::bail!(
+                            "'{rel}' changed in the project during the merge; nothing was merged, \
+                             try again"
+                        );
+                    }
+                }
                 merger::apply(&staging, path, &write_paths, &delete_paths)
             })?;
             keep_merge_files(engine, op, Path::new(&out.path), &write_paths)?;
@@ -1457,6 +1507,8 @@ pub fn integrate(
     out: &str,
     dry_run: bool,
 ) -> Result<MergeReport> {
+    // Taken first, so that the sources are read after the wait.
+    let _turn = (!dry_run).then(|| engine.merge_turn()).transpose()?;
     let ws1 = engine.find(first)?;
     let ws2 = engine.find(second)?;
     crate::engine::workspace::check_not_copy(&ws1)?;
@@ -1822,10 +1874,15 @@ fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
     let before = engine.baseline(&ws)?;
     let project = snapshot::compute(root)?;
     let ours = engine.workspace_manifest(&ws)?;
+    // The rules arrive with the sync, and would hide these edits in the workspace too.
+    changed_paths(engine, &ws, &before, &ours)?;
 
+    // Untouched files that the project only hides keep their baseline, or they would look added.
+    let (rules, mut seen) = (cow::ignore_rules(root), Default::default());
     let paths: Vec<String> = snapshot::diff(&before, &project)
         .into_iter()
         .map(|c| c.path)
+        .filter(|rel| !cow::in_generated(root, &rules, rel, &mut seen))
         .collect();
     let mut plan = Vec::new();
     for rel in &paths {
@@ -1919,6 +1976,8 @@ fn apply_sync(
 ) -> Result<SyncReport> {
     let ws_dir = PathBuf::from(&ws.path);
     let base_dir = engine.baseline_dir(ws);
+    // Undo puts back the whole baseline; `before` lacks the paths ignored since.
+    let recorded = snapshot::recorded_baseline(&ws_dir)?;
     let op = Uuid::new_v4();
     let mut touched = paths.clone();
     touched.push(SYNC_CONFLICTS.to_string());
@@ -1989,10 +2048,10 @@ fn apply_sync(
         Ok(report) => report,
         Err(e) => {
             // Nothing is recorded yet: put back what was written so far.
-            let _ = engine.unsync(op, ws, &touched, &before);
+            let _ = engine.unsync(op, ws, &touched, &recorded);
             return Err(e);
         }
     };
-    engine.finish_sync(op, ws, touched, before)?;
+    engine.finish_sync(op, ws, touched, recorded)?;
     Ok(report)
 }
