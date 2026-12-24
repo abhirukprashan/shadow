@@ -1247,6 +1247,20 @@ fn finalize(
                 .ok_or_else(|| anyhow::anyhow!("integration merge requires --out"))?;
             // Applied before the workspace is recorded, so a failure leaves no half-merged workspace.
             let out = engine.create_with(out_name, None, &Details::default(), |path| {
+                // An edit the merge did not see is in this copy, and would be overwritten here.
+                let copied = path.join(BASELINE_DIR);
+                for rel in write_paths.iter().chain(&delete_paths) {
+                    let now = match merger::occupied(&copied, rel) {
+                        true => snapshot::entry(&copied.join(snapshot::rel_path(rel)), rel)?,
+                        false => None,
+                    };
+                    if used.root.get(rel).is_some_and(|seen| *seen != now) {
+                        anyhow::bail!(
+                            "'{rel}' changed in the project during the merge; nothing was merged, \
+                             try again"
+                        );
+                    }
+                }
                 merger::apply(&staging, path, &write_paths, &delete_paths)
             })?;
             keep_merge_files(engine, op, Path::new(&out.path), &write_paths)?;
@@ -1457,6 +1471,8 @@ pub fn integrate(
     out: &str,
     dry_run: bool,
 ) -> Result<MergeReport> {
+    // Taken first, so that the sources are read after the wait.
+    let _turn = (!dry_run).then(|| engine.merge_turn()).transpose()?;
     let ws1 = engine.find(first)?;
     let ws2 = engine.find(second)?;
     crate::engine::workspace::check_not_copy(&ws1)?;

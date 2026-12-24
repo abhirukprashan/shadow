@@ -6667,3 +6667,59 @@ fn status_counts_a_chmod_only_change() {
     let rows = json_out(p, &["status", "--json", "--full"], 0);
     assert!(rows.to_string().contains("\"changed_files\":1"), "{rows}");
 }
+
+/// Workspaces `a` (first line of zzz.txt) and `b` (its own file), for a merge with `--out`.
+fn two_for_out(p: &Path) {
+    fs::write(new_ws(p, "a").join("zzz.txt"), "A\n2\n3\n4\n5\n").unwrap();
+    fs::write(new_ws(p, "b").join("b.txt"), "b\n").unwrap();
+}
+
+#[test]
+fn a_merge_out_waits_its_turn_and_keeps_edits_made_meanwhile() {
+    let proj = project(&[("zzz.txt", "1\n2\n3\n4\n5\n")]);
+    let p = proj.path();
+    two_for_out(p);
+    let holder = fs::File::create(p.join(".shadow/merge.lock")).unwrap();
+    holder.lock().unwrap();
+    let mut child = shadow(p, &["merge", "a", "b", "--out", "c"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let waited = child.try_wait().unwrap().is_none();
+    fs::write(p.join("zzz.txt"), "1\n2\n3\n4\nEDIT\n").unwrap();
+    drop(holder);
+    assert!(child.wait().unwrap().success());
+    assert!(waited, "did not wait for the other merge");
+    assert!(shadow(p, &["merge", "c"]).status().unwrap().success());
+    assert_eq!(read(p.join("zzz.txt")), "A\n2\n3\n4\nEDIT\n");
+}
+
+#[test]
+fn a_project_edit_during_a_merge_out_is_never_erased() {
+    let proj = project(&[("zzz.txt", "1\n2\n3\n4\n5\n")]);
+    let p = proj.path();
+    // Enough files that the project is still being copied when the edit lands.
+    for i in 0..400 {
+        put(p, &format!("many/{i}.txt"), &format!("{i}\n"));
+    }
+    two_for_out(p);
+    let mut child = shadow(p, &["merge", "a", "b", "--out", "c"])
+        .spawn()
+        .unwrap();
+    let staged = p.join(".shadow/staging/a+b/zzz.txt");
+    while !staged.exists() && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    fs::write(p.join("zzz.txt"), "1\n2\n3\n4\nEDIT\n").unwrap();
+    if child.wait().unwrap().success() {
+        assert!(shadow(p, &["merge", "c"]).status().unwrap().success());
+        assert_eq!(read(p.join("zzz.txt")), "A\n2\n3\n4\nEDIT\n");
+    } else {
+        assert_eq!(read(p.join("zzz.txt")), "1\n2\n3\n4\nEDIT\n");
+        let rows = json_out(p, &["status", "--json"], 0).to_string();
+        assert!(!rows.contains("\"name\":\"c\""), "{rows}");
+        let left = fs::read_dir(p.join(".shadow-workspaces")).unwrap();
+        let mut names = left.map(|e| e.unwrap().file_name());
+        assert!(!names.any(|n| n.to_string_lossy().starts_with("c_")));
+    }
+}
