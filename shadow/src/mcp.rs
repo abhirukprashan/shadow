@@ -77,8 +77,10 @@ struct Who {
 #[derive(Default)]
 struct Kids {
     pids: Vec<u32>,
-    /// Set while a call timed out or the server stops: no new child starts.
-    cancel: bool,
+    /// The stop flag of the running call: once set, no new child starts.
+    running: Option<Arc<AtomicBool>>,
+    /// The server stops: no call may start a child any more.
+    closing: bool,
 }
 
 struct Run {
@@ -108,15 +110,15 @@ impl Who {
         self.kids.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts a new call: its child may run only if its timer has not expired.
-    fn begin(&self, expired: bool) {
-        self.kids().cancel = expired;
+    /// Starts a new call: its children may run only while `stop` is not set.
+    fn begin(&self, stop: Arc<AtomicBool>) {
+        self.kids().running = Some(stop);
     }
 
     fn run(&self, args: &[String]) -> Run {
         let spawned = {
             let mut k = self.kids();
-            if k.cancel {
+            if k.closing || k.running.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
                 return Run {
                     ok: false,
                     stdout: String::new(),
@@ -1043,12 +1045,14 @@ fn limit_arg(a: &Value) -> Result<Option<Duration>, String> {
 type Calls = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
 /// Stops a call: its CLI children are killed, and no later child of it may start.
-fn stop_call(stop: &AtomicBool, kids: &Mutex<Kids>) {
-    let mut k = kids.lock().unwrap_or_else(PoisonError::into_inner);
+fn stop_call(stop: &Arc<AtomicBool>, kids: &Mutex<Kids>) {
+    let k = kids.lock().unwrap_or_else(PoisonError::into_inner);
     stop.store(true, Ordering::SeqCst);
-    k.cancel = true;
-    for pid in k.pids.clone() {
-        kill_tree(pid, true);
+    // The children belong to the running call; a queued one has none.
+    if k.running.as_ref().is_some_and(|r| Arc::ptr_eq(r, stop)) {
+        for pid in &k.pids {
+            kill_tree(*pid, true);
+        }
     }
 }
 
@@ -1072,7 +1076,7 @@ fn call_async(
     thread::spawn(move || {
         let mut s = session.lock().unwrap_or_else(PoisonError::into_inner);
         // A call queued past its timer or its cancel must not start.
-        s.who.begin(late.load(Ordering::SeqCst));
+        s.who.begin(late);
         let r = s.call(&name, &args);
         drop(s);
         let _ = tx.send(r);
@@ -1374,7 +1378,7 @@ pub fn serve(
         let _ = c.kill();
         let _ = c.wait();
     }
-    who.kids().cancel = true;
+    who.kids().closing = true;
     // Children get 3 s to finish before the hard kill.
     let t = std::time::Instant::now();
     while !who.kids().pids.is_empty() && t.elapsed() < Duration::from_secs(3) {
