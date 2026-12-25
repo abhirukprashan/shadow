@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Recursive workspace materialisation built on top of the reflink primitives.
+//! Copying the project into a workspace, and what is left out.
 
 use crate::co_w::fs_utils;
 use crate::engine::snapshot::{self, Manifest};
@@ -12,11 +12,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-/// Internal directories that must never be copied into a workspace. This
-/// includes engine state (which would recurse) and per-workspace build
-/// artifacts (`node_modules/`, `.shadow-artifacts/`) which are isolated per
-/// workspace rather than shared. Folders that need a closer look are
-/// handled by [`is_generated`].
+/// Never copied into a workspace; see [`is_generated`] for folders that need a closer look.
 pub const RESERVED_DIRS: &[&str] = &[
     ".shadow",
     ".shadow-workspaces",
@@ -29,16 +25,14 @@ pub const RESERVED_DIRS: &[&str] = &[
     "node_modules",
 ];
 
-/// Engine-internal files that live alongside workspace contents and are never
-/// treated as tracked content.
+/// Shadow's own files inside a workspace; never tracked.
 pub const RESERVED_FILES: &[&str] = &[
     ".shadow-lock",
     ".shadow-baseline.json",
     ".shadow-sync-conflicts.json",
 ];
 
-/// Whether any component of `rel` names an engine-internal directory or file.
-///
+/// Whether any part of `rel` is one of the names above.
 pub fn is_reserved(rel: &Path) -> bool {
     rel.components().any(|c| {
         let name = c.as_os_str();
@@ -102,11 +96,10 @@ const GENERATED_DIRS: &[&str] = &[
     ".turbo",
 ];
 
-/// Whether `dir` holds installed dependencies, caches or build output, which
-/// are large, easy to recreate, and never copied, tracked or merged.
+/// Whether `dir` holds dependencies, caches or build output.
 ///
-/// Names that projects also use for source code (`dist`, `build`, `vendor`) are
-/// left alone, and `target` only counts next to a build file that produces it.
+/// `dist`, `build` and `vendor` are often source, so they do not count, and `target`
+/// counts only next to a build file.
 fn is_generated(dir: &Path) -> bool {
     let named = |name: &str| dir.file_name().is_some_and(|n| n == name);
     GENERATED_DIRS.iter().any(|name| named(name))
@@ -132,9 +125,8 @@ pub fn ignore_rules(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether the `/`-separated `rel`, or a folder above it, matches a rule. A rule
-/// without a `/` matches a name at any depth, one with a `/` matches from the
-/// root, and a trailing `/` matches folders only.
+/// Whether `rel`, or a folder above it, matches a rule. Without a `/` a rule matches
+/// at any depth, with one from the root; a trailing `/` matches folders only.
 pub fn ignored(rules: &[String], rel: &str, is_dir: bool) -> bool {
     // Workspaces need the rules too, so the file itself is always tracked.
     if rel == ".shadowignore" {
@@ -214,8 +206,7 @@ pub fn in_generated(
         })
 }
 
-/// Walk everything below `root` that belongs to the project, directories before
-/// their contents. Single source of truth for what the engine copies and tracks.
+/// Everything below `root` that belongs to the project, folders before their contents.
 pub fn walk(root: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> + '_ {
     let rules = ignore_rules(root);
     WalkDir::new(root)
@@ -231,8 +222,7 @@ pub fn walk(root: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEnt
         })
 }
 
-/// Copy one file (or the symlink itself), creating parent directories. A
-/// failed reflink falls back to a byte copy.
+/// Copy a file, or a symlink as a link, sharing its blocks if the filesystem can.
 pub fn clone_entry(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
@@ -246,11 +236,9 @@ pub fn clone_entry(src: &Path, dst: &Path) -> Result<()> {
     fs_utils::copy_file(src, dst)
 }
 
-/// Copy the tree below `src` into `base` and `ws`, skipping engine-internal and
-/// generated directories, and describe what was copied.
+/// Copy the tree below `src` into `base` and `ws`, and describe the copy.
 ///
-/// Directories are made first, then files are copied in parallel, each read
-/// once, so the manifest, `base` and `ws` agree even if `src` changes meanwhile.
+/// Each file is read once, so all three agree even if `src` changes meanwhile.
 pub fn materialize(src: &Path, base: &Path, ws: &Path) -> Result<Manifest> {
     let mut files = Vec::new();
     for dir in [base, ws] {
@@ -278,12 +266,10 @@ pub fn materialize(src: &Path, base: &Path, ws: &Path) -> Result<Manifest> {
     Ok(entries.into_iter().flatten().collect())
 }
 
-/// Give the workspace `ws` the Node packages installed in the project `root`
-/// without copying them.
+/// Link the project's Node packages into the workspace `ws`.
 ///
-/// Every `node_modules` becomes a real folder with one link per package. Linking
-/// the folder itself would be simpler, but then `npm ci` in the workspace empties
-/// the project's `node_modules`.
+/// One link per package: with `node_modules` itself linked, `npm ci` in the workspace
+/// would empty the project's.
 pub fn link_packages(root: &Path, ws: &Path) -> Result<()> {
     let root = &canonicalize(root)?;
     link_folder(root, ws, &root.join("node_modules"))?;
@@ -320,8 +306,7 @@ fn link_folder(root: &Path, ws: &Path, from: &Path) -> Result<()> {
         if is(".") {
             continue;
         }
-        // A monorepo's own packages are links to its source: use the
-        // workspace's version of that, not the project's.
+        // A monorepo's own packages link to its source: use the workspace's version.
         let local = real
             .strip_prefix(root)
             .ok()
@@ -333,12 +318,7 @@ fn link_folder(root: &Path, ws: &Path, from: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Aggregate size of the tree [`materialize`] would copy.
-///
-/// Uses the exact same reserved-directory pruning as the copy walk, so the
-/// numbers describe the real clone cost: engine state, `.git`, `target/`,
-/// `node_modules/` etc. never count because they are never copied. Returns
-/// `(bytes, files)`.
+/// Bytes and files that [`materialize`] would copy.
 pub fn tree_stats(src: &Path) -> Result<(u64, u64)> {
     let mut bytes = 0u64;
     let mut files = 0u64;
@@ -353,108 +333,4 @@ pub fn tree_stats(src: &Path) -> Result<(u64, u64)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn materialize_copies_tree_and_agrees_with_manifest() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        std::fs::create_dir_all(src.join("deep")).unwrap();
-        std::fs::create_dir_all(src.join(".shadow")).unwrap();
-        std::fs::write(src.join("root.txt"), b"root").unwrap();
-        std::fs::write(src.join("deep/leaf.txt"), b"leaf").unwrap();
-        std::fs::write(src.join(".shadow/db"), b"secret").unwrap();
-        let ro = src.join("ro.txt");
-        std::fs::write(&ro, b"ro").unwrap();
-        let mut perm = std::fs::metadata(&ro).unwrap().permissions();
-        perm.set_readonly(true);
-        std::fs::set_permissions(&ro, perm).unwrap();
-
-        let (base, ws) = (dir.path().join("base"), dir.path().join("ws"));
-        let mut manifest = materialize(&src, &base, &ws).unwrap();
-        manifest.values_mut().for_each(|e| e.mtime = None);
-        assert_eq!(manifest.len(), 3);
-        assert_eq!(manifest, snapshot::compute(&base).unwrap());
-        assert_eq!(manifest, snapshot::compute(&ws).unwrap());
-        assert!(!ws.join(".shadow").exists());
-        for dir in [&base, &ws] {
-            assert!(
-                std::fs::metadata(dir.join("ro.txt"))
-                    .unwrap()
-                    .permissions()
-                    .readonly()
-            );
-        }
-    }
-
-    #[test]
-    fn tree_stats_matches_copy_set_and_sums_sizes() {
-        let base = tempfile::tempdir().unwrap();
-        let src = base.path().join("src");
-        std::fs::create_dir_all(src.join("sub")).unwrap();
-        std::fs::create_dir_all(src.join("target")).unwrap();
-        std::fs::create_dir_all(src.join(".git")).unwrap();
-        std::fs::write(src.join("a.txt"), b"12345").unwrap();
-        std::fs::write(src.join("sub/b.txt"), b"abc").unwrap();
-        std::fs::write(src.join("target/CACHEDIR.TAG"), b"").unwrap();
-        std::fs::write(src.join("target/big.o"), b"should be ignored").unwrap();
-        std::fs::write(src.join(".git/config"), b"ignored").unwrap();
-
-        let (bytes, files) = tree_stats(&src).unwrap();
-        assert_eq!(files, 2);
-        assert_eq!(bytes, 8);
-    }
-}
-
-#[cfg(test)]
-mod ignore_tests {
-    use super::*;
-
-    #[test]
-    fn rules_match_names_paths_and_folders() {
-        let rules: Vec<String> = ["data/", "*.log", "sub/keep.txt", "/top.txt"]
-            .map(String::from)
-            .to_vec();
-        assert!(ignored(&rules, "data", true));
-        assert!(ignored(&rules, "data/x.txt", false));
-        assert!(!ignored(&rules, "data", false));
-        assert!(!ignored(&rules, "datafile", false));
-        assert!(ignored(&rules, "x.log", false));
-        assert!(ignored(&rules, "a/b.log", false));
-        assert!(ignored(&rules, "sub/keep.txt", false));
-        assert!(!ignored(&rules, "sub/other.txt", false));
-        assert!(!ignored(&rules, "a/sub/keep.txt", false));
-        assert!(ignored(&rules, "top.txt", false));
-        assert!(!ignored(&rules, "a/top.txt", false));
-        assert!(!ignored(&[".shadowignore".into()], ".shadowignore", false));
-    }
-
-    #[test]
-    fn glob_does_not_blow_up() {
-        let name = "a".repeat(60);
-        let start = std::time::Instant::now();
-        assert!(!glob(&format!("{}b", "a*".repeat(14)), &name));
-        assert!(glob("a*a*a*", &name));
-        assert!(start.elapsed() < std::time::Duration::from_secs(1));
-    }
-
-    #[test]
-    fn rules_survive_a_bom_and_a_stray_byte() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(".shadowignore"),
-            b"\xEF\xBB\xBFsecret.txt\r\n# caf\xE9\r\ndata/\r\n",
-        )
-        .unwrap();
-        assert_eq!(ignore_rules(dir.path()), ["secret.txt", "data/"]);
-    }
-
-    #[test]
-    fn glob_wildcards() {
-        assert!(glob("a?c*", "abcdef"));
-        assert!(glob("*", "name"));
-        assert!(!glob("*", "a/b"));
-        assert!(!glob("a?", "a"));
-    }
-}
+mod tests;

@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Content manifests used for fast diffing, 3-way comparison and conflict
-//! detection.
+//! Manifests: the hash and kind of every file in a tree.
 //!
-//! A manifest is a map of workspace-relative path -> [`FileEntry`] capturing a
-//! file's size and content hash. The manifest taken at workspace creation time
-//! acts as the 3-way merge *base*, while a freshly computed manifest supplies
-//! "ours" (workspace) and "theirs" (project root).
+//! The one taken when a workspace is made is the merge base.
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -33,7 +29,6 @@ pub enum Kind {
     Symlink,
 }
 
-/// Metadata about a single tracked file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub size: u64,
@@ -79,9 +74,8 @@ fn mode_of(_: &Metadata) -> u32 {
 
 /// Whether the link at `rel` below `root` pointing at `target` stays inside `root`.
 ///
-/// Links leading out are never tracked: promoting one could expose or overwrite
-/// files elsewhere. A folder on the way that is itself a link could lead
-/// elsewhere, so none but the last component may be one.
+/// One leading out is never tracked: merging it could expose or overwrite files
+/// elsewhere. So could a folder on the way that is itself a link.
 pub fn link_stays_inside(root: &Path, rel: &Path, target: &Path) -> bool {
     stays_inside(root, rel, target, 8)
 }
@@ -94,28 +88,20 @@ fn stays_inside(root: &Path, rel: &Path, target: &Path, depth: u32) -> bool {
     let mut parts = target.components().peekable();
     while let Some(c) = parts.next() {
         match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !cur.pop() {
-                    return false;
-                }
-            }
-            Component::Normal(n) => {
-                cur.push(n);
-                let here = root.join(&cur);
-                if here.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                    if depth == 0 || parts.peek().is_some() || through {
-                        return false;
-                    }
-                    // A link to a link: that one must stay inside too.
-                    match fs::read_link(&here) {
-                        Ok(next) if stays_inside(root, &cur, &next, depth - 1) => {}
-                        _ => return false,
-                    }
-                }
-            }
+            Component::CurDir => continue,
+            Component::ParentDir if cur.pop() => continue,
+            Component::Normal(n) => cur.push(n),
             _ => return false,
         }
+        let here = root.join(&cur);
+        if !here.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            continue;
+        }
+        if depth == 0 || parts.peek().is_some() || through {
+            return false;
+        }
+        // A link to a link: that one must stay inside too.
+        return fs::read_link(&here).is_ok_and(|next| stays_inside(root, &cur, &next, depth - 1));
     }
     true
 }
@@ -156,6 +142,23 @@ fn inspect(path: &Path, rel: &Path) -> Result<Option<(Metadata, Kind)>> {
 
 fn link_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read_link(path)?.into_os_string().into_encoded_bytes())
+}
+
+/// Copy the file or link `rel` of the tree `from` to the same place below `to`.
+pub fn copy_path(from: &Path, to: &Path, rel: &str) -> Result<()> {
+    let rel = rel_path(rel);
+    cow::clone_entry(&from.join(&rel), &to.join(&rel))
+}
+
+/// Describe those of `rels` that are files or links below `dir`.
+pub fn entries(dir: &Path, rels: &[String]) -> Result<Manifest> {
+    let mut found = Manifest::new();
+    for rel in rels {
+        if let Some(entry) = entry(&dir.join(rel_path(rel)), rel)? {
+            found.insert(rel.clone(), entry);
+        }
+    }
+    Ok(found)
 }
 
 /// Describe the file or link at `path`, which is `rel` within its tree.
@@ -347,12 +350,7 @@ fn cached(known: Option<&Manifest>, rel: &str, path: &Path) -> Option<FileEntry>
     fresh.then(|| old.clone())
 }
 
-/// Compute a manifest for the tree rooted at `root`, skipping engine-internal
-/// files and directories.
-///
-/// The walk collects the file list serially (metadata-bound), then hashes
-/// files in parallel across all cores. Each file is streamed through SHA-256
-/// in 64 KiB chunks, so peak memory stays constant regardless of file size.
+/// The manifest of the tree at `root`.
 pub fn compute(root: &Path) -> Result<Manifest> {
     compute_with(root, None)
 }
@@ -388,7 +386,6 @@ fn compute_with(root: &Path, known: Option<&Manifest>) -> Result<Manifest> {
     Ok(entries.into_iter().collect())
 }
 
-/// The classification of a path between two manifests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
     Added,
@@ -408,28 +405,20 @@ pub(crate) fn same(a: &FileEntry, b: &FileEntry) -> bool {
 }
 
 pub fn diff(base: &Manifest, other: &Manifest) -> Vec<Change> {
-    let mut changes = Vec::new();
-    for (path, entry) in other {
-        match base.get(path) {
-            None => changes.push(Change {
-                path: path.clone(),
-                kind: ChangeKind::Added,
-            }),
-            Some(old) if !same(old, entry) => changes.push(Change {
-                path: path.clone(),
-                kind: ChangeKind::Modified,
-            }),
-            _ => {}
-        }
-    }
-    for path in base.keys() {
-        if !other.contains_key(path) {
-            changes.push(Change {
-                path: path.clone(),
-                kind: ChangeKind::Deleted,
-            });
-        }
-    }
+    let change = |path: &String, kind| Change {
+        path: path.clone(),
+        kind,
+    };
+    let mut changes: Vec<Change> = other
+        .iter()
+        .filter_map(|(path, entry)| match base.get(path) {
+            None => Some(change(path, ChangeKind::Added)),
+            Some(old) if !same(old, entry) => Some(change(path, ChangeKind::Modified)),
+            Some(_) => None,
+        })
+        .collect();
+    let gone = base.keys().filter(|path| !other.contains_key(*path));
+    changes.extend(gone.map(|path| change(path, ChangeKind::Deleted)));
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     changes
 }
@@ -441,10 +430,14 @@ pub fn recorded_baseline(ws_dir: &Path) -> Result<Manifest> {
     Ok(serde_json::from_slice(&raw)?)
 }
 
-/// Load the baseline manifest recorded when the workspace was created.
-///
-/// Leaves out folders that are no longer tracked in the workspace, or their
-/// files would look deleted and a merge would delete them from the project.
+/// Record `manifest` as the baseline of the workspace at `ws_dir`.
+pub fn write_baseline(ws_dir: &Path, manifest: &Manifest) -> Result<()> {
+    let json = serde_json::to_vec(manifest)?;
+    Ok(fs_utils::write_atomic(&ws_dir.join(BASELINE_FILE), &json)?)
+}
+
+/// The baseline without folders that are no longer tracked: their files would look
+/// deleted, and a merge would delete them from the project.
 pub fn baseline(ws_dir: &Path) -> Result<Manifest> {
     let mut manifest = recorded_baseline(ws_dir)?;
     let rules = cow::ignore_rules(ws_dir);
@@ -465,112 +458,4 @@ pub fn workspace_changes_quick(ws_dir: &Path) -> Result<Vec<Change>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn write(dir: &Path, name: &str, data: &[u8]) {
-        let p = dir.join(name);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(p, data).unwrap();
-    }
-
-    #[test]
-    fn detects_added_modified_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "keep.txt", b"same");
-        write(dir.path(), "mod.txt", b"old");
-        write(dir.path(), "gone.txt", b"bye");
-        let base = compute(dir.path()).unwrap();
-
-        fs::write(dir.path().join("mod.txt"), b"new").unwrap();
-        fs::remove_file(dir.path().join("gone.txt")).unwrap();
-        write(dir.path(), "added.txt", b"hi");
-        let other = compute(dir.path()).unwrap();
-
-        let changes = diff(&base, &other);
-        let kinds: Vec<_> = changes.iter().map(|c| (c.kind, c.path.as_str())).collect();
-        assert!(kinds.contains(&(ChangeKind::Added, "added.txt")));
-        assert!(kinds.contains(&(ChangeKind::Modified, "mod.txt")));
-        assert!(kinds.contains(&(ChangeKind::Deleted, "gone.txt")));
-        assert!(!kinds.iter().any(|(_, p)| *p == "keep.txt"));
-
-        assert_eq!(changes.len(), 3);
-        assert!(diff(&base, &base).is_empty());
-    }
-
-    #[test]
-    fn only_links_inside_the_project_are_tracked() {
-        let root = Path::new("no-such-root");
-        let ok = |rel: &str, to: &str| link_stays_inside(root, Path::new(rel), Path::new(to));
-        assert!(ok("link", "file"));
-        assert!(ok("a/link", "../b/file"));
-        assert!(ok("a/b/link", "./../../file"));
-        assert!(ok("a/b/link", "dir/../file"));
-        assert!(!ok("link", "/etc/passwd"));
-        assert!(!ok("link", "../file"));
-        assert!(!ok("a/link", "../../file"));
-        assert!(!ok("link", "dir/../../file"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn links_are_checked_through_the_folders_on_the_way() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir_all(root.join("sub")).unwrap();
-        fs::write(root.join("x"), b"x").unwrap();
-        let ok = |rel: &str, to: &str| link_stays_inside(root, Path::new(rel), Path::new(to));
-        assert!(ok("l", "x"));
-        assert!(ok("l", "sub/x"));
-        assert!(ok("l", "sub/../x"));
-        assert!(!ok("l", "../x"));
-        assert!(!ok("l", "sub/../../x"));
-        // A folder on the way that is a link is refused, but only when it is not the last part.
-        std::os::unix::fs::symlink(dir.path().join("sub"), root.join("a")).unwrap();
-        assert!(!ok("l", "a/x"));
-        assert!(!ok("l", "a/../x"));
-        assert!(!ok("l", "a"));
-        assert!(!ok("l", "a/"));
-        std::os::unix::fs::symlink("sub", root.join("b")).unwrap();
-        assert!(ok("l", "b"));
-        assert!(!ok("l", "b/"));
-        assert!(!ok("l", "b/."));
-        std::os::unix::fs::symlink("b", root.join("c")).unwrap();
-        assert!(ok("l", "c"));
-        std::os::unix::fs::symlink("e", root.join("d")).unwrap();
-        std::os::unix::fs::symlink("d", root.join("e")).unwrap();
-        assert!(!ok("l", "d"));
-    }
-
-    #[test]
-    fn hashes_large_file_with_constant_memory() {
-        let dir = tempfile::tempdir().unwrap();
-        // 5 MiB of non-trivial content exercises the chunked read loop.
-        let chunk: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
-        let mut big = Vec::with_capacity(5 * 1024 * 1024);
-        while big.len() < 5 * 1024 * 1024 {
-            big.extend_from_slice(&chunk);
-        }
-        fs::write(dir.path().join("big.bin"), &big).unwrap();
-
-        let m = compute(dir.path()).unwrap();
-        assert_eq!(m["big.bin"].size, big.len() as u64);
-        assert_eq!(m["big.bin"].hash.len(), 64);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_utf8_names_round_trip_and_reserved_chars_are_refused() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::path::PathBuf;
-        let raw = PathBuf::from(std::ffi::OsStr::from_bytes(b"dir/caf\xe9\xff.txt"));
-        let key = rel_name(&raw).unwrap();
-        assert_eq!(rel_path(&key), raw);
-        assert_eq!(rel_name(Path::new("plain/a.txt")).unwrap(), "plain/a.txt");
-        assert_eq!(rel_path("plain/a.txt"), Path::new("plain/a.txt"));
-        assert!(rel_name(Path::new("x\u{10FF41}y")).is_err());
-    }
-}
+mod tests;

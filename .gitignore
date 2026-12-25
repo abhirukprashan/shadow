@@ -19,3 +19,7 @@ target/
 .shadow-workspaces/
 .shadow-staging/
 .shadow-artifacts/
+
+# Local notes and per-machine config
+CODEMAP.md
+*.mcp.json

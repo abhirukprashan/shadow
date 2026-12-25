@@ -1,21 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Embedded `redb` metadata store.
+//! The metadata database, `.shadow/metadata.redb`.
 //!
-//! All durable shadow state (workspaces, internal commits and the operation
-//! log) lives in a single `.shadow/metadata.redb` file. Retries are reserved
-//! for genuine transient storage conditions (interrupted/would-block I/O);
-//! logic errors surface immediately instead of being masked by backoff.
+//! Only one process can have it open, so commands hold it as briefly as they can.
 
-// `redb::Error` is a large flat enum; boxing it would churn every call site
-// for a negligible gain on the error path only.
+// Boxing redb::Error would touch every call site to speed up the error path.
 #![allow(clippy::result_large_err)]
 
 use crate::engine::workspace::hidden_char;
 use crate::storage::models::{Commit, Event, OperationLog, Workspace};
 use anyhow::{Context, Result};
-use redb::{Database, DatabaseError, ReadableTable, TableDefinition};
+use redb::{Database, DatabaseError, ReadableTable, TableDefinition, WriteTransaction};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::path::Path;
@@ -52,9 +48,8 @@ const MAX_RETRIES: u32 = 8;
 /// How long to wait for another shadow process in silence.
 const QUIET_WAIT: Duration = Duration::from_secs(3);
 
-/// Handle to the embedded metadata database. Cheap to clone; the underlying
-/// [`redb::Database`] is shared behind an `Arc<Mutex<..>>`. It can be released
-/// while a long command runs and is opened again on the next use.
+/// The database, shared by its clones. [`Db::release`] lets other processes in; the
+/// next use opens it again.
 #[derive(Clone)]
 pub struct Db {
     path: std::path::PathBuf,
@@ -71,13 +66,7 @@ impl std::ops::Deref for Held<'_> {
     }
 }
 
-/// Whether a redb error is worth retrying (transient I/O only).
-///
-/// Contention inside this process is already serialised by the mutex, so the
-/// only realistic transient failures are interrupted/would-block I/O from the
-/// storage layer. Serde failures, corruption, type mismatches, etc. are
-/// deterministic and retried never. (`redb::Error` is a flat enum that
-/// collapses nested storage/table/transaction errors into top-level variants.)
+/// Whether trying again may help: only for interrupted I/O.
 fn is_transient(err: &redb::Error) -> bool {
     match err {
         redb::Error::Io(e) => matches!(
@@ -107,11 +96,43 @@ fn guard_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
+/// A key and its value, ready to store.
+type Record = (String, Vec<u8>);
+
+fn record<T: Serialize>(key: Uuid, value: &T) -> Result<Record> {
+    Ok((key.to_string(), serde_json::to_vec(value)?))
+}
+
+fn insert_all(
+    txn: &WriteTransaction,
+    table: Table,
+    records: &[Record],
+) -> std::result::Result<(), redb::Error> {
+    let mut table = txn.open_table(table)?;
+    for (key, value) in records {
+        table.insert(key.as_str(), value.as_slice())?;
+    }
+    Ok(())
+}
+
+/// Every record in `table`. One that cannot be read is an error: leaving it
+/// out would hide a workspace, or undo the wrong operation.
+fn read_all<T: DeserializeOwned>(
+    table: &impl ReadableTable<&'static str, &'static [u8]>,
+    name: Table,
+) -> Result<Vec<T>> {
+    table
+        .iter()?
+        .map(|row| {
+            serde_json::from_slice(row?.1.value()).with_context(|| {
+                format!("unreadable record in '{name}', perhaps of a newer shadow")
+            })
+        })
+        .collect()
+}
+
 impl Db {
-    /// Open (creating if necessary) the metadata database at `path`.
-    ///
-    /// Only one process can hold the database, so wait for a concurrent
-    /// command to finish instead of failing straight away.
+    /// Open or create the database, waiting while another command has it.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -149,20 +170,17 @@ impl Db {
         };
         // A read-only look avoids an fsync on every open.
         let have = db.begin_read()?;
-        if have.open_table(WORKSPACES).is_ok()
-            && have.open_table(COMMITS).is_ok()
-            && have.open_table(OPS).is_ok()
-            && have.open_table(EVENTS).is_ok()
-        {
-            return Ok(db);
-        }
+        let complete = [WORKSPACES, COMMITS, OPS]
+            .into_iter()
+            .all(|table| have.open_table(table).is_ok())
+            && have.open_table(EVENTS).is_ok();
         drop(have);
-        {
+        if !complete {
             let txn = db.begin_write()?;
-            let _ = txn.open_table(WORKSPACES)?;
-            let _ = txn.open_table(COMMITS)?;
-            let _ = txn.open_table(OPS)?;
-            let _ = txn.open_table(EVENTS)?;
+            for table in [WORKSPACES, COMMITS, OPS] {
+                txn.open_table(table)?;
+            }
+            txn.open_table(EVENTS)?;
             txn.commit()?;
         }
         Ok(db)
@@ -179,8 +197,7 @@ impl Db {
         Ok(Held(guard))
     }
 
-    /// Run a write `f` against the database, retrying with exponential backoff
-    /// only when the storage layer reports a transient I/O condition.
+    /// Run the write `f`, again after a pause if the storage was interrupted.
     pub fn with_retry<F, T>(&self, f: F) -> Result<T>
     where
         F: Fn(&Database) -> std::result::Result<T, redb::Error>,
@@ -200,49 +217,48 @@ impl Db {
         }
     }
 
-    fn put<T: Serialize>(&self, table: Table, key: Uuid, value: &T) -> Result<()> {
-        let (key, value) = (key.to_string(), serde_json::to_vec(value)?);
+    /// Run `f` in one write transaction: all of it is stored, or nothing.
+    fn write<T>(
+        &self,
+        f: impl Fn(&WriteTransaction) -> std::result::Result<T, redb::Error>,
+    ) -> Result<T> {
         self.with_retry(|db| {
             let txn = db.begin_write()?;
-            txn.open_table(table)?
-                .insert(key.as_str(), value.as_slice())?;
-            Ok(txn.commit()?)
+            let out = f(&txn)?;
+            txn.commit()?;
+            Ok(out)
         })
+    }
+
+    fn put<T: Serialize>(&self, table: Table, key: Uuid, value: &T) -> Result<()> {
+        self.put_all(table, &[record(key, value)?])
+    }
+
+    fn put_all(&self, table: Table, records: &[Record]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.write(|txn| insert_all(txn, table, records))
     }
 
     fn remove(&self, table: Table, key: &str) -> Result<()> {
-        self.with_retry(|db| {
-            let txn = db.begin_write()?;
+        self.write(|txn| {
             txn.open_table(table)?.remove(key)?;
-            Ok(txn.commit()?)
+            Ok(())
         })
     }
 
-    /// Every record in `table`. One that cannot be read is an error: leaving it
-    /// out would hide a workspace, or undo the wrong operation.
     fn all<T: DeserializeOwned>(&self, table: Table) -> Result<Vec<T>> {
         let guard = self.lock()?;
-        guard_panic(|| {
-            let txn = guard.begin_read()?;
-            txn.open_table(table)?
-                .iter()?
-                .map(|row| {
-                    serde_json::from_slice(row?.1.value()).with_context(|| {
-                        format!("unreadable record in '{table}', perhaps of a newer shadow")
-                    })
-                })
-                .collect()
-        })
+        guard_panic(|| read_all(&guard.begin_read()?.open_table(table)?, table))
     }
 
-    /// Insert or update a workspace record.
     pub fn put_workspace(&self, ws: &Workspace) -> Result<()> {
         self.put(WORKSPACES, ws.id, ws)
     }
 
     /// Replace the oldest workspace that `pick` changes, and return the change.
-    /// Reading and writing happen in one transaction, so two callers never get the same one.
-    /// The event `(kind, by, text)` is appended in that same transaction.
+    /// One transaction, so two callers never get the same task; the event goes with it.
     pub fn claim_workspace(
         &self,
         pick: impl Fn(&Workspace) -> Option<Workspace>,
@@ -251,60 +267,38 @@ impl Db {
         let guard = self.lock()?;
         let claimed = guard_panic(|| {
             let txn = guard.begin_write()?;
-            let mut all: Vec<Workspace> = Vec::new();
-            {
-                let table = txn.open_table(WORKSPACES)?;
-                for row in table.iter()? {
-                    let row = row?;
-                    all.push(
-                        serde_json::from_slice(row.1.value())
-                            .context("unreadable workspace record")?,
-                    );
-                }
-            }
+            let mut all = read_all::<Workspace>(&txn.open_table(WORKSPACES)?, WORKSPACES)?;
             all.sort_by_key(|w| w.created_at);
             let Some(changed) = all.iter().find_map(&pick) else {
                 return Ok(None);
             };
-            let value = serde_json::to_vec(&changed)?;
-            txn.open_table(WORKSPACES)?
-                .insert(changed.id.to_string().as_str(), value.as_slice())?;
+            insert_all(&txn, WORKSPACES, &[record(changed.id, &changed)?])?;
             let seq = Self::append_event(&txn, event.0, &changed, event.1, event.2)?;
             txn.commit()?;
             Ok(Some((changed, seq)))
         })?;
-        Ok(match claimed {
-            Some((ws, seq)) => {
-                self.publish(seq);
-                Some(ws)
-            }
-            None => None,
-        })
+        Ok(claimed.map(|(ws, seq)| {
+            self.publish(seq);
+            ws
+        }))
     }
 
-    /// Apply several workspace insertions and removals in a single atomic
-    /// transaction (one fsync instead of one per record).
+    /// Remove and store several workspaces in one transaction.
     pub fn apply_workspace_changes(&self, removes: &[String], puts: &[Workspace]) -> Result<()> {
-        let puts: Vec<(String, Vec<u8>)> = puts
+        let puts: Vec<Record> = puts
             .iter()
-            .map(|w| Ok((w.id.to_string(), serde_json::to_vec(w)?)))
+            .map(|w| record(w.id, w))
             .collect::<Result<_>>()?;
-        self.with_retry(|db| {
-            let txn = db.begin_write()?;
-            {
-                let mut table = txn.open_table(WORKSPACES)?;
-                for (key, value) in &puts {
-                    table.insert(key.as_str(), value.as_slice())?;
-                }
-                for key in removes {
-                    table.remove(key.as_str())?;
-                }
+        self.write(|txn| {
+            insert_all(txn, WORKSPACES, &puts)?;
+            let mut table = txn.open_table(WORKSPACES)?;
+            for key in removes {
+                table.remove(key.as_str())?;
             }
-            Ok(txn.commit()?)
+            Ok(())
         })
     }
 
-    /// Remove a workspace record (used when pruning ghost metadata).
     pub fn remove_workspace(&self, key: &str) -> Result<()> {
         self.remove(WORKSPACES, key)
     }
@@ -316,8 +310,12 @@ impl Db {
         Ok(out)
     }
 
-    pub fn put_commit(&self, commit: &Commit) -> Result<()> {
-        self.put(COMMITS, commit.id, commit)
+    pub fn put_commits(&self, commits: &[Commit]) -> Result<()> {
+        let records: Vec<Record> = commits
+            .iter()
+            .map(|c| record(c.id, c))
+            .collect::<Result<_>>()?;
+        self.put_all(COMMITS, &records)
     }
 
     /// All checkpoints, oldest first.
@@ -327,8 +325,17 @@ impl Db {
         Ok(out)
     }
 
-    pub fn remove_commit(&self, key: &str) -> Result<()> {
-        self.remove(COMMITS, key)
+    pub fn remove_commits(&self, commits: &[Commit]) -> Result<()> {
+        if commits.is_empty() {
+            return Ok(());
+        }
+        self.write(|txn| {
+            let mut table = txn.open_table(COMMITS)?;
+            for commit in commits {
+                table.remove(commit.id.to_string().as_str())?;
+            }
+            Ok(())
+        })
     }
 
     /// The operation log, oldest first.
@@ -340,28 +347,25 @@ impl Db {
 
     /// Store `op`, stamped after every stored operation so order survives a clock moving back.
     pub fn put_operation(&self, op: &OperationLog) -> Result<()> {
-        self.with_retry(|db| {
-            let txn = db.begin_write()?;
-            {
-                let mut table = txn.open_table(OPS)?;
-                let newest = table
-                    .iter()?
-                    .filter_map(|r| {
-                        let (_, v) = r.ok()?;
-                        serde_json::from_slice::<OperationLog>(v.value()).ok()
-                    })
-                    .map(|o| o.timestamp)
-                    .max();
-                let mut stamped = op.clone();
-                if let Some(newest) = newest {
-                    stamped.timestamp = stamped
-                        .timestamp
-                        .max(newest + chrono::Duration::milliseconds(1));
-                }
-                let value = serde_json::to_vec(&stamped).expect("operations always serialize");
-                table.insert(op.id.to_string().as_str(), value.as_slice())?;
+        self.write(|txn| {
+            let mut table = txn.open_table(OPS)?;
+            let newest = table
+                .iter()?
+                .filter_map(|r| {
+                    let (_, v) = r.ok()?;
+                    serde_json::from_slice::<OperationLog>(v.value()).ok()
+                })
+                .map(|o| o.timestamp)
+                .max();
+            let mut stamped = op.clone();
+            if let Some(newest) = newest {
+                stamped.timestamp = stamped
+                    .timestamp
+                    .max(newest + chrono::Duration::milliseconds(1));
             }
-            Ok(txn.commit()?)
+            let value = serde_json::to_vec(&stamped).expect("operations always serialize");
+            table.insert(op.id.to_string().as_str(), value.as_slice())?;
+            Ok(())
         })
     }
 
@@ -372,7 +376,7 @@ impl Db {
 
     /// Append an event with the next sequence number, inside the open write transaction `txn`.
     fn append_event(
-        txn: &redb::WriteTransaction,
+        txn: &WriteTransaction,
         kind: &str,
         ws: &Workspace,
         by: Option<&str>,
@@ -414,12 +418,7 @@ impl Db {
         by: Option<&str>,
         text: &str,
     ) -> Result<()> {
-        let seq = self.with_retry(|db| {
-            let txn = db.begin_write()?;
-            let seq = Self::append_event(&txn, kind, ws, by, text)?;
-            txn.commit()?;
-            Ok(seq)
-        })?;
+        let seq = self.write(|txn| Self::append_event(txn, kind, ws, by, text))?;
         self.publish(seq);
         Ok(())
     }
@@ -432,14 +431,10 @@ impl Db {
         by: Option<&str>,
         text: &str,
     ) -> Result<()> {
-        let (key, value) = (ws.id.to_string(), serde_json::to_vec(ws)?);
-        let seq = self.with_retry(|db| {
-            let txn = db.begin_write()?;
-            txn.open_table(WORKSPACES)?
-                .insert(key.as_str(), value.as_slice())?;
-            let seq = Self::append_event(&txn, kind, ws, by, text)?;
-            txn.commit()?;
-            Ok(seq)
+        let records = [record(ws.id, ws)?];
+        let seq = self.write(|txn| {
+            insert_all(txn, WORKSPACES, &records)?;
+            Self::append_event(txn, kind, ws, by, text)
         })?;
         self.publish(seq);
         Ok(())
@@ -463,7 +458,7 @@ impl Db {
         })
     }
 
-    /// The newest events that `keep` accepts, up to `count` (oldest first), and the newest sequence number.
+    /// Up to `count` of the newest events `keep` accepts, oldest first, and the newest number.
     pub fn newest_events(
         &self,
         count: usize,
@@ -492,24 +487,13 @@ impl Db {
 
     /// Delete all but the newest `keep` events.
     pub fn prune_events(&self, keep: u64) -> Result<()> {
-        self.with_retry(|db| {
-            let txn = db.begin_write()?;
-            {
-                let mut table = txn.open_table(EVENTS)?;
-                let newest = table.last()?.map(|(k, _)| k.value());
-                if let Some(newest) = newest {
-                    let cut = newest.saturating_sub(keep);
-                    let stale: Vec<u64> = table
-                        .range(..=cut)?
-                        .map(|row| Ok(row?.0.value()))
-                        .collect::<std::result::Result<_, redb::StorageError>>(
-                    )?;
-                    for seq in stale {
-                        table.remove(seq)?;
-                    }
-                }
-            }
-            Ok(txn.commit()?)
+        self.write(|txn| {
+            let mut table = txn.open_table(EVENTS)?;
+            let Some(newest) = table.last()?.map(|(k, _)| k.value()) else {
+                return Ok(());
+            };
+            table.retain_in(..=newest.saturating_sub(keep), |_, _| false)?;
+            Ok(())
         })
     }
 
@@ -524,125 +508,18 @@ impl Db {
 
     /// Clear the undo data of every operation that `keep` rejects, in one transaction.
     pub fn forget_undo(&self, keep: impl Fn(&OperationLog) -> bool) -> Result<()> {
-        let changed: Vec<(String, Vec<u8>)> = self
+        let changed: Vec<Record> = self
             .operations()?
             .into_iter()
             .filter(|op| op.undo.is_some() && !keep(op))
             .map(|mut op| {
                 op.undo = None;
-                Ok((op.id.to_string(), serde_json::to_vec(&op)?))
+                record(op.id, &op)
             })
             .collect::<Result<_>>()?;
-        if changed.is_empty() {
-            return Ok(());
-        }
-        self.with_retry(|db| {
-            let txn = db.begin_write()?;
-            {
-                let mut table = txn.open_table(OPS)?;
-                for (key, value) in &changed {
-                    table.insert(key.as_str(), value.as_slice())?;
-                }
-            }
-            Ok(txn.commit()?)
-        })
+        self.put_all(OPS, &changed)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::models::WorkspaceStatus;
-    use tempfile::tempdir;
-
-    fn sample_workspace() -> Workspace {
-        Workspace {
-            id: uuid::Uuid::new_v4(),
-            name: "dev".into(),
-            parent_id: None,
-            path: "/tmp/ws".into(),
-            created_at: chrono::Utc::now(),
-            status: WorkspaceStatus::Active,
-            owner: None,
-            description: None,
-            state: None,
-            summary: None,
-            state_at: None,
-            synced_at: None,
-            brief: None,
-            notes: Vec::new(),
-            reviews: 1,
-            approvals: Vec::new(),
-            reviewer: None,
-            review_of: None,
-            internal: false,
-            reviewed_hash: None,
-            leader: None,
-            tags: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn round_trips_workspace() {
-        let dir = tempdir().unwrap();
-        let db = Db::open(&dir.path().join("meta.redb")).unwrap();
-        let ws = sample_workspace();
-        db.put_workspace(&ws).unwrap();
-        let all = db.workspaces().unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].id, ws.id);
-    }
-
-    #[test]
-    fn removes_workspace() {
-        let dir = tempdir().unwrap();
-        let db = Db::open(&dir.path().join("meta.redb")).unwrap();
-        let ws = sample_workspace();
-        db.put_workspace(&ws).unwrap();
-        db.remove_workspace(&ws.id.to_string()).unwrap();
-        assert!(db.workspaces().unwrap().is_empty());
-    }
-
-    #[test]
-    fn batch_applies_removes_and_puts_atomically() {
-        let dir = tempdir().unwrap();
-        let db = Db::open(&dir.path().join("meta.redb")).unwrap();
-        let old = sample_workspace();
-        let fresh = sample_workspace();
-        db.put_workspace(&old).unwrap();
-
-        db.apply_workspace_changes(&[old.id.to_string()], std::slice::from_ref(&fresh))
-            .unwrap();
-
-        let all = db.workspaces().unwrap();
-        assert_eq!(all.len(), 1);
-        assert_eq!(all[0].id, fresh.id);
-    }
-
-    #[test]
-    fn non_transient_errors_fail_fast() {
-        let dir = tempdir().unwrap();
-        let db = Db::open(&dir.path().join("meta.redb")).unwrap();
-        // A logic error inside with_retry must not be retried with backoff:
-        // inject a closure that always fails deterministically and assert the
-        // error surfaces immediately (well under the ~180ms total backoff).
-        let started = std::time::Instant::now();
-        let result: Result<()> = db.with_retry(|_| Err(redb::Error::Corrupted("boom".into())));
-        assert!(result.is_err());
-        assert!(started.elapsed() < Duration::from_millis(50));
-    }
-
-    #[test]
-    fn events_are_pruned_to_the_newest_and_found_backwards() {
-        let dir = tempdir().unwrap();
-        let db = Db::open(&dir.path().join("meta.redb")).unwrap();
-        let ws = sample_workspace();
-        for _ in 0..5 {
-            db.record_event("kind", &ws, None, "").unwrap();
-        }
-        db.prune_events(2).unwrap();
-        assert_eq!(db.events_after(0).unwrap().len(), 2);
-        let (newest, found) = db.newest_events(20, |_| true).unwrap();
-        assert_eq!((newest, found.len()), (5, 2));
-    }
-}
+mod tests;

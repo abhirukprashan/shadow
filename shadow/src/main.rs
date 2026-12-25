@@ -3,6 +3,7 @@
 
 use clap::Parser;
 use shadow::cli::app::{App, Commands};
+use shadow::mcp::Role;
 
 fn main() {
     // Building the clap parser needs more than Windows' 1 MiB main stack in debug builds.
@@ -42,14 +43,19 @@ fn run() -> anyhow::Result<()> {
         std::process::exit(code);
     });
     // The server never opens the project: each tool call runs the CLI itself.
-    if let Commands::Mcp {
-        lead,
-        worker,
-        reviewer,
-        tags,
-    } = app.command
-    {
-        return shadow::mcp::serve(lead, worker, reviewer, tags, app.agent, app.chief);
+    if let Commands::Mcp(args) = app.command {
+        let role = if args.worker {
+            Role::Worker
+        } else if args.reviewer {
+            Role::Reviewer
+        } else if app.chief {
+            Role::Chief
+        } else if args.lead {
+            Role::Lead
+        } else {
+            anyhow::bail!("choose --lead, --worker or --reviewer, with --agent <name>");
+        };
+        return shadow::mcp::serve(role, app.agent, args.tags);
     }
     let json = app.command.json();
     let result = shadow::cli::commands::handle_command(app.command, app.agent, app.chief);

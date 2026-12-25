@@ -10,6 +10,7 @@ use std::process::Command;
 
 use shadow::engine::workspace::Engine;
 use shadow::merger::conflicts;
+use shadow::merger::merger::Staged;
 use shadow::storage::models::Workspace;
 
 const BIN: &str = env!("CARGO_BIN_EXE_shadow");
@@ -30,6 +31,15 @@ fn shadow(root: &Path, args: &[&str]) -> Command {
 
 fn file(ws: &Workspace, rel: &str) -> PathBuf {
     Path::new(&ws.path).join(rel)
+}
+
+/// What is staged for the merge of `dev`.
+fn staged(engine: &Engine, writes: &[String]) -> Staged {
+    Staged {
+        dir: engine.staging_dir("dev"),
+        writes: writes.to_vec(),
+        ..Staged::default()
+    }
 }
 
 fn read(path: impl AsRef<Path>) -> String {
@@ -1011,14 +1021,7 @@ fn a_merge_that_fails_or_is_killed_half_way_can_be_undone() {
     let op = uuid::Uuid::new_v4();
     assert!(
         engine
-            .promote_staged(
-                op,
-                &ws,
-                &both,
-                &[],
-                &engine.staging_dir("dev"),
-                &Default::default()
-            )
+            .promote_staged(op, &ws, &staged(&engine, &both), &Default::default())
             .is_err()
     );
     assert_eq!(read(&a), "base\n");
@@ -1092,14 +1095,7 @@ fn a_file_saved_while_merging_is_not_overwritten() {
     let writes = ["f.txt".to_string()];
     let seen = [("f.txt".to_string(), seen)].into();
     let err = engine
-        .promote_staged(
-            uuid::Uuid::new_v4(),
-            &ws,
-            &writes,
-            &[],
-            &engine.staging_dir("dev"),
-            &seen,
-        )
+        .promote_staged(uuid::Uuid::new_v4(), &ws, &staged(&engine, &writes), &seen)
         .unwrap_err();
     assert!(
         err.to_string().contains("changed in the project"),
@@ -1230,7 +1226,7 @@ fn a_moved_project_keeps_its_workspaces() {
     fs::rename(&proj, &moved).unwrap();
 
     let engine = Engine::open(&moved).unwrap();
-    assert_eq!(engine.reconcile().unwrap().pruned, 0);
+    assert_eq!(engine.reconcile().unwrap(), 0);
     assert!(engine.find("dev").is_ok());
     assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(read(moved.join("f.txt")), "edited\n");
@@ -6150,6 +6146,25 @@ fn ws_folder(p: &Path, name: &str) -> PathBuf {
                 .starts_with(&format!("{name}_"))
         })
         .unwrap()
+}
+
+#[test]
+fn revert_of_a_merge_out_brings_deleted_files_back() {
+    let proj = project(&[("a.txt", "a\n"), ("gone.txt", "keep me\n")]);
+    let p = proj.path();
+    fs::remove_file(new_ws(p, "x").join("gone.txt")).unwrap();
+    fs::write(new_ws(p, "y").join("a.txt"), "Y\n").unwrap();
+    assert!(
+        shadow(p, &["merge", "x", "y", "--out", "z"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let z = ws_folder(p, "z");
+    assert!(!z.join("gone.txt").exists());
+    assert!(shadow(p, &["revert", "z"]).status().unwrap().success());
+    assert_eq!(read(z.join("gone.txt")), "keep me\n");
+    assert_eq!(read(z.join("a.txt")), "a\n");
 }
 
 #[test]

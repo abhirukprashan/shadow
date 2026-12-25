@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-use crate::cli::commands::shorten;
-use crate::engine::workspace::{Engine, check_lead, check_not_copy, same};
+use crate::cli::commands::{Reply, shorten};
+use crate::engine::workspace::{Engine, check_not_copy};
 use crate::merger::conflicts;
 use crate::storage::models::{TaskState, Workspace, WorkspaceStatus};
 use anyhow::{Context, Result};
@@ -21,6 +21,15 @@ pub(super) struct Queue {
     pub(super) check: Option<String>,
     #[serde(default)]
     pub(super) check_timeout: u64,
+}
+
+impl Queue {
+    fn check(&self) -> Option<conflicts::Check<'_>> {
+        self.check.as_deref().map(|command| conflicts::Check {
+            command,
+            timeout: Duration::from_secs(self.check_timeout),
+        })
+    }
 }
 
 /// The note a task gets when its check fails, in one line.
@@ -63,16 +72,11 @@ pub(super) struct SentBack {
     pub(super) reason: String,
 }
 
-/// The lead gate for each of `names` that is a workspace (names not found are left to the command).
-pub(super) fn check_leads(
-    engine: &Engine,
-    names: &[String],
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<()> {
+/// [`Engine::check_lead`] for each name that is a workspace; the command reports the rest.
+pub(super) fn check_leads(engine: &Engine, names: &[String]) -> Result<()> {
     for name in names {
         if let Ok(ws) = engine.find(name) {
-            check_lead(&ws, agent, chief)?;
+            engine.check_lead(&ws)?;
         }
     }
     Ok(())
@@ -120,17 +124,11 @@ pub(super) fn save_queue(engine: &Engine, queue: &Queue) -> Result<()> {
 }
 
 /// Refuse names that cannot merge: unknown, a review copy, or not ready (unless `force`).
-pub(super) fn check_merge_names(
-    engine: &Engine,
-    names: &[String],
-    force: bool,
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<()> {
+pub(super) fn check_merge_names(engine: &Engine, names: &[String], force: bool) -> Result<()> {
     for name in names {
         let ws = engine.find(name)?;
         check_not_copy(&ws)?;
-        check_lead(&ws, agent, chief)?;
+        engine.check_lead(&ws)?;
         if force {
             continue;
         }
@@ -160,11 +158,7 @@ pub(super) fn changed_after_approval(engine: &Engine, name: &str) -> bool {
 }
 
 /// Approved tasks, in the order they were approved (ties by when they were made).
-pub(super) fn approved_queue(
-    engine: &Engine,
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<Vec<String>> {
+pub(super) fn approved_queue(engine: &Engine) -> Result<Vec<String>> {
     let mut tasks: Vec<Workspace> = engine
         .list()?
         .into_iter()
@@ -172,8 +166,7 @@ pub(super) fn approved_queue(
             w.status == WorkspaceStatus::Active
                 && w.review_of.is_none()
                 && w.state == Some(TaskState::Approved)
-                && (chief
-                    || agent.is_none_or(|a| w.leader.is_none() || same(w.leader.as_deref(), a)))
+                && engine.check_lead(w).is_ok()
         })
         .collect();
     tasks.sort_by_key(|w| (w.state_at, w.created_at));
@@ -181,35 +174,28 @@ pub(super) fn approved_queue(
 }
 
 /// What each merge would do against the project as it is now (not cumulative).
-pub(super) fn preview_queue(engine: &Engine, names: &[String], json: bool) -> Result<()> {
-    let mut previews = Vec::new();
+pub(super) fn preview_queue(engine: &Engine, names: &[String]) -> Result<Reply> {
+    let (mut rows, mut lines) = (Vec::new(), Vec::new());
     for name in names {
-        previews.push((name, conflicts::promote(engine, name, true)?));
-    }
-    if json {
-        let rows: Vec<_> = previews
-            .iter()
-            .map(|(name, report)| json!({"workspace": name, "report": report}))
-            .collect();
-        println!("{}", json!({"previews": rows}));
-        return Ok(());
-    }
-    for (name, report) in &previews {
-        if report.clean {
-            println!(
+        let report = conflicts::promote(engine, name, true)?;
+        lines.push(match report.clean {
+            true => format!(
                 "'{name}' would apply {} file(s), {} deletion(s)",
                 report.written.len(),
                 report.deleted.len()
-            );
-        } else {
-            println!(
+            ),
+            false => format!(
                 "'{name}' would conflict in {} file(s)",
                 report.conflicts.len()
-            );
-        }
+            ),
+        });
+        rows.push(json!({"workspace": name, "report": report}));
     }
-    println!("nothing was changed; each is compared with the project as it is now, not cumulative");
-    Ok(())
+    lines.push(
+        "nothing was changed; each is compared with the project as it is now, not cumulative"
+            .into(),
+    );
+    Ok(Reply::new(json!({"previews": rows}), lines.join("\n")))
 }
 
 /// Why a task went back to work, in one line it can carry.
@@ -235,37 +221,11 @@ pub(super) fn queue_running(engine: &Engine) -> Result<bool> {
 }
 
 /// Merge the queue in order. A task that conflicts is sent back; a plain workspace stops the queue.
-pub(super) fn run_queue(
-    engine: &Engine,
-    mut queue: Queue,
-    json: bool,
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<()> {
+pub(super) fn run_queue(engine: &Engine, mut queue: Queue, json: bool) -> Result<Reply> {
     let _running = std::fs::File::create(running_lock(engine))?;
     _running.lock()?;
-    let mut sent_back = Vec::new();
-    let mut skipped = Vec::new();
-    let mut checks = Vec::new();
-    let mut stop = None;
-    let command = queue.check.clone();
-    let check = command.as_deref().map(|command| conflicts::Check {
-        command,
-        timeout: Duration::from_secs(queue.check_timeout),
-    });
-    let outcome = drive_queue(
-        engine,
-        &mut queue,
-        &mut Run {
-            sent_back: &mut sent_back,
-            skipped: &mut skipped,
-            checks: &mut checks,
-            stop: &mut stop,
-        },
-        check.as_ref(),
-        agent,
-        chief,
-    );
+    let mut run = Run::default();
+    let outcome = drive_queue(engine, &mut queue, &mut run);
     // A stopped queue keeps only what can still merge, so that --continue does not trip over the rest.
     queue.remaining.retain(|name| engine.find(name).is_ok());
     // A check that stopped the queue before its first merge leaves nothing to continue.
@@ -276,166 +236,140 @@ pub(super) fn run_queue(
     } else {
         save_queue(engine, &queue)?;
     }
-    if let Err(e) = outcome {
-        let text = format!("{e:#}");
-        if rerun {
-            anyhow::bail!("{text}; run the merge again");
-        }
-        if queue.remaining.is_empty() || text.contains("merge --continue") {
+    let stopped = match outcome {
+        Ok(stopped) => stopped,
+        Err(e) if rerun => anyhow::bail!("{e:#}; run the merge again"),
+        Err(e) if queue.remaining.is_empty() || format!("{e:#}").contains("merge --continue") => {
             return Err(e);
         }
-        anyhow::bail!("{text}; run `shadow merge --continue` (or `--abort`)");
-    }
+        Err(e) => anyhow::bail!("{e:#}; run `shadow merge --continue` (or `--abort`)"),
+    };
 
-    let conflict = stop
+    let conflict = stopped
         .as_ref()
         .map(|(name, paths)| json!({"workspace": name, "conflicts": paths}));
-    if json {
-        println!(
-            "{}",
-            json!({"merged": queue.merged, "sent_back": sent_back, "skipped": skipped, "conflict": conflict, "remaining": queue.remaining, "checks": checks})
-        );
-        if stop.is_some() {
-            std::process::exit(1);
+    let value = json!({"merged": queue.merged, "sent_back": run.sent_back, "skipped": run.skipped, "conflict": conflict, "remaining": queue.remaining, "checks": run.checks});
+    let mut lines = Vec::new();
+    for (what, list) in [("skipped", &run.skipped), ("sent back", &run.sent_back)] {
+        for s in list {
+            lines.push(format!(
+                "{} {what} '{}': {}",
+                "!".yellow(),
+                s.workspace,
+                s.reason
+            ));
         }
-        return Ok(());
     }
-    for s in &skipped {
-        println!("{} skipped '{}': {}", "!".yellow(), s.workspace, s.reason);
-    }
-    for s in &sent_back {
-        println!("{} sent back '{}': {}", "!".yellow(), s.workspace, s.reason);
-    }
-    if let Some((name, paths)) = &stop {
-        for path in paths {
-            eprintln!("  {} {}", "!".yellow(), path.bold());
+    if let Some((name, paths)) = stopped {
+        if !json {
+            for path in &paths {
+                eprintln!("  {} {}", "!".yellow(), path.bold());
+            }
         }
-        anyhow::bail!(
+        return Ok(Reply::new(value, lines.join("\n")).failed(format!(
             "merge of '{name}' stopped at {} conflict(s); resolve them with `shadow conflicts` and \
              `shadow resolve`, then `shadow merge --continue` (or `--abort`)",
             paths.len()
-        );
+        )));
     }
-    println!(
+    lines.push(format!(
         "{} merged {}: {}",
         "✓".green(),
         queue.merged.len(),
         queue.merged.join(", ")
-    );
-    Ok(())
+    ));
+    Ok(Reply::new(value, lines.join("\n")))
 }
 
 /// What a queue run reports besides the queue itself.
-pub(super) struct Run<'a> {
-    pub(super) sent_back: &'a mut Vec<SentBack>,
-    pub(super) skipped: &'a mut Vec<SentBack>,
-    pub(super) checks: &'a mut Vec<serde_json::Value>,
-    pub(super) stop: &'a mut Option<(String, Vec<String>)>,
+#[derive(Default)]
+struct Run {
+    sent_back: Vec<SentBack>,
+    skipped: Vec<SentBack>,
+    checks: Vec<serde_json::Value>,
 }
 
-pub(super) fn drive_queue(
+/// What became of one workspace of the queue, with the reason.
+enum Outcome {
+    Merged,
+    SentBack(String),
+    Skipped(String),
+    /// These paths conflict, and it is no task that could be sent back.
+    Stopped(Vec<String>),
+}
+
+/// Merge until the queue is empty, or return the workspace that stopped it and its conflicts.
+fn drive_queue(
     engine: &Engine,
     queue: &mut Queue,
     run: &mut Run,
-    check: Option<&conflicts::Check>,
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<()> {
-    while let Some(name) = queue.remaining.first().cloned() {
-        if !queue.force && changed_after_approval(engine, &name) {
-            let note = format!("'{name}' changed after approval; promote it again");
-            let ws = engine.find(&name)?;
-            engine.send_back(&ws, None, &note, "sent_back")?;
-            run.sent_back.push(SentBack {
-                workspace: name,
-                reason: note,
-            });
-            pop(engine, queue)?;
-            continue;
-        }
-        // Checked again now: a reviewer may have demoted or dropped it since the queue was made.
-        if let Err(e) = check_merge_names(
-            engine,
-            std::slice::from_ref(&name),
-            queue.force,
-            agent,
-            chief,
-        ) {
-            run.skipped.push(SentBack {
-                workspace: name,
-                reason: note_text(&format!("{e:#}")),
-            });
-            pop(engine, queue)?;
-            continue;
-        }
-        let result = conflicts::promote_checked(engine, &name, false, check, &|| {
-            check_merge_names(
-                engine,
-                std::slice::from_ref(&name),
-                queue.force,
-                agent,
-                chief,
-            )
-        });
-        // Only its worker can move or undo the files, so the tasks behind it go on.
-        if let Err(e) = &result
-            && e.is::<conflicts::LeftOut>()
-            && let ws = engine.find(&name)?
-            && matches!(ws.state, Some(TaskState::Review | TaskState::Approved))
-        {
-            let reason = note_text(&format!("{e:#}"));
-            engine.send_back(&ws, None, &reason, "sent_back")?;
-            run.sent_back.push(SentBack {
-                workspace: name,
-                reason,
-            });
-            pop(engine, queue)?;
-            continue;
-        }
-        let report = result?;
-        if let Some(result) = &report.check {
-            run.checks.push(check_row(&name, result));
-        }
-        if let Some(result) = report.check.as_ref().filter(|c| !c.passed) {
-            let note = check_note(result);
-            let ws = engine.find(&name)?;
-            let text = format!("`{}` exited {}", result.command, result.exit_code);
-            engine.log_event("check_failed", &ws, None, &text);
-            if !matches!(ws.state, Some(TaskState::Review | TaskState::Approved)) {
-                print_check_output(result);
-                let message = format!("'{name}': {note}; nothing was merged");
-                return Err(conflicts::CheckStopped::stop(message));
+) -> Result<Option<(String, Vec<String>)>> {
+    while let Some(workspace) = queue.remaining.first().cloned() {
+        match merge_next(engine, queue, &workspace, &mut run.checks)? {
+            Outcome::Merged => {
+                engine.note_merged(&workspace)?;
+                queue.merged.push(workspace);
             }
-            engine.send_back(&ws, None, &note, "sent_back")?;
-            run.sent_back.push(SentBack {
-                workspace: name,
-                reason: note,
-            });
-            pop(engine, queue)?;
-            continue;
+            Outcome::SentBack(reason) => {
+                engine.send_back(&engine.find(&workspace)?, None, &reason, "sent_back")?;
+                run.sent_back.push(SentBack { workspace, reason });
+            }
+            Outcome::Skipped(reason) => run.skipped.push(SentBack { workspace, reason }),
+            Outcome::Stopped(paths) => return Ok(Some((workspace, paths))),
         }
-        if report.clean {
-            engine.note_merged(&name, agent, "merged into the project")?;
-            queue.merged.push(name);
-            pop(engine, queue)?;
-            continue;
-        }
-        let paths: Vec<String> = report.conflicts.iter().map(|c| c.path.clone()).collect();
-        let ws = engine.find(&name)?;
-        if ws.state.is_none() {
-            *run.stop = Some((name, paths));
-            return Ok(());
-        }
-        let reason = sent_back_reason(&paths);
-        conflicts::abort(engine, &name)?;
-        engine.send_back(&ws, None, &reason, "sent_back")?;
-        run.sent_back.push(SentBack {
-            workspace: name,
-            reason,
-        });
         pop(engine, queue)?;
     }
-    Ok(())
+    Ok(None)
+}
+
+fn merge_next(
+    engine: &Engine,
+    queue: &Queue,
+    name: &str,
+    checks: &mut Vec<serde_json::Value>,
+) -> Result<Outcome> {
+    if !queue.force && changed_after_approval(engine, name) {
+        let reason = format!("'{name}' changed after approval; promote it again");
+        return Ok(Outcome::SentBack(reason));
+    }
+    // Checked again now: a reviewer may have demoted or dropped it since the queue was made.
+    let mergeable = || check_merge_names(engine, &[name.to_string()], queue.force);
+    if let Err(e) = mergeable() {
+        return Ok(Outcome::Skipped(note_text(&format!("{e:#}"))));
+    }
+    let check = queue.check();
+    let mode = conflicts::Mode::Apply(check.as_ref());
+    let report = match conflicts::promote_checked(engine, name, mode, &mergeable) {
+        // Only its worker can move or undo the files, so the tasks behind it go on.
+        Err(e) if e.is::<conflicts::LeftOut>() && engine.find(name)?.in_review() => {
+            return Ok(Outcome::SentBack(note_text(&format!("{e:#}"))));
+        }
+        result => result?,
+    };
+    if let Some(result) = &report.check {
+        checks.push(check_row(name, result));
+        if !result.passed {
+            let note = check_note(result);
+            let ws = engine.find(name)?;
+            let text = format!("`{}` exited {}", result.command, result.exit_code);
+            engine.log_event("check_failed", &ws, None, &text);
+            if ws.in_review() {
+                return Ok(Outcome::SentBack(note));
+            }
+            print_check_output(result);
+            let message = format!("'{name}': {note}; nothing was merged");
+            return Err(conflicts::CheckStopped::stop(message));
+        }
+    }
+    if report.clean {
+        return Ok(Outcome::Merged);
+    }
+    let paths: Vec<String> = report.conflicts.iter().map(|c| c.path.clone()).collect();
+    if engine.find(name)?.state.is_none() {
+        return Ok(Outcome::Stopped(paths));
+    }
+    conflicts::abort(engine, name)?;
+    Ok(Outcome::SentBack(sent_back_reason(&paths)))
 }
 
 /// Take the first name off the queue and save the queue, so that it survives a stop.
@@ -444,7 +378,7 @@ pub(super) fn pop(engine: &Engine, queue: &mut Queue) -> Result<()> {
     save_queue(engine, queue)
 }
 
-pub(super) fn abort_queue(engine: &Engine, queue: Queue, json: bool) -> Result<()> {
+pub(super) fn abort_queue(engine: &Engine, queue: Queue) -> Result<Reply> {
     // The running queue saves its file after every task, so removing it would not stop it.
     anyhow::ensure!(
         !queue_running(engine)?,
@@ -460,24 +394,21 @@ pub(super) fn abort_queue(engine: &Engine, queue: Queue, json: bool) -> Result<(
     }
     std::fs::remove_file(queue_path(engine))?;
     let rest: Vec<&String> = queue.remaining.iter().skip(1).collect();
-    if json {
-        println!(
-            "{}",
-            json!({"aborted": first, "merged": queue.merged, "remaining": rest})
-        );
-        return Ok(());
-    }
+    let mut lines = Vec::new();
     if let Some(name) = &first {
-        println!(
+        lines.push(format!(
             "{} stopped the merge of '{name}' and the rest of the queue",
             "✓".green()
-        );
+        ));
     }
     if !queue.merged.is_empty() {
-        println!(
+        lines.push(format!(
             "merged so far stay in the project: {} (take the latest back with `shadow undo`, an older one with `shadow revert <ws>`)",
             queue.merged.join(", ")
-        );
+        ));
     }
-    Ok(())
+    Ok(Reply::new(
+        json!({"aborted": first, "merged": queue.merged, "remaining": rest}),
+        lines.join("\n"),
+    ))
 }

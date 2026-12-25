@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Workspace liveness tracking via timestamp heartbeats.
+//! Which workspaces are in use: each has a lock file with a fresh timestamp.
 //!
-//! Raw OS PIDs are deliberately avoided (PID-reuse traps). Instead each active
-//! workspace owns a `.shadow-lock` file whose fresh timestamp marks it alive.
-//! A stale heartbeat means nobody has used the workspace for a while.
+//! Not a pid, because the system reuses those.
 
 use crate::co_w::fs_utils::write_atomic;
 use anyhow::Result;
@@ -31,10 +29,8 @@ pub fn heartbeat_interval() -> Duration {
     heartbeat_ttl() / 3
 }
 
-/// Name of the per-workspace liveness file.
 pub const LOCK_FILE: &str = ".shadow-lock";
 
-/// Reader/writer for a single workspace's heartbeat file.
 #[derive(Clone, Debug)]
 pub struct Heartbeat {
     path: std::path::PathBuf,
@@ -52,11 +48,8 @@ impl Heartbeat {
         }
     }
 
-    /// Refresh the heartbeat for this workspace.
-    ///
-    /// The parent directory is expected to exist (it is created with the
-    /// workspace); resurrecting a deleted directory here would defeat the
-    /// reconciler, so no `create_dir_all` is performed.
+    /// Mark the workspace as in use now. The folder must exist: making it here would
+    /// bring back a deleted workspace.
     pub fn write(&self) -> Result<()> {
         let data = HeartbeatData {
             timestamp: Utc::now(),
@@ -87,14 +80,9 @@ impl Heartbeat {
         }
     }
 
-    /// Start a background thread that refreshes this heartbeat every
-    /// [`heartbeat_interval`] until the returned guard is dropped.
-    ///
-    /// Used around long-running operations (`checkout` subshells, `exec`
-    /// commands) so workspaces in active use never look idle, no matter
-    /// how long the command runs.
+    /// Keep the heartbeat fresh until the guard is dropped, for commands that run long.
     pub fn start_refresher(self) -> HeartbeatGuard {
-        // Beat immediately so liveness starts fresh even for short commands.
+        // Now, not after the first interval: the command may be short.
         let _ = self.write();
         let (stop, stopped) = mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
@@ -109,8 +97,7 @@ impl Heartbeat {
     }
 }
 
-/// Stops the [`Heartbeat::start_refresher`] thread on drop, without waiting
-/// for its interval.
+/// Stops the refresher at once when dropped.
 pub struct HeartbeatGuard {
     stop: Option<mpsc::Sender<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -126,43 +113,4 @@ impl Drop for HeartbeatGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::tempdir;
-
-    #[test]
-    fn fresh_heartbeat_is_alive() {
-        let dir = tempdir().unwrap();
-        let hb = Heartbeat::new(dir.path());
-        hb.write().unwrap();
-        assert!(hb.is_alive());
-        assert!(hb.last_timestamp().is_some());
-    }
-
-    #[test]
-    fn an_empty_heartbeat_counts_by_its_modified_time() {
-        let dir = tempdir().unwrap();
-        let hb = Heartbeat::new(dir.path());
-        fs::write(&hb.path, b"").unwrap();
-        assert!(hb.is_alive());
-    }
-
-    #[test]
-    fn missing_heartbeat_is_dead() {
-        let dir = tempdir().unwrap();
-        let hb = Heartbeat::new(dir.path());
-        assert!(!hb.is_alive());
-    }
-
-    #[test]
-    fn refresher_keeps_heartbeat_alive_and_stops_promptly() {
-        let dir = tempdir().unwrap();
-        let hb = Heartbeat::new(dir.path());
-        let guard = hb.clone().start_refresher();
-        assert!(hb.is_alive());
-        // Drop must return quickly (well under the interval).
-        let started = std::time::Instant::now();
-        drop(guard);
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-}
+mod tests;
