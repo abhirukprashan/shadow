@@ -235,6 +235,9 @@ impl Db {
     }
 
     fn put_all(&self, table: Table, records: &[Record]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
         self.write(|txn| insert_all(txn, table, records))
     }
 
@@ -307,8 +310,12 @@ impl Db {
         Ok(out)
     }
 
-    pub fn put_commit(&self, commit: &Commit) -> Result<()> {
-        self.put(COMMITS, commit.id, commit)
+    pub fn put_commits(&self, commits: &[Commit]) -> Result<()> {
+        let records: Vec<Record> = commits
+            .iter()
+            .map(|c| record(c.id, c))
+            .collect::<Result<_>>()?;
+        self.put_all(COMMITS, &records)
     }
 
     /// All checkpoints, oldest first.
@@ -318,8 +325,17 @@ impl Db {
         Ok(out)
     }
 
-    pub fn remove_commit(&self, key: &str) -> Result<()> {
-        self.remove(COMMITS, key)
+    pub fn remove_commits(&self, commits: &[Commit]) -> Result<()> {
+        if commits.is_empty() {
+            return Ok(());
+        }
+        self.write(|txn| {
+            let mut table = txn.open_table(COMMITS)?;
+            for commit in commits {
+                table.remove(commit.id.to_string().as_str())?;
+            }
+            Ok(())
+        })
     }
 
     /// The operation log, oldest first.
@@ -501,9 +517,6 @@ impl Db {
                 record(op.id, &op)
             })
             .collect::<Result<_>>()?;
-        if changed.is_empty() {
-            return Ok(());
-        }
         self.put_all(OPS, &changed)
     }
 }

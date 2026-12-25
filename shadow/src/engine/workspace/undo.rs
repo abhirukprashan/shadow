@@ -44,101 +44,58 @@ impl Engine {
         let Some((op, undo)) = last.and_then(|op| op.undo.clone().map(|undo| (op, undo))) else {
             anyhow::bail!("nothing to undo");
         };
-        // Undo would change the files of a task that is in review.
-        let current = match &undo {
-            Undo::Create { name, .. } => self.find(name).ok(),
+        // The workspace the operation was about, as it is now.
+        let now = match &undo {
+            Undo::Create { name, .. } => Some(self.find(name)?),
             Undo::Drop { workspace: w, .. }
             | Undo::Promote { workspace: w, .. }
-            | Undo::Sync { workspace: w, .. } => self.list()?.into_iter().find(|x| x.id == w.id),
-            Undo::Commit(c) | Undo::Restore(c) => {
-                self.list()?.into_iter().find(|x| x.id == c.workspace_id)
-            }
+            | Undo::Sync { workspace: w, .. } => self.by_id(w.id)?,
+            Undo::Commit(c) | Undo::Restore(c) => self.by_id(c.workspace_id)?,
         };
-        if let Some(ws) = current
-            .as_ref()
-            .filter(|w| w.status == WorkspaceStatus::Active)
-        {
+        // Undo would change the files of a task that is in review.
+        if let Some(ws) = now.as_ref().filter(|w| w.status == WorkspaceStatus::Active) {
             check_unfrozen(ws)?;
         }
-        // The task the undone operation was about, even one it has since dropped.
-        let named = match &undo {
+        let ws = now.or_else(|| match &undo {
             Undo::Drop { workspace: w, .. }
             | Undo::Promote { workspace: w, .. }
-            | Undo::Sync { workspace: w, .. } => Some(current.clone().unwrap_or_else(|| w.clone())),
-            Undo::Create { name, .. } => Some(self.find(name)?),
-            _ => current.clone(),
-        };
-        if let Some(ws) = &named {
+            | Undo::Sync { workspace: w, .. } => Some(w.clone()),
+            _ => None,
+        });
+        if let Some(ws) = &ws {
             self.check_lead(ws)?;
         }
+
         let details = format!("undid: {}", op.details.as_deref().unwrap_or_default());
+        let log = || {
+            if let Some(ws) = &ws {
+                self.log_event("undone", ws, None, &details);
+            }
+        };
         match undo {
-            // These are ordinary operations, which makes the undo undoable too.
+            // These two are ordinary operations, which makes the undo undoable too.
             Undo::Create { name, merged } => {
-                let ws = self.find(&name)?;
-                let base = match merged {
-                    Some(m) => m,
-                    None => self.baseline(&ws)?,
-                };
-                let changes = snapshot::diff(&base, &self.workspace_manifest(&ws)?);
-                if !changes.is_empty() {
-                    anyhow::bail!(
-                        "workspace '{name}' has work in it ({} changed); use `shadow drop {name}` to discard them",
-                        changes.len()
-                    );
-                }
-                self.drop(&name)?;
-                self.log_event("undone", &ws, None, &details);
+                self.undo_create(&name, merged)?;
+                log();
                 return Ok(op);
             }
             Undo::Restore(before) => {
                 self.restore(&before.id.to_string())?;
-                if let Some(ws) = &named {
-                    self.log_event("undone", ws, None, &details);
-                }
+                log();
                 return Ok(op);
             }
             Undo::Drop {
                 workspace,
                 children,
                 commits,
-            } => {
-                let workspace = self.locate(workspace);
-                self.bring_back(op.id, &workspace)?;
-                self.bring_back_staged(op.id);
-                let mut records = self.list()?;
-                records.retain(|w| children.contains(&w.id));
-                for child in &mut records {
-                    child.parent_id = Some(workspace.id);
-                }
-                records.push(workspace);
-                self.db.apply_workspace_changes(&[], &records)?;
-                for c in &commits {
-                    self.db.put_commit(c)?;
-                }
-            }
+            } => self.undo_drop(op.id, workspace, &children, &commits)?,
             Undo::Sync {
                 workspace,
                 paths,
                 baseline,
                 after,
             } => {
-                // Undo puts back the old files, so edits made since would be lost.
-                let dir = PathBuf::from(&self.locate(workspace.clone()).path);
-                let mut changed = Vec::new();
-                for rel in &paths {
-                    let now = snapshot::entry(&dir.join(snapshot::rel_path(rel)), rel)?;
-                    if now.as_ref() != after.get(rel) {
-                        changed.push(rel.clone());
-                    }
-                }
-                if !changed.is_empty() {
-                    anyhow::bail!(
-                        "{} changed in '{}' since the sync; undo would lose that",
-                        changed.join(", "),
-                        workspace.name
-                    );
-                }
+                self.check_same_since_sync(&workspace, &paths, &after)?;
                 self.unsync(op.id, &workspace, &paths, &baseline)?;
             }
             Undo::Promote {
@@ -148,32 +105,82 @@ impl Engine {
                 commits,
             } => {
                 self.unpromote(op.id, &self.locate(workspace), &written, &deleted)?;
-                for c in &commits {
-                    self.db.put_commit(c)?;
-                }
+                self.db.put_commits(&commits)?;
+                // No longer a merge: `behind` and `revert` skip it.
+                self.db.put_operation(&OperationLog {
+                    operation: "promotion-undone".into(),
+                    undo: None,
+                    ..op.clone()
+                })?;
             }
             Undo::Commit(commit) => {
-                self.db.remove_commit(&commit.id.to_string())?;
-                let all = self.list()?;
-                if let Some(ws) = all.iter().find(|w| w.id == commit.workspace_id) {
+                self.db.remove_commits(std::slice::from_ref(&commit))?;
+                if let Some(ws) = &ws {
                     let _ = fs::remove_dir_all(Self::checkpoint_dir(ws, commit.id));
                 }
             }
         }
-        // An undone merge is no longer a merge: `behind` and `revert` skip it.
-        if matches!(op.undo, Some(Undo::Promote { .. })) {
-            let undone = OperationLog {
-                operation: "promotion-undone".into(),
-                undo: None,
-                ..op.clone()
-            };
-            self.db.put_operation(&undone)?;
-        }
-        if let Some(ws) = &named {
-            self.log_event("undone", ws, None, &details);
-        }
+        log();
         self.record(Uuid::new_v4(), "undo", details, None)?;
         Ok(op)
+    }
+
+    /// Drop the new workspace `name`, unless it has work in it. `merged` is what a merge put there.
+    fn undo_create(&self, name: &str, merged: Option<Manifest>) -> Result<()> {
+        let ws = self.find(name)?;
+        let base = match merged {
+            Some(m) => m,
+            None => self.baseline(&ws)?,
+        };
+        let changes = snapshot::diff(&base, &self.workspace_manifest(&ws)?);
+        anyhow::ensure!(
+            changes.is_empty(),
+            "workspace '{name}' has work in it ({} changed); use `shadow drop {name}` to discard them",
+            changes.len()
+        );
+        self.drop(name)
+    }
+
+    fn undo_drop(
+        &self,
+        op: Uuid,
+        workspace: Workspace,
+        children: &[Uuid],
+        commits: &[Commit],
+    ) -> Result<()> {
+        let workspace = self.locate(workspace);
+        self.bring_back(op, &workspace)?;
+        self.bring_back_staged(op);
+        let mut records = self.list()?;
+        records.retain(|w| children.contains(&w.id));
+        for child in &mut records {
+            child.parent_id = Some(workspace.id);
+        }
+        records.push(workspace);
+        self.db.apply_workspace_changes(&[], &records)?;
+        self.db.put_commits(commits)
+    }
+
+    /// Undoing a sync puts back the old files, so edits made since would be lost.
+    fn check_same_since_sync(
+        &self,
+        ws: &Workspace,
+        paths: &[String],
+        after: &Manifest,
+    ) -> Result<()> {
+        let now = snapshot::entries(Path::new(&self.locate(ws.clone()).path), paths)?;
+        let changed: Vec<&str> = paths
+            .iter()
+            .filter(|rel| now.get(*rel) != after.get(*rel))
+            .map(String::as_str)
+            .collect();
+        anyhow::ensure!(
+            changed.is_empty(),
+            "{} changed in '{}' since the sync; undo would lose that",
+            changed.join(", "),
+            ws.name
+        );
+        Ok(())
     }
 
     /// The operation whose id starts with `prefix` (the id, or its first characters).
@@ -335,35 +342,11 @@ impl Engine {
     ) -> Result<Undo> {
         self.check_idle(ws)?;
         merger::check_links(staging, &self.root, writes)?;
-        let backup = self.undo_dir(op).join("root");
-        for rel in writes.iter().chain(deletes) {
-            if merger::occupied(&self.root, rel) {
-                cow::clone_entry(
-                    &self.root.join(snapshot::rel_path(rel)),
-                    &backup.join(snapshot::rel_path(rel)),
-                )
-                .with_context(|| format!("backing up '{rel}'"))?;
-            }
-        }
-        // The merged files, so that a revert can merge against them later.
-        let merged = self.undo_dir(op).join("merged");
-        fs::create_dir_all(&merged)?;
-        for rel in writes {
-            let staged = staging.join(snapshot::rel_path(rel));
-            if staged.symlink_metadata().is_ok() {
-                cow::clone_entry(&staged, &merged.join(snapshot::rel_path(rel)))
-                    .with_context(|| format!("saving the merged '{rel}'"))?;
-            }
-        }
+        self.keep_for_revert(op, staging, writes, deletes)?;
         merger::check_not_open(&self.root, &[writes, deletes].concat())?;
         // Something saved since the merge read the project would be lost.
         merger::check_unchanged(&self.root, writes.iter().chain(deletes), root_seen)?;
-        let mut written = Manifest::new();
-        for rel in writes {
-            if let Some(entry) = snapshot::entry(&staging.join(snapshot::rel_path(rel)), rel)? {
-                written.insert(rel.clone(), entry);
-            }
-        }
+        let written = snapshot::entries(staging, writes)?;
         // Stored before the first file changes, so that a killed merge can be undone.
         let undo = Undo::Promote {
             workspace: ws.clone(),
@@ -382,28 +365,9 @@ impl Engine {
             undo: Some(undo.clone()),
         })?;
 
-        let applied = (|| {
-            // Windows does not move a folder a program works in: find out before the project
-            // is touched.
-            if cfg!(windows) {
-                self.set_aside(op, ws)?;
-                self.bring_back(op, ws)?;
-            }
-            merger::apply(staging, &self.root, writes, deletes)?;
-            self.set_aside(op, ws)?;
-            // Read again: a check releases the database, so edits made meanwhile must survive.
-            let mut merged = self
-                .list()?
-                .into_iter()
-                .find(|w| w.id == ws.id)
-                .unwrap_or_else(|| ws.clone());
-            merged.status = WorkspaceStatus::Merged;
-            self.db.put_workspace(&merged)?;
-            for c in self.commits_of(ws)? {
-                self.db.remove_commit(&c.id.to_string())?;
-            }
-            Ok(fs::remove_file(&marker)?)
-        })();
+        let applied = self
+            .replace_and_retire(op, ws, writes, deletes, staging)
+            .and_then(|()| Ok(fs::remove_file(&marker)?));
         if let Err(err) = applied {
             return match self.unpromote(op, ws, &written, deletes) {
                 Ok(()) => {
@@ -424,6 +388,57 @@ impl Engine {
             ws.summary.as_deref().unwrap_or_default(),
         );
         Ok(undo)
+    }
+
+    /// Keep the merged files, for a later revert to merge against, and those they replace.
+    pub fn keep_for_revert(
+        &self,
+        op: Uuid,
+        staging: &Path,
+        writes: &[String],
+        deletes: &[String],
+    ) -> Result<()> {
+        let backup = self.undo_dir(op).join("root");
+        for rel in writes.iter().chain(deletes) {
+            if merger::occupied(&self.root, rel) {
+                snapshot::copy_path(&self.root, &backup, rel)
+                    .with_context(|| format!("backing up '{rel}'"))?;
+            }
+        }
+        let merged = self.undo_dir(op).join("merged");
+        fs::create_dir_all(&merged)?;
+        for rel in writes {
+            let staged = staging.join(snapshot::rel_path(rel));
+            if staged.symlink_metadata().is_ok() {
+                snapshot::copy_path(staging, &merged, rel)
+                    .with_context(|| format!("saving the merged '{rel}'"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The part of a merge that changes the project: a failure here is rolled back.
+    fn replace_and_retire(
+        &self,
+        op: Uuid,
+        ws: &Workspace,
+        writes: &[String],
+        deletes: &[String],
+        staging: &Path,
+    ) -> Result<()> {
+        // Windows does not move a folder a program works in: find out before the project
+        // is touched.
+        if cfg!(windows) {
+            self.set_aside(op, ws)?;
+            self.bring_back(op, ws)?;
+        }
+        merger::apply(staging, &self.root, writes, deletes)?;
+        self.set_aside(op, ws)?;
+        // Read again: a check releases the database, so edits made meanwhile must survive.
+        let mut merged = self.by_id(ws.id)?.unwrap_or_else(|| ws.clone());
+        merged.status = WorkspaceStatus::Merged;
+        self.db.put_workspace(&merged)?;
+        self.db.remove_commits(&self.commits_of(ws)?)
     }
 
     /// Undo merge `op`, also one that stopped half way with only some files changed.
@@ -459,11 +474,8 @@ impl Engine {
         let spare = self.undo_dir(op).join("restore");
         let _ = fs::remove_dir_all(&spare);
         for rel in &restore {
-            cow::clone_entry(
-                &backup.join(snapshot::rel_path(rel)),
-                &spare.join(snapshot::rel_path(rel)),
-            )
-            .with_context(|| format!("copying the backup of '{rel}'"))?;
+            snapshot::copy_path(&backup, &spare, rel)
+                .with_context(|| format!("copying the backup of '{rel}'"))?;
         }
         merger::apply(&spare, &self.root, &restore, &remove)?;
         if self.undo_dir(op).join("workspace").exists() {
@@ -504,9 +516,7 @@ impl Engine {
         }
         snapshot::write_baseline(&ws_dir, baseline)?;
         let mut current = self
-            .list()?
-            .into_iter()
-            .find(|w| w.id == ws.id)
+            .by_id(ws.id)?
             .with_context(|| format!("workspace '{}' no longer exists", ws.name))?;
         current.synced_at = ws.synced_at;
         self.db.put_workspace(&current)
@@ -533,24 +543,27 @@ impl Engine {
         snapshot::write_baseline(&ws_dir, &current)
     }
 
+    /// Wait for commands still reading the files, but not forever: one may sit in a pager.
+    fn wait_for_readers(&self) -> Result<()> {
+        let exclusive = self.reading_file()?;
+        for i in 0..300 {
+            if !matches!(exclusive.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+                break;
+            }
+            if i == 20 {
+                eprintln!("waiting for a `shadow status` or `shadow diff` to finish");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
     /// Move a workspace's directory out of the way instead of deleting it.
     pub(super) fn set_aside(&self, op: Uuid, ws: &Workspace) -> Result<()> {
         let dir = self.undo_dir(op);
         fs::create_dir_all(&dir)?;
         if Path::new(&ws.path).exists() {
-            // Wait for commands still reading the files, but not forever: one may sit in a pager.
-            let exclusive = self.reading_file()?;
-            for i in 0..300 {
-                match exclusive.try_lock() {
-                    Err(fs::TryLockError::WouldBlock) => {
-                        if i == 20 {
-                            eprintln!("waiting for a `shadow status` or `shadow diff` to finish");
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                    _ => break,
-                }
-            }
+            self.wait_for_readers()?;
             retry_busy(|| fs::rename(&ws.path, dir.join("workspace"))).with_context(|| {
                 let queued = self.root.join(".shadow/merge-queue.json").exists();
                 let hint = match (cfg!(windows), queued) {
@@ -622,11 +635,11 @@ pub(super) fn records_to_drop(
 }
 
 /// Copy `dir/rel` into `saved/rel` when it exists.
-fn keep_entry(dir: &Path, saved: &Path, rel: &str) -> Result<()> {
+pub(super) fn keep_entry(dir: &Path, saved: &Path, rel: &str) -> Result<()> {
     let src = dir.join(snapshot::rel_path(rel));
     // A folder in the way is never changed by a sync, so there is nothing to keep.
     if src.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-        cow::clone_entry(&src, &saved.join(snapshot::rel_path(rel)))?;
+        snapshot::copy_path(dir, saved, rel)?;
     }
     Ok(())
 }
@@ -639,9 +652,9 @@ fn put_back(saved: &Path, dir: &Path, rel: &str) -> Result<()> {
         Ok(_) => fs::remove_file(&dst)?,
         Err(_) => {}
     }
-    let src = saved.join(snapshot::rel_path(rel));
-    if src.symlink_metadata().is_ok() {
-        cow::clone_entry(&src, &dst)?;
+    let kept = saved.join(snapshot::rel_path(rel));
+    if kept.symlink_metadata().is_ok() {
+        snapshot::copy_path(saved, dir, rel)?;
     }
     Ok(())
 }

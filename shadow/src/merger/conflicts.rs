@@ -704,21 +704,6 @@ fn merge_held(
     Ok(report)
 }
 
-/// Keep what a `merge --out` wrote (`merged/`), and what the project had there (`root/`).
-fn keep_merge_files(engine: &Engine, op: Uuid, merged: &Path, writes: &[String]) -> Result<()> {
-    let dir = engine.undo_dir(op);
-    for rel in writes {
-        let rp = snapshot::rel_path(rel);
-        if merged.join(&rp).symlink_metadata().is_ok() {
-            cow::clone_entry(&merged.join(&rp), &dir.join("merged").join(&rp))?;
-        }
-        if merger::occupied(engine.root(), rel) {
-            cow::clone_entry(&engine.root().join(&rp), &dir.join("root").join(&rp))?;
-        }
-    }
-    Ok(())
-}
-
 /// A merge that is worked out but not applied yet.
 struct Plan<'a> {
     kind: MergeKind,
@@ -968,7 +953,7 @@ fn apply_staged(
                 merger::check_unchanged(&baseline, writes.iter().chain(deletes), seen)?;
                 merger::apply(staging, path, writes, deletes)
             })?;
-            keep_merge_files(engine, op, Path::new(&out.path), writes)?;
+            engine.keep_for_revert(op, Path::new(&out.path), writes, &[])?;
             let merged = engine.workspace_manifest(&out)?;
             Undo::Create {
                 name: out.name,
@@ -1013,9 +998,7 @@ fn run_check(
     };
     let copy = engine.create_unrecorded(&name, None, &details, |path| {
         for rel in writes {
-            // A staged link is copied as a link, not followed.
-            let target = path.join(snapshot::rel_path(rel));
-            crate::co_w::cow::clone_entry(&staging.join(snapshot::rel_path(rel)), &target)
+            snapshot::copy_path(staging, path, rel)
                 .with_context(|| format!("copying '{rel}' for the check"))?;
         }
         for rel in deletes {

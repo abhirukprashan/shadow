@@ -265,15 +265,14 @@ fn three_way_inputs(path: &Path, backup: &Path, merged: &Path, touched: &[String
         base.remove(rel);
     }
     for rel in touched {
-        let rp = snapshot::rel_path(rel);
         if merger::occupied(backup, rel) {
-            cow::clone_entry(&backup.join(&rp), &path.join(&rp))
+            snapshot::copy_path(backup, path, rel)
                 .with_context(|| format!("copying '{rel}' back"))?;
         }
         if merger::occupied(merged, rel) {
-            cow::clone_entry(&merged.join(&rp), &base_dir.join(&rp))
+            snapshot::copy_path(merged, &base_dir, rel)
                 .with_context(|| format!("saving the base of '{rel}'"))?;
-            let entry = snapshot::entry(&base_dir.join(&rp), rel)?
+            let entry = snapshot::entry(&base_dir.join(snapshot::rel_path(rel)), rel)?
                 .with_context(|| format!("the base of '{rel}' vanished"))?;
             base.insert(rel.clone(), entry);
         }

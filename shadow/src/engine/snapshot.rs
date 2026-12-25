@@ -152,6 +152,23 @@ fn link_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read_link(path)?.into_os_string().into_encoded_bytes())
 }
 
+/// Copy the file or link `rel` of the tree `from` to the same place below `to`.
+pub fn copy_path(from: &Path, to: &Path, rel: &str) -> Result<()> {
+    let rel = rel_path(rel);
+    cow::clone_entry(&from.join(&rel), &to.join(&rel))
+}
+
+/// Describe those of `rels` that are files or links below `dir`.
+pub fn entries(dir: &Path, rels: &[String]) -> Result<Manifest> {
+    let mut found = Manifest::new();
+    for rel in rels {
+        if let Some(entry) = entry(&dir.join(rel_path(rel)), rel)? {
+            found.insert(rel.clone(), entry);
+        }
+    }
+    Ok(found)
+}
+
 /// Describe the file or link at `path`, which is `rel` within its tree.
 pub fn entry(path: &Path, rel: &str) -> Result<Option<FileEntry>> {
     let Some((_, kind)) = inspect(path, &rel_path(rel))? else {

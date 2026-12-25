@@ -388,7 +388,7 @@ impl Engine {
         let Some(reviewer) = &ws.reviewer else {
             return Ok(());
         };
-        if let Some(mut current) = self.list()?.into_iter().find(|w| w.id == ws.id) {
+        if let Some(mut current) = self.by_id(ws.id)? {
             current.reviewer = None;
             self.db.put_workspace(&current)?;
         }

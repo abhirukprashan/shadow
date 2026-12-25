@@ -197,9 +197,7 @@ impl Engine {
                 );
                 continue;
             }
-            for c in &commits {
-                self.db.put_commit(c)?;
-            }
+            self.db.put_commits(&commits)?;
             self.db.remove_operation(&id)?;
             fs::remove_file(&marker)?;
             return Ok(Some(workspace.name));
@@ -467,6 +465,11 @@ impl Engine {
             .collect())
     }
 
+    /// The record `id`, whatever its status.
+    pub(super) fn by_id(&self, id: Uuid) -> Result<Option<Workspace>> {
+        Ok(self.list()?.into_iter().find(|w| w.id == id))
+    }
+
     pub fn find(&self, name: &str) -> Result<Workspace> {
         // A folder name, `<name>_<uuid>`, is accepted too if no workspace has that name.
         let all = self.list()?;
@@ -597,9 +600,7 @@ impl Engine {
     /// Remove a review copy with its checkpoints, outside the undo log: it is not work to undo.
     pub fn discard(&self, copy: &Workspace) -> Result<()> {
         self.check_idle(copy)?;
-        for c in self.commits_of(copy)? {
-            self.db.remove_commit(&c.id.to_string())?;
-        }
+        self.db.remove_commits(&self.commits_of(copy)?)?;
         self.db
             .apply_workspace_changes(&[copy.id.to_string()], &[])?;
         retry_busy(|| fs::remove_dir_all(&copy.path))
@@ -728,19 +729,19 @@ impl Engine {
 
         let base = self.baseline(ws)?;
         let mut manifest = self.workspace_manifest(ws)?;
+        let saved = dir.join("files");
         for (rel, entry) in &mut manifest {
             if base.get(rel).is_some_and(|b| snapshot::same(b, entry)) {
                 continue;
             }
-            let saved = dir.join("files").join(snapshot::rel_path(rel));
-            cow::clone_entry(&Path::new(&ws.path).join(snapshot::rel_path(rel)), &saved)
+            snapshot::copy_path(Path::new(&ws.path), &saved, rel)
                 .with_context(|| format!("saving '{rel}'"))?;
             // Describe the copy: the original may have changed since the walk.
-            *entry = snapshot::entry(&saved, rel)?
+            *entry = snapshot::entry(&saved.join(snapshot::rel_path(rel)), rel)?
                 .with_context(|| format!("'{rel}' changed while it was being saved"))?;
         }
         fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
-        self.db.put_commit(&commit)?;
+        self.db.put_commits(std::slice::from_ref(&commit))?;
         Ok((commit, manifest))
     }
 
@@ -755,9 +756,8 @@ impl Engine {
         };
         let short = &commit.id.to_string()[..8];
         let ws = self
-            .list()?
-            .into_iter()
-            .find(|w| w.id == commit.workspace_id && w.status == WorkspaceStatus::Active)
+            .by_id(commit.workspace_id)?
+            .filter(|w| w.status == WorkspaceStatus::Active)
             .with_context(|| format!("the workspace of checkpoint {short} no longer exists"))?;
         check_unfrozen(&ws)?;
         self.check_idle(&ws)?;
@@ -788,19 +788,15 @@ impl Engine {
         let op = Uuid::new_v4();
         let staged = self.undo_dir(op).join("restore");
         for rel in &writes {
-            let source = if base
+            let in_baseline = base
                 .get(rel)
-                .is_some_and(|b| snapshot::same(b, &wanted[rel]))
-            {
-                self.baseline_dir(&ws)
-            } else {
-                dir.join("files")
+                .is_some_and(|b| snapshot::same(b, &wanted[rel]));
+            let source = match in_baseline {
+                true => self.baseline_dir(&ws),
+                false => dir.join("files"),
             };
-            cow::clone_entry(
-                &source.join(snapshot::rel_path(rel)),
-                &staged.join(snapshot::rel_path(rel)),
-            )
-            .with_context(|| format!("restoring '{rel}'"))?;
+            snapshot::copy_path(&source, &staged, rel)
+                .with_context(|| format!("restoring '{rel}'"))?;
         }
         merger::apply(&staged, ws_path, &writes, &deletes)?;
         self.record(
@@ -868,9 +864,7 @@ impl Engine {
             Some(undo),
         )?;
         // Only now: the undo record above is what brings them back.
-        for c in &commits {
-            self.db.remove_commit(&c.id.to_string())?;
-        }
+        self.db.remove_commits(&commits)?;
         self.drop_review_copy(name, reviewer.as_deref());
         Ok(())
     }
@@ -902,9 +896,11 @@ impl Engine {
 
     /// A sync that changed nothing: the task is caught up, with no undo record.
     pub fn mark_synced(&self, ws: &Workspace) -> Result<()> {
-        let mut current = self.locate(ws.clone());
-        current.synced_at = Some(Utc::now());
-        self.db.put_workspace(&current)
+        self.edit(ws, |w| {
+            w.synced_at = Some(Utc::now());
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Log a finished sync of `paths`, which `ws` had before it, so `shadow undo` can reverse it.
@@ -915,28 +911,13 @@ impl Engine {
         paths: Vec<String>,
         baseline: Manifest,
     ) -> Result<()> {
-        let mut current = self.locate(ws.clone());
-        current.synced_at = Some(Utc::now());
-        self.db.put_workspace(&current)?;
-        self.log_event("synced", &current, None, &format!("{} files", paths.len()));
-        let mut after = Manifest::new();
-        for rel in &paths {
-            let path = Path::new(&ws.path).join(snapshot::rel_path(rel));
-            if let Some(entry) = snapshot::entry(&path, rel)? {
-                after.insert(rel.clone(), entry);
-            }
-        }
+        self.mark_synced(ws)?;
+        self.log_event("synced", ws, None, &format!("{} files", paths.len()));
+        let after = snapshot::entries(Path::new(&ws.path), &paths)?;
         // The synced files as they are now, so that a later `revert --sync` can merge against them.
+        let merged = self.undo_dir(op).join("merged");
         for rel in &paths {
-            let path = Path::new(&ws.path).join(snapshot::rel_path(rel));
-            // A folder is not kept: a later `revert --sync` merges files only.
-            if path.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
-                let kept = self
-                    .undo_dir(op)
-                    .join("merged")
-                    .join(snapshot::rel_path(rel));
-                cow::clone_entry(&path, &kept)?;
-            }
+            undo::keep_entry(Path::new(&ws.path), &merged, rel)?;
         }
         let undo = Undo::Sync {
             workspace: ws.clone(),
