@@ -38,6 +38,7 @@ use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
 use crate::merger::merger;
 use crate::storage::models::{Details, OperationLog, Undo, Workspace};
 use crate::utils::fs::hash_file;
+use crate::utils::process::run_command;
 
 /// What a merge relied on, to be used up or re-checked when it is applied.
 #[derive(Default)]
@@ -1348,7 +1349,7 @@ fn run_check(
         };
         command.args([if cfg!(windows) { "/C" } else { "-c" }, check.command]);
         command.current_dir(&copy.path);
-        let (status, out, err) = crate::cli::commands::run_command(
+        let (status, out, err) = run_command(
             &mut command,
             Some(check.timeout),
             check.command,

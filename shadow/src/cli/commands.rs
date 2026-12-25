@@ -2,9 +2,6 @@
 // Copyright (c) 2026 Abhiruk Perera
 
 use crate::cli::app::Commands;
-use crate::cli::process::{
-    alive, checkout_command, find_program, ignore_ctrl_c, kill_tree, shell_path,
-};
 use crate::cli::queue::*;
 use crate::co_w::cargo::reuse_dependencies;
 use crate::engine::heartbeat::Heartbeat;
@@ -18,6 +15,9 @@ use crate::merger::diff3::{as_text, compare};
 use crate::storage::db::Db;
 use crate::storage::models::{Commit, Details, Event, TaskState, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
+use crate::utils::process::{
+    alive, checkout_command, find_program, ignore_ctrl_c, run_command, shell_path,
+};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use colored::*;
@@ -1402,154 +1402,6 @@ fn cmd_exec(
         std::process::exit(code);
     }
     Ok(())
-}
-
-/// The last characters a child wrote, and whether earlier ones were cut.
-#[derive(Default)]
-pub(crate) struct Captured {
-    pub text: String,
-    pub truncated: bool,
-}
-
-/// A private temporary file that a child writes its output to. A file, not a
-/// pipe: a background process the command started cannot keep us waiting.
-fn spool() -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
-    let path = std::env::temp_dir().join(format!("shadow-out-{}", uuid::Uuid::new_v4().simple()));
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    Ok((options.open(&path)?, path))
-}
-
-/// Windows hands every inheritable handle to a child, our own stdout pipe too: a
-/// background process the command starts would keep whoever reads us waiting.
-fn keep_own_handles() {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
-        use windows_sys::Win32::System::Console::{
-            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
-        };
-        for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            // SAFETY: GetStdHandle has no preconditions; a null or invalid handle
-            // only makes SetHandleInformation fail, which is fine here.
-            unsafe {
-                SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0);
-            }
-        }
-    }
-}
-
-/// The last `keep` characters of a spooled output, and whether earlier ones were cut.
-fn tail_of(path: &std::path::Path, keep: usize) -> Captured {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut bytes = Vec::new();
-    let mut start = 0;
-    if let Ok(mut file) = std::fs::File::open(path) {
-        let len = file.metadata().map_or(0, |m| m.len());
-        start = len.saturating_sub(4 * keep as u64 + 4); // a character is at most four bytes
-        let _ = file.seek(SeekFrom::Start(start));
-        let _ = file.take(len - start).read_to_end(&mut bytes);
-    }
-    let _ = std::fs::remove_file(path);
-    let skip = if start > 0 {
-        bytes.iter().take_while(|b| *b & 0xC0 == 0x80).count()
-    } else {
-        0
-    };
-    let text = String::from_utf8_lossy(&bytes[skip..]);
-    let count = text.chars().count();
-    Captured {
-        text: text.chars().skip(count.saturating_sub(keep)).collect(),
-        truncated: start > 0 || count > keep,
-    }
-}
-
-/// Run `command` and wait for it. Past `limit`, its whole process tree is stopped and the
-/// status is `None`. With `keep`, the last characters of its stdout and stderr are returned
-/// instead of shown.
-pub(crate) fn run_command(
-    command: &mut std::process::Command,
-    limit: Option<std::time::Duration>,
-    program: &str,
-    keep: Option<usize>,
-    watch: Option<u32>,
-) -> std::io::Result<(Option<std::process::ExitStatus>, Captured, Captured)> {
-    if limit.is_none() && keep.is_none() && watch.is_none() {
-        return Ok((
-            Some(command.status()?),
-            Captured::default(),
-            Captured::default(),
-        ));
-    }
-    // Its own group lets the kill reach its children, but takes it out of reach of
-    // Ctrl-C, so only when nobody is at the terminal.
-    // shortcut: at a terminal only the command itself is stopped, not what it started.
-    let group =
-        cfg!(unix) && (limit.is_some() || watch.is_some()) && !std::io::stdin().is_terminal();
-    #[cfg(unix)]
-    if group {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let spools = match keep {
-        Some(_) => {
-            let ((out, out_path), (err, err_path)) = (spool()?, spool()?);
-            command
-                .stdin(std::process::Stdio::null())
-                .stdout(out)
-                .stderr(err);
-            keep_own_handles();
-            Some((out_path, err_path))
-        }
-        None => None,
-    };
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            // The program did not start, so nothing else will remove the spool files.
-            for path in spools.iter().flat_map(|(out, err)| [out, err]) {
-                let _ = std::fs::remove_file(path);
-            }
-            return Err(e);
-        }
-    };
-    let mut status = None;
-    if limit.is_some() || watch.is_some() {
-        let start = std::time::Instant::now();
-        let mut ticks = 0u32;
-        loop {
-            if let Some(s) = child.try_wait()? {
-                status = Some(s);
-                break;
-            }
-            // Checked once a second: on unix each check starts a process.
-            ticks += 1;
-            let gone = watch.is_some_and(|pid| ticks.is_multiple_of(10) && !alive(pid));
-            if gone || limit.is_some_and(|l| start.elapsed() >= l) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    } else {
-        status = Some(child.wait()?);
-    }
-    if status.is_none() {
-        kill_tree(child.id(), group);
-        child.wait()?;
-        if let Some(limit) = limit {
-            eprintln!(
-                "'{program}' did not finish within {}s and was stopped",
-                limit.as_secs()
-            );
-        }
-    }
-    let (out, err) = match (spools, keep) {
-        (Some((o, e)), Some(keep)) => (tail_of(&o, keep), tail_of(&e, keep)),
-        _ => Default::default(),
-    };
-    Ok((status, out, err))
 }
 
 fn cmd_commit(

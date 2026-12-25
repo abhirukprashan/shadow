@@ -3,5 +3,4 @@
 
 pub mod app;
 pub mod commands;
-pub mod process;
 pub mod queue;

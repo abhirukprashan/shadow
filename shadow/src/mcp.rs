@@ -18,8 +18,8 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
 use crate::cli::app::parse_duration;
-use crate::cli::process::kill_tree;
 use crate::engine::workspace::{agent_name, review_copy_name};
+use crate::utils::process::kill_tree;
 
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const READ_LIMIT: u64 = 200 * 1024;
