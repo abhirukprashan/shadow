@@ -1931,17 +1931,6 @@ fn first_marker_line(text: &str) -> usize {
         .map_or(1, |i| i + 1)
 }
 
-#[cfg(test)]
-mod editor_tests {
-    use super::first_marker_line;
-
-    #[test]
-    fn editor_jumps_to_the_first_marker_in_the_staged_file() {
-        assert_eq!(first_marker_line("a\nb\n<<<<<<< ws\nx\n"), 3);
-        assert_eq!(first_marker_line("no markers\n"), 1);
-    }
-}
-
 fn cmd_sync(
     engine: &Engine,
     name: Option<&str>,
@@ -2306,16 +2295,4 @@ fn print_line_diff(old: &str, new: &str) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::humanize_bytes;
-
-    #[test]
-    fn humanize_bytes_scales() {
-        assert_eq!(humanize_bytes(0), "0 B");
-        assert_eq!(humanize_bytes(1023), "1023 B");
-        assert_eq!(humanize_bytes(1024), "1.0 KiB");
-        assert_eq!(humanize_bytes(1536), "1.5 KiB");
-        assert_eq!(humanize_bytes(3 * 1024 * 1024), "3.0 MiB");
-        assert_eq!(humanize_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
-    }
-}
+mod tests;
