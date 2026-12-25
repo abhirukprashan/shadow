@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::engine::workspace::Seat;
+
 /// A duration such as `90`, `30s`, `5m` or `2h`; a bare number is seconds.
 pub fn parse_duration(text: &str) -> Result<Duration, String> {
     let bad = || format!("'{text}' is not a duration like 30s, 5m or 2h");
@@ -138,8 +140,8 @@ pub struct ClaimArgs {
     /// Claim exactly this task instead of the oldest one.
     pub name: Option<String>,
     /// Claim as a `worker` (a task needing an owner) or a `reviewer` (a task in review).
-    #[arg(long, value_parser = ["worker", "reviewer"], default_value = "worker")]
-    pub role: String,
+    #[arg(long, value_enum, default_value = "worker")]
+    pub role: Seat,
     /// Only a task with all of these tags (repeatable).
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,

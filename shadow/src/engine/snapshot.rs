@@ -413,28 +413,20 @@ pub(crate) fn same(a: &FileEntry, b: &FileEntry) -> bool {
 }
 
 pub fn diff(base: &Manifest, other: &Manifest) -> Vec<Change> {
-    let mut changes = Vec::new();
-    for (path, entry) in other {
-        match base.get(path) {
-            None => changes.push(Change {
-                path: path.clone(),
-                kind: ChangeKind::Added,
-            }),
-            Some(old) if !same(old, entry) => changes.push(Change {
-                path: path.clone(),
-                kind: ChangeKind::Modified,
-            }),
-            _ => {}
-        }
-    }
-    for path in base.keys() {
-        if !other.contains_key(path) {
-            changes.push(Change {
-                path: path.clone(),
-                kind: ChangeKind::Deleted,
-            });
-        }
-    }
+    let change = |path: &String, kind| Change {
+        path: path.clone(),
+        kind,
+    };
+    let mut changes: Vec<Change> = other
+        .iter()
+        .filter_map(|(path, entry)| match base.get(path) {
+            None => Some(change(path, ChangeKind::Added)),
+            Some(old) if !same(old, entry) => Some(change(path, ChangeKind::Modified)),
+            Some(_) => None,
+        })
+        .collect();
+    let gone = base.keys().filter(|path| !other.contains_key(*path));
+    changes.extend(gone.map(|path| change(path, ChangeKind::Deleted)));
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     changes
 }

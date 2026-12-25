@@ -9,7 +9,7 @@ use crate::co_w::cargo::reuse_dependencies;
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes, workspace_changes_quick};
 use crate::engine::workspace::{
-    BASELINE_DIR, Engine, MAX_TAGS, agent_name, check_unfrozen, review_copy_name, same,
+    BASELINE_DIR, Engine, MAX_TAGS, Seat, agent_name, check_unfrozen, review_copy_name, same,
     validate_tag,
 };
 use crate::merger::conflicts::{self, CleanSync, FileConflict, MergeReport};

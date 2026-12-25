@@ -152,10 +152,10 @@ pub(super) fn cmd_claim(engine: &Engine, args: &ClaimArgs) -> Result<Reply> {
         .actor()
         .context("claim needs --agent <name> (or SHADOW_AGENT)")?;
     let role = args.role.as_str();
-    let reviewer = role == "reviewer";
+    let reviewer = args.role == Seat::Reviewer;
     let tags = tag_list(&args.tags)?;
     let only = args.name.as_ref().map(|n| engine.find(n)).transpose()?;
-    let Some(ws) = engine.claim(reviewer, &tags, only.as_ref().map(|w| w.id))? else {
+    let Some(ws) = engine.claim(args.role, &tags, only.as_ref().map(|w| w.id))? else {
         if let Some(w) = only {
             anyhow::bail!(
                 "'{}' cannot be claimed as {role} by {agent}: it must be a task open for that role \

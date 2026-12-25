@@ -5,6 +5,45 @@
 
 use super::*;
 
+/// What an agent takes a task as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Seat {
+    Worker,
+    Reviewer,
+}
+
+impl Seat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Seat::Worker => "worker",
+            Seat::Reviewer => "reviewer",
+        }
+    }
+
+    fn holder(self, ws: &mut Workspace) -> &mut Option<String> {
+        match self {
+            Seat::Worker => &mut ws.owner,
+            Seat::Reviewer => &mut ws.reviewer,
+        }
+    }
+
+    /// Whether `agent` may take this seat of `ws` now.
+    fn is_open(self, ws: &Workspace, agent: &str) -> bool {
+        ws.status == WorkspaceStatus::Active
+            && ws.review_of.is_none()
+            && match self {
+                Seat::Worker => ws.state == Some(TaskState::Working) && ws.owner.is_none(),
+                Seat::Reviewer => {
+                    ws.state == Some(TaskState::Review)
+                        && ws.reviewer.is_none()
+                        && !same(ws.owner.as_deref(), agent)
+                        && !ws.approvals.iter().any(|a| a.eq_ignore_ascii_case(agent))
+                        && validate_workspace_name(&review_copy_name(&ws.name, agent)).is_ok()
+                }
+            }
+    }
+}
+
 impl Engine {
     /// A task with a leader is in that leader's hands: only it, or the chief, may act on it.
     pub fn check_lead(&self, ws: &Workspace) -> Result<()> {
@@ -40,60 +79,37 @@ impl Engine {
         }
     }
 
-    /// Give the acting agent the oldest task that needs an owner, or a review if `reviewer`,
-    /// with a copy to test in. `only` limits it to one workspace.
+    /// Give the acting agent the oldest task with that seat open; a reviewer also gets a
+    /// copy to test in. `only` limits it to one workspace.
     pub fn claim(
         &self,
-        reviewer: bool,
+        seat: Seat,
         tags: &[String],
         only: Option<Uuid>,
     ) -> Result<Option<Workspace>> {
         let agent = self
             .actor()
             .context("claim needs --agent <name> (or SHADOW_AGENT)")?;
-        if reviewer {
+        if seat == Seat::Reviewer {
             // Fails before the task is claimed if the name cannot make a copy.
             validate_workspace_name(&review_copy_name("x", agent))?;
         }
-        let claimed = self.db.claim_workspace(
-            |w| {
-                let active = w.status == WorkspaceStatus::Active && w.review_of.is_none();
-                let eligible = if reviewer {
-                    active
-                        && w.state == Some(TaskState::Review)
-                        && !same(w.owner.as_deref(), agent)
-                        && w.reviewer.is_none()
-                        && !w.approvals.iter().any(|a| a.eq_ignore_ascii_case(agent))
-                        && validate_workspace_name(&review_copy_name(&w.name, agent)).is_ok()
-                } else {
-                    active && w.state == Some(TaskState::Working) && w.owner.is_none()
-                };
-                let wanted = only.is_none_or(|id| w.id == id);
-                (wanted && eligible && tags.iter().all(|t| w.tags.contains(t))).then(|| {
-                    let mut w = w.clone();
-                    if reviewer {
-                        w.reviewer = Some(agent.to_string());
-                    } else {
-                        w.owner = Some(agent.to_string());
-                    }
-                    w.log(
-                        Some(agent),
-                        "claim",
-                        if reviewer { "reviewer" } else { "worker" },
-                    );
-                    w
-                })
-            },
-            (
-                "claimed",
-                Some(agent),
-                if reviewer { "reviewer" } else { "worker" },
-            ),
-        )?;
-        let Some(ws) = claimed else {
+        let take = |ws: &Workspace| {
+            let wanted = only.is_none_or(|id| ws.id == id)
+                && tags.iter().all(|t| ws.tags.contains(t))
+                && seat.is_open(ws, agent);
+            wanted.then(|| {
+                let mut ws = ws.clone();
+                *seat.holder(&mut ws) = Some(agent.to_string());
+                ws.log(Some(agent), "claim", seat.as_str());
+                ws
+            })
+        };
+        let event = ("claimed", Some(agent), seat.as_str());
+        let Some(ws) = self.db.claim_workspace(take, event)? else {
             return Ok(None);
         };
-        if reviewer {
+        if seat == Seat::Reviewer {
             let copy = review_copy_name(&ws.name, agent);
             let details = Details {
                 review_of: Some(ws.id),
@@ -114,28 +130,27 @@ impl Engine {
     pub fn release(&self, ws: &Workspace, text: &str) -> Result<Workspace> {
         let agent = self.actor().context("release needs --agent <name>")?;
         check_line("note", text)?;
-        let is_reviewer = same(ws.reviewer.as_deref(), agent);
+        let seat = match same(ws.reviewer.as_deref(), agent) {
+            true => Seat::Reviewer,
+            false => Seat::Worker,
+        };
         anyhow::ensure!(
-            is_reviewer || same(ws.owner.as_deref(), agent),
+            seat == Seat::Reviewer || same(ws.owner.as_deref(), agent),
             "'{}' is not held by '{agent}'",
             ws.name
         );
         check_not_copy(ws)?;
         anyhow::ensure!(
-            is_reviewer || ws.state == Some(TaskState::Working),
+            seat == Seat::Reviewer || ws.state == Some(TaskState::Working),
             "'{}' is under review; only its reviewer can release it",
             ws.name
         );
         let done = self.edit_logged(ws, "released", Some(agent), text, |w| {
-            if is_reviewer {
-                w.reviewer = None;
-            } else {
-                w.owner = None;
-            }
+            *seat.holder(w) = None;
             w.log(Some(agent), "release", text);
             Ok(())
         })?;
-        if is_reviewer {
+        if seat == Seat::Reviewer {
             self.drop_review_copy(&ws.name, Some(agent));
         }
         Ok(done)

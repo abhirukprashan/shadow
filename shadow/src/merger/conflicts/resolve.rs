@@ -69,6 +69,19 @@ pub struct PendingConflict {
     pub resolved: bool,
 }
 
+impl PendingConflict {
+    fn new(kind: &str, merge: &str, dir: &Path, path: String) -> Self {
+        let staged = dir.join(snapshot::rel_path(&path));
+        Self {
+            kind: kind.into(),
+            merge: merge.into(),
+            resolved: fs::read(&staged).is_ok_and(|b| !has_marker_line(&b)),
+            staged_path: staged.to_string_lossy().into_owned(),
+            path,
+        }
+    }
+}
+
 /// A merge key is `<ws>`, or `<a>+<b>` for an integration.
 fn check_key(key: &str) -> Result<()> {
     anyhow::ensure!(key.split('+').count() <= 2, "'{key}' is not a merge key");
@@ -81,8 +94,12 @@ fn read_manifest(engine: &Engine, key: &str) -> Result<Option<ConflictManifest>>
     if !path.exists() {
         return Ok(None);
     }
-    let manifest = serde_json::from_slice(&fs::read(&path)?)
-        .with_context(|| format!("cannot read {}", path.display()))?;
+    let manifest = serde_json::from_slice(&fs::read(&path)?).with_context(|| {
+        format!(
+            "cannot read {}; delete it to discard any staged conflict resolutions",
+            path.display()
+        )
+    })?;
     Ok(Some(manifest))
 }
 
@@ -133,15 +150,9 @@ pub fn pending(engine: &Engine, key: Option<&str>) -> Result<Vec<PendingConflict
         if key.is_some_and(|k| k != ws.name) {
             continue;
         }
-        for rel in sync_listing(&ws)? {
-            let file = Path::new(&ws.path).join(snapshot::rel_path(&rel));
-            rows.push(PendingConflict {
-                kind: "sync".into(),
-                merge: ws.name.clone(),
-                resolved: fs::read(&file).is_ok_and(|b| !has_marker_line(&b)),
-                staged_path: file.to_string_lossy().into_owned(),
-                path: rel,
-            });
+        for path in sync_listing(&ws)? {
+            let dir = Path::new(&ws.path);
+            rows.push(PendingConflict::new("sync", &ws.name, dir, path));
         }
     }
     for key in keys {
@@ -150,14 +161,8 @@ pub fn pending(engine: &Engine, key: Option<&str>) -> Result<Vec<PendingConflict
         };
         for c in manifest.conflicts {
             merger::sanitize_rel(&c.path)?;
-            let staged = engine.staging_dir(&key).join(snapshot::rel_path(&c.path));
-            rows.push(PendingConflict {
-                kind: "merge".into(),
-                merge: key.clone(),
-                resolved: fs::read(&staged).is_ok_and(|b| !has_marker_line(&b)),
-                staged_path: staged.to_string_lossy().into_owned(),
-                path: c.path,
-            });
+            let dir = engine.staging_dir(&key);
+            rows.push(PendingConflict::new("merge", &key, &dir, c.path));
         }
     }
     Ok(rows)
@@ -249,17 +254,9 @@ pub fn abort(engine: &Engine, key: &str) -> Result<bool> {
 /// Save what was edited in staging, which the next merge wipes, under the fingerprint
 /// of its conflict. A missing file is no edit: it must not delete anything.
 pub(super) fn save_staged_edits(engine: &Engine, key: &str) -> Result<()> {
-    let json_path = engine.conflicts_json_path(key);
-    if !json_path.exists() {
+    let Some(manifest) = read_manifest(engine, key)? else {
         return Ok(());
-    }
-    let manifest: ConflictManifest = serde_json::from_slice(&std::fs::read(&json_path)?)
-        .with_context(|| {
-            format!(
-                "cannot read {}; delete it to discard any staged conflict resolutions",
-                json_path.display()
-            )
-        })?;
+    };
     for c in manifest.conflicts {
         // A plain file: never trust its paths. An old version wrote no fingerprint.
         merger::sanitize_rel(&c.path)?;
