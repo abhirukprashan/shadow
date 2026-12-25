@@ -45,16 +45,14 @@ pub(super) fn cmd_checkout(engine: Engine, args: &CheckoutArgs) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn cmd_path(engine: &Engine, args: &PathArgs) -> Result<()> {
+pub(super) fn cmd_path(engine: &Engine, args: &PathArgs) -> Result<Reply> {
     let ws = engine.find(&args.name)?;
     // Counts as use, so an agent that asks for the path keeps the workspace active.
     engine.touch_workspace(&ws)?;
-    show(
-        args.json,
+    Ok(Reply::new(
         json!({"name": ws.name, "path": ws.path}),
         ws.path.clone(),
-    );
-    Ok(())
+    ))
 }
 
 pub(super) fn cmd_exec(engine: Engine, args: &ExecArgs) -> Result<()> {
@@ -143,8 +141,7 @@ pub(super) fn cmd_diff(engine: Engine, args: &DiffArgs) -> Result<()> {
             .iter()
             .map(|c| json!({"path": c.path, "change": format!("{:?}", c.kind).to_lowercase()}))
             .collect();
-        print_json(&rows)?;
-        return Ok(());
+        return Reply::list(&rows, Vec::new())?.print(true);
     }
     if changes.is_empty() {
         println!("No changes in '{}' relative to base.", args.name);
@@ -214,121 +211,90 @@ fn print_line_diff(old: &str, new: &str) {
     }
 }
 
-pub(super) fn cmd_commit(engine: &Engine, ws: &Workspace, args: &CommitArgs) -> Result<()> {
+pub(super) fn cmd_commit(engine: &Engine, ws: &Workspace, args: &CommitArgs) -> Result<Reply> {
     let commit = engine.commit_as(ws, &args.message)?;
-    done(
-        args.json,
+    Ok(Reply::done(
         json!({"id": commit.id, "message": args.message}),
         format!(
             "checkpoint {} {}",
             &commit.id.to_string()[..8],
             args.message
         ),
-    );
-    Ok(())
+    ))
 }
 
-pub(super) fn cmd_log(engine: &Engine, args: &LogArgs) -> Result<()> {
+pub(super) fn cmd_log(engine: &Engine, args: &LogArgs) -> Result<Reply> {
     if args.ops {
-        return cmd_ops(engine, args.json);
+        return cmd_ops(engine);
     }
-    let commits = engine.commits()?;
     let workspaces = engine.list()?;
-    let owner = |c: &Commit| {
+    let (mut rows, mut lines) = (Vec::new(), Vec::new());
+    for c in engine.commits()? {
         let ws = workspaces.iter().find(|w| w.id == c.workspace_id);
-        ws.map(|w| w.name.as_str())
-    };
-    if args.json {
-        let rows: Vec<_> = commits
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "workspace": owner(c),
-                    "message": c.message,
-                    "timestamp": c.timestamp,
-                })
-            })
-            .collect();
-        print_json(&rows)?;
-        return Ok(());
-    }
-    if commits.is_empty() {
-        println!("No checkpoints yet. Use `shadow commit -m \"...\"`.");
-        return Ok(());
-    }
-    for c in commits {
-        println!(
+        let name = ws.map(|w| w.name.as_str());
+        rows.push(
+            json!({"id": c.id, "workspace": name, "message": c.message, "timestamp": c.timestamp}),
+        );
+        lines.push(format!(
             "{} {} {}: {}",
             c.timestamp.format("%Y-%m-%d %H:%M:%S"),
             c.id.to_string()[..8].yellow(),
-            owner(&c).unwrap_or("(removed)"),
+            name.unwrap_or("(removed)"),
             c.message
-        );
+        ));
     }
-    Ok(())
+    if lines.is_empty() {
+        lines.push("No checkpoints yet. Use `shadow commit -m \"...\"`.".into());
+    }
+    Reply::list(&rows, lines)
 }
 
 /// The operations, newest first: id, time, kind and what they did (`log --ops`).
-fn cmd_ops(engine: &Engine, json: bool) -> Result<()> {
-    let mut ops = engine.db().operations()?;
-    ops.reverse();
-    if json {
-        let rows: Vec<_> = ops
-            .iter()
-            .map(|op| json!({"id": op.id, "operation": op.operation, "timestamp": op.timestamp, "details": op.details}))
-            .collect();
-        print_json(&rows)?;
-        return Ok(());
-    }
-    for op in &ops {
-        println!(
+fn cmd_ops(engine: &Engine) -> Result<Reply> {
+    let (mut rows, mut lines) = (Vec::new(), Vec::new());
+    for op in engine.db().operations()?.into_iter().rev() {
+        rows.push(json!({"id": op.id, "operation": op.operation, "timestamp": op.timestamp, "details": op.details}));
+        lines.push(format!(
             "{} {} {:<18} {}",
             op.id,
             op.timestamp.format("%Y-%m-%d %H:%M:%SZ"),
             op.operation,
-            op.details.as_deref().unwrap_or_default()
-        );
+            op.details.unwrap_or_default()
+        ));
     }
-    Ok(())
+    Reply::list(&rows, lines)
 }
 
-pub(super) fn cmd_restore(engine: &Engine, args: &RestoreArgs) -> Result<()> {
+pub(super) fn cmd_restore(engine: &Engine, args: &RestoreArgs) -> Result<Reply> {
     let commit = engine.restore(&args.checkpoint)?;
-    done(
-        args.json,
+    Ok(Reply::done(
         json!({"id": commit.id, "message": commit.message}),
         format!(
             "restored checkpoint {} {}",
             &commit.id.to_string()[..8],
             commit.message
         ),
-    );
-    Ok(())
+    ))
 }
 
-pub(super) fn cmd_drop(engine: &Engine, args: &DropArgs) -> Result<()> {
+pub(super) fn cmd_drop(engine: &Engine, args: &DropArgs) -> Result<Reply> {
     let name = &args.name;
     engine.check_lead(&engine.find(name)?)?;
     engine.drop(name)?;
-    done(
-        args.json,
+    Ok(Reply::done(
         json!({"name": name}),
         format!("dropped '{name}'"),
-    );
-    Ok(())
+    ))
 }
 
-pub(super) fn cmd_undo(engine: &Engine, args: &UndoArgs) -> Result<()> {
+pub(super) fn cmd_undo(engine: &Engine) -> Result<Reply> {
     let op = engine.undo()?;
-    show(
-        args.json,
+    Ok(Reply::new(
         json!({"operation": op.operation, "details": op.details}),
         format!(
             "{} undid: {}",
             "↶".yellow(),
             op.details.unwrap_or(op.operation)
         ),
-    );
-    Ok(())
+    ))
 }

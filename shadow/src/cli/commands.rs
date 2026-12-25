@@ -15,7 +15,7 @@ use crate::engine::workspace::{
 use crate::merger::conflicts::{self, CleanSync, FileConflict, MergeReport};
 use crate::merger::diff3::{as_text, compare};
 use crate::storage::db::Db;
-use crate::storage::models::{Commit, Details, Event, TaskState, Workspace, WorkspaceStatus};
+use crate::storage::models::{Details, Event, TaskState, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
 use crate::utils::process::{
     alive, checkout_command, find_program, ignore_ctrl_c, run_command, shell_path,
@@ -57,23 +57,57 @@ use task::*;
 use watch::*;
 use work::*;
 
-/// Print a result: `value` with `--json`, else `text`.
-pub(super) fn show(json: bool, value: serde_json::Value, text: String) {
-    match json {
-        true => println!("{value}"),
-        false => println!("{text}"),
+/// What a command answers: `json` for programs, `text` for people.
+#[derive(Default)]
+pub(super) struct Reply {
+    json: String,
+    text: String,
+    /// Why it failed. A program sees that in the answer and in the exit code.
+    error: Option<String>,
+}
+
+impl Reply {
+    pub(super) fn new(json: serde_json::Value, text: impl Into<String>) -> Self {
+        Self {
+            json: json.to_string(),
+            text: text.into(),
+            error: None,
+        }
     }
-}
 
-/// [`show`] for a step that went well.
-fn done(json: bool, value: serde_json::Value, text: String) {
-    show(json, value, format!("{} {text}", "✓".green()));
-}
+    /// For a step that went well.
+    pub(super) fn done(json: serde_json::Value, text: String) -> Self {
+        Self::new(json, format!("{} {text}", "✓".green()))
+    }
 
-/// Print a list or report as indented JSON.
-fn print_json(value: &impl serde::Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
-    Ok(())
+    /// For a list or a report: indented JSON, and a line of text for each entry.
+    fn list(json: &impl serde::Serialize, lines: Vec<String>) -> Result<Self> {
+        Ok(Self {
+            json: serde_json::to_string_pretty(json)?,
+            text: lines.join("\n"),
+            error: None,
+        })
+    }
+
+    pub(super) fn failed(self, error: String) -> Self {
+        Self {
+            error: Some(error),
+            ..self
+        }
+    }
+
+    fn print(self, json: bool) -> Result<()> {
+        let out = if json { self.json } else { self.text };
+        if !out.is_empty() {
+            println!("{out}");
+        }
+        match self.error {
+            None => Ok(()),
+            // The answer says what went wrong; an error object after it would not be one value.
+            Some(_) if json => std::process::exit(1),
+            Some(error) => Err(anyhow::anyhow!(error)),
+        }
+    }
 }
 
 pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Result<()> {
@@ -91,10 +125,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             "!".yellow()
         );
         if let Commands::Undo(args) = &cmd {
-            if args.json {
-                println!("{}", json!({"recovered": name}));
-            }
-            return Ok(());
+            return Reply::new(json!({"recovered": name}), "").print(args.json);
         }
     }
     let here = |name: &Option<String>| match name {
@@ -102,7 +133,8 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
         None => engine.find_by_path(&cwd),
     };
 
-    match cmd {
+    let json = cmd.json();
+    let reply = match cmd {
         Commands::Init(args) => cmd_init(&engine, &args),
         Commands::New(args) => cmd_new(&engine, args),
         Commands::Promote(args) => cmd_promote(&engine, &here(&args.name)?, &args),
@@ -114,26 +146,27 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
         Commands::Reassign(args) => cmd_reassign(&engine, &args),
         Commands::Task(args) => cmd_task(&engine, &args),
         Commands::Tag(args) => cmd_tag(&engine, &args),
-        Commands::Events(args) => cmd_events(engine, &args),
-        Commands::Wait(args) => cmd_wait(engine, &args),
+        Commands::Events(args) => return cmd_events(engine, &args),
+        Commands::Wait(args) => return cmd_wait(engine, &args),
         Commands::Status(args) => cmd_status(engine, &args),
-        Commands::Checkout(args) => cmd_checkout(engine, &args),
+        Commands::Checkout(args) => return cmd_checkout(engine, &args),
         Commands::Path(args) => cmd_path(&engine, &args),
-        Commands::Touch(args) => engine.touch(&args.name).map(drop),
-        Commands::Diff(args) => cmd_diff(engine, &args),
-        Commands::Exec(args) => cmd_exec(engine, &args),
+        Commands::Touch(args) => return engine.touch(&args.name).map(drop),
+        Commands::Diff(args) => return cmd_diff(engine, &args),
+        Commands::Exec(args) => return cmd_exec(engine, &args),
         Commands::Commit(args) => cmd_commit(&engine, &here(&args.name)?, &args),
         Commands::Log(args) => cmd_log(&engine, &args),
         Commands::Restore(args) => cmd_restore(&engine, &args),
         Commands::Drop(args) => cmd_drop(&engine, &args),
-        Commands::Undo(args) => cmd_undo(&engine, &args),
+        Commands::Undo(_) => cmd_undo(&engine),
         Commands::Merge(args) => cmd_merge(&engine, &args),
         Commands::Conflicts(args) => cmd_conflicts(&engine, &args),
         Commands::Resolve(args) => cmd_resolve(&engine, &args),
         Commands::Sync(args) => cmd_sync(&engine, &args),
         Commands::Revert(args) => cmd_revert(&engine, &args),
         Commands::Mcp(_) => anyhow::bail!("shadow mcp is served before the project is opened"),
-    }
+    }?;
+    reply.print(json)
 }
 
 /// The agent given by `--agent` or `SHADOW_AGENT`. None is fine, an empty name is a mistake.

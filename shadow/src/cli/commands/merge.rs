@@ -8,7 +8,7 @@ use super::*;
 /// How long a merge check may run when no `--check-timeout` is given.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 
-pub(super) fn cmd_merge(engine: &Engine, args: &MergeArgs) -> Result<()> {
+pub(super) fn cmd_merge(engine: &Engine, args: &MergeArgs) -> Result<Reply> {
     anyhow::ensure!(
         args.check.is_none() || args.out.is_none(),
         "--check works with merges into the project, not with --out"
@@ -29,7 +29,7 @@ pub(super) fn cmd_merge(engine: &Engine, args: &MergeArgs) -> Result<()> {
             if queued {
                 check_leads(engine, &queue.remaining)?;
             }
-            return abort_queue(engine, queue, args.json);
+            return abort_queue(engine, queue);
         }
         anyhow::ensure!(
             !queued,
@@ -52,7 +52,7 @@ pub(super) fn cmd_merge(engine: &Engine, args: &MergeArgs) -> Result<()> {
 }
 
 /// Merge several workspaces, one after another.
-fn merge_queue(engine: &Engine, args: &MergeArgs) -> Result<()> {
+fn merge_queue(engine: &Engine, args: &MergeArgs) -> Result<Reply> {
     anyhow::ensure!(
         args.out.is_none(),
         "several workspaces merge one after another; --out is for two"
@@ -67,18 +67,16 @@ fn merge_queue(engine: &Engine, args: &MergeArgs) -> Result<()> {
         args.workspaces.clone()
     };
     if names.is_empty() {
-        show(
-            args.json,
+        return Ok(Reply::new(
             json!({"merged": [], "sent_back": [], "conflict": null, "remaining": []}),
-            "nothing approved to merge".to_string(),
-        );
-        return Ok(());
+            "nothing approved to merge",
+        ));
     }
     for (i, name) in names.iter().enumerate() {
         anyhow::ensure!(!names[..i].contains(name), "'{name}' is listed twice");
     }
     if args.dry_run {
-        return preview_queue(engine, &names, args.json);
+        return preview_queue(engine, &names);
     }
     check_merge_names(engine, &names, args.force)?;
     let queue = Queue {
@@ -93,7 +91,7 @@ fn merge_queue(engine: &Engine, args: &MergeArgs) -> Result<()> {
 }
 
 /// Forget the pending conflicts of a merge.
-fn abort_merge(engine: &Engine, args: &MergeArgs) -> Result<()> {
+fn abort_merge(engine: &Engine, args: &MergeArgs) -> Result<Reply> {
     let key = match (&args.workspaces[..], &args.out) {
         ([one], None) => one.clone(),
         ([a, b], Some(_)) => format!("{a}+{b}"),
@@ -116,16 +114,14 @@ fn abort_merge(engine: &Engine, args: &MergeArgs) -> Result<()> {
         ),
         false => format!("No conflicts pending for '{key}'."),
     };
-    show(
-        args.json,
+    Ok(Reply::new(
         json!({"merge": key, "aborted": aborted, "dropped": dropped}),
         text,
-    );
-    Ok(())
+    ))
 }
 
 /// Merge one workspace into the project, or two into a new one.
-fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<()> {
+fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<Reply> {
     let mergeable = || check_merge_names(engine, &args.workspaces, args.force);
     if !args.dry_run {
         mergeable()?;
@@ -149,29 +145,23 @@ fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<()> {
         if matches!(ws.state, Some(TaskState::Review | TaskState::Approved)) {
             engine.send_back(&ws, None, &note, "demoted")?;
         }
-        if args.json {
-            print_json(&report)?;
-            std::process::exit(1);
+        if !args.json {
+            print_check_output(result);
         }
-        print_check_output(result);
-        anyhow::bail!("{note}; nothing was merged");
+        let error = format!("{note}; nothing was merged");
+        return Ok(Reply::list(&report, Vec::new())?.failed(error));
     }
     if !args.dry_run && report.clean && args.out.is_none() {
         engine.note_merged(&args.workspaces[0])?;
     }
 
-    if args.json {
-        print_json(&report)?;
-        // The report already says what conflicted; a second error object would not be one value.
-        if !report.clean {
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
     if args.dry_run {
-        return print_preview(&report);
+        return preview(&report);
     }
-    print_merge(&report)
+    if !report.clean && !args.json {
+        print_conflicts(&report);
+    }
+    merged(&report)
 }
 
 fn check_of(command: &Option<String>, timeout: Option<Duration>) -> Option<conflicts::Check<'_>> {
@@ -181,51 +171,56 @@ fn check_of(command: &Option<String>, timeout: Option<Duration>) -> Option<confl
     })
 }
 
-/// Say what a dry run found; an error if the merge would conflict.
-fn print_preview(report: &MergeReport) -> Result<()> {
+/// What a dry run found; it failed if the merge would conflict.
+fn preview(report: &MergeReport) -> Result<Reply> {
+    let mut lines = Vec::new();
     if report.clean {
-        println!(
+        lines.push(format!(
             "would apply {} file(s), {} deletion(s)",
             report.written.len(),
             report.deleted.len(),
-        );
-        for path in &report.written {
-            println!("  + {path}");
-        }
-        for path in &report.deleted {
-            println!("  - {path}");
-        }
+        ));
+        lines.extend(report.written.iter().map(|path| format!("  + {path}")));
+        lines.extend(report.deleted.iter().map(|path| format!("  - {path}")));
     }
     for conflict in &report.conflicts {
-        println!("  ! {} would conflict", conflict.path);
+        lines.push(format!("  ! {} would conflict", conflict.path));
     }
-    println!("nothing was changed");
-    anyhow::ensure!(
-        report.clean,
-        "{} would conflict in {} file(s)",
-        report.kind.as_str(),
-        report.conflicts.len()
-    );
-    Ok(())
+    lines.push("nothing was changed".into());
+    let reply = Reply::list(report, lines)?;
+    Ok(match report.clean {
+        true => reply,
+        false => reply.failed(format!(
+            "{} would conflict in {} file(s)",
+            report.kind.as_str(),
+            report.conflicts.len()
+        )),
+    })
 }
 
-/// Say what a merge did; an error if it stopped at conflicts, so that scripts notice.
-fn print_merge(report: &MergeReport) -> Result<()> {
+/// What a merge did; it failed if it stopped at conflicts, so that scripts notice.
+fn merged(report: &MergeReport) -> Result<Reply> {
     let verb = report.kind.as_str();
-    if report.clean {
-        let dest = match &report.output_workspace {
-            Some(name) => format!("new workspace '{name}'"),
-            None => "the project root".to_string(),
-        };
-        println!(
-            "{} {verb}: applied {} file(s), {} deletion(s) into {dest}",
-            "✓".green(),
-            report.written.len(),
-            report.deleted.len(),
-        );
-        return Ok(());
+    if !report.clean {
+        return Ok(Reply::list(report, Vec::new())?.failed(format!(
+            "{verb} aborted: {} conflicted file(s); target left untouched",
+            report.conflicts.len()
+        )));
     }
+    let dest = match &report.output_workspace {
+        Some(name) => format!("new workspace '{name}'"),
+        None => "the project root".to_string(),
+    };
+    let line = format!(
+        "{} {verb}: applied {} file(s), {} deletion(s) into {dest}",
+        "✓".green(),
+        report.written.len(),
+        report.deleted.len(),
+    );
+    Reply::list(report, vec![line])
+}
 
+fn print_conflicts(report: &MergeReport) {
     let headless = env::var_os("SHADOW_HEADLESS").is_some() || !std::io::stdout().is_terminal();
     if !headless {
         report.conflicts.iter().for_each(print_conflict);
@@ -233,10 +228,6 @@ fn print_merge(report: &MergeReport) -> Result<()> {
     if let Some(path) = &report.conflicts_json {
         eprintln!("  conflicts manifest: {}", path.display());
     }
-    anyhow::bail!(
-        "{verb} aborted: {} conflicted file(s); target left untouched",
-        report.conflicts.len()
-    )
 }
 
 fn print_conflict(conflict: &FileConflict) {
@@ -278,32 +269,27 @@ pub(super) fn first_marker_line(text: &str) -> usize {
         .map_or(1, |i| i + 1)
 }
 
-pub(super) fn cmd_conflicts(engine: &Engine, args: &ConflictsArgs) -> Result<()> {
+pub(super) fn cmd_conflicts(engine: &Engine, args: &ConflictsArgs) -> Result<Reply> {
     let rows = conflicts::pending(engine, args.name.as_deref())?;
-    if args.json {
-        print_json(&rows)?;
-        return Ok(());
-    }
-    if rows.is_empty() {
-        println!("No conflicts pending.");
-    }
-    for r in rows {
-        let state = if r.resolved {
-            "resolved".green()
-        } else {
-            "unresolved".yellow()
+    let mut lines = Vec::new();
+    for r in &rows {
+        let state = match r.resolved {
+            true => "resolved".green(),
+            false => "unresolved".yellow(),
         };
-        println!(
-            "{} {} ({state}) staged: {}",
-            r.merge,
-            r.path.bold(),
-            r.staged_path
-        );
+        let path = r.path.bold();
+        lines.push(format!(
+            "{} {path} ({state}) staged: {}",
+            r.merge, r.staged_path
+        ));
     }
-    Ok(())
+    if lines.is_empty() {
+        lines.push("No conflicts pending.".into());
+    }
+    Reply::list(&rows, lines)
 }
 
-pub(super) fn cmd_resolve(engine: &Engine, args: &ResolveArgs) -> Result<()> {
+pub(super) fn cmd_resolve(engine: &Engine, args: &ResolveArgs) -> Result<Reply> {
     let ResolveArgs {
         name, path, take, ..
     } = args;
@@ -316,18 +302,15 @@ pub(super) fn cmd_resolve(engine: &Engine, args: &ResolveArgs) -> Result<()> {
         "edited" => format!("kept your edited '{path}'"),
         _ => format!("staged '{path}' now holds {take}'s version"),
     };
-    done(
-        args.json,
+    Ok(Reply::done(
         json!({"name": name, "path": path, "take": take}),
         text,
-    );
-    Ok(())
+    ))
 }
 
-pub(super) fn cmd_sync(engine: &Engine, args: &SyncArgs) -> Result<()> {
-    let json = args.json;
+pub(super) fn cmd_sync(engine: &Engine, args: &SyncArgs) -> Result<Reply> {
     if args.all {
-        return cmd_sync_all(engine, json);
+        return cmd_sync_all(engine);
     }
     let name = args
         .name
@@ -336,30 +319,21 @@ pub(super) fn cmd_sync(engine: &Engine, args: &SyncArgs) -> Result<()> {
     let ws = engine.find(name)?;
     engine.check_lead_or_owner(&ws)?;
     if args.clean_only {
-        return cmd_sync_clean(engine, name, json);
+        return cmd_sync_clean(engine, name);
     }
     let report = conflicts::sync(engine, name)?;
-    if json {
-        print_json(&report)?;
-    } else {
-        println!(
-            "{} synced {} file(s) from the project, {} conflict(s)",
-            match report.conflicts.is_empty() {
-                true => "✓".green(),
-                false => "!".yellow(),
-            },
-            report.updated.len(),
-            report.conflicts.len()
-        );
-        for path in &report.conflicts {
-            println!("  {} {}", "!".yellow(), path.bold());
-        }
+    let (clean, count) = (report.conflicts.is_empty(), report.conflicts.len());
+    let mut lines = vec![format!(
+        "{} synced {} file(s) from the project, {count} conflict(s)",
+        if clean { "✓".green() } else { "!".yellow() },
+        report.updated.len(),
+    )];
+    for path in &report.conflicts {
+        lines.push(format!("  {} {}", "!".yellow(), path.bold()));
     }
-    if report.conflicts.is_empty() {
-        return Ok(());
-    }
-    if json {
-        std::process::exit(1);
+    let reply = Reply::list(&report, lines)?;
+    if clean {
+        return Ok(reply);
     }
     let next = match ws.state {
         Some(_) => format!(
@@ -367,83 +341,65 @@ pub(super) fn cmd_sync(engine: &Engine, args: &SyncArgs) -> Result<()> {
         ),
         None => "resolve them, then merge".to_string(),
     };
-    anyhow::bail!(
-        "sync left {} conflicted file(s); {next}",
-        report.conflicts.len()
-    )
+    Ok(reply.failed(format!("sync left {count} conflicted file(s); {next}")))
 }
 
-fn cmd_sync_clean(engine: &Engine, name: &str, json: bool) -> Result<()> {
-    match conflicts::sync_clean(engine, name)? {
+fn cmd_sync_clean(engine: &Engine, name: &str) -> Result<Reply> {
+    Ok(match conflicts::sync_clean(engine, name)? {
         CleanSync::Updated(files) => {
-            if json {
-                println!("{}", json!({"synced": files, "needs_sync": []}));
-            } else {
-                println!("{} synced '{name}': {} file(s)", "✓".green(), files.len());
-                for file in &files {
-                    println!("  {file}");
-                }
+            let mut text = format!("synced '{name}': {} file(s)", files.len());
+            for file in &files {
+                text += &format!("\n  {file}");
             }
-            Ok(())
+            Reply::done(json!({"synced": files, "needs_sync": []}), text)
         }
         CleanSync::Conflicts(paths) => {
-            if json {
-                println!("{}", json!({"synced": [], "needs_sync": paths}));
-                std::process::exit(1);
-            }
-            anyhow::bail!(
-                "'{name}' conflicts with the project in {}; nothing changed",
-                paths.join(", ")
-            )
+            let listed = paths.join(", ");
+            Reply::new(json!({"synced": [], "needs_sync": paths}), "").failed(format!(
+                "'{name}' conflicts with the project in {listed}; nothing changed"
+            ))
         }
-    }
+    })
 }
 
 /// Clean-sync every idle active task; the ones that cannot sync cleanly are reported, not touched.
-fn cmd_sync_all(engine: &Engine, json: bool) -> Result<()> {
-    let mut synced: Vec<(String, Vec<String>)> = Vec::new();
-    let mut needs_sync: Vec<(String, Vec<String>)> = Vec::new();
-    let mut skipped: Vec<(String, String)> = Vec::new();
+fn cmd_sync_all(engine: &Engine) -> Result<Reply> {
+    // Each entry is its JSON and its line of text.
+    let (mut synced, mut needs_sync, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
     for ws in engine.list()? {
         if ws.status != WorkspaceStatus::Active || ws.review_of.is_some() {
             continue;
         }
-        // Stacked, frozen and busy tasks are refused by sync_clean, which reports them as skipped.
-        if let Err(e) = engine.check_lead(&ws) {
-            skipped.push((ws.name, e.to_string()));
-            continue;
-        }
-        match conflicts::sync_clean(engine, &ws.name) {
+        let name = &ws.name;
+        // Stacked, frozen and busy tasks are refused by sync_clean.
+        let result = engine
+            .check_lead(&ws)
+            .and_then(|()| conflicts::sync_clean(engine, name));
+        match result {
             Ok(CleanSync::Updated(files)) if files.is_empty() => {}
-            Ok(CleanSync::Updated(files)) => synced.push((ws.name, files)),
-            Ok(CleanSync::Conflicts(paths)) => needs_sync.push((ws.name, paths)),
-            Err(e) => skipped.push((ws.name, e.to_string())),
+            Ok(CleanSync::Updated(files)) => synced.push((
+                json!({"workspace": name, "files": files}),
+                format!("updated: {name} ({} files)", files.len()),
+            )),
+            Ok(CleanSync::Conflicts(paths)) => needs_sync.push((
+                json!({"workspace": name, "conflicts": paths}),
+                format!(
+                    "needs sync (conflicts, left as it was): {name}: {}",
+                    paths.join(", ")
+                ),
+            )),
+            Err(e) => skipped.push((
+                json!({"workspace": name, "reason": e.to_string()}),
+                format!("skipped: {name}: {e}"),
+            )),
         }
     }
-    if json {
-        println!(
-            "{}",
-            json!({
-                "synced": synced.iter().map(|(w, f)| json!({"workspace": w, "files": f})).collect::<Vec<_>>(),
-                "needs_sync": needs_sync.iter().map(|(w, c)| json!({"workspace": w, "conflicts": c})).collect::<Vec<_>>(),
-                "skipped": skipped.iter().map(|(w, r)| json!({"workspace": w, "reason": r})).collect::<Vec<_>>(),
-            })
-        );
-        return Ok(());
-    }
-    for (name, files) in &synced {
-        println!("updated: {name} ({} files)", files.len());
-    }
-    for (name, paths) in &needs_sync {
-        println!(
-            "needs sync (conflicts, left as it was): {name}: {}",
-            paths.join(", ")
-        );
-    }
-    for (name, reason) in &skipped {
-        println!("skipped: {name}: {reason}");
-    }
-    Ok(())
+    let [synced, needs_sync, skipped]: [(Vec<_>, Vec<_>); 3] =
+        [synced, needs_sync, skipped].map(|entries| entries.into_iter().unzip());
+    Ok(Reply::new(
+        json!({"synced": synced.0, "needs_sync": needs_sync.0, "skipped": skipped.0}),
+        [synced.1, needs_sync.1, skipped.1].concat().join("\n"),
+    ))
 }
 
 /// Name the command to repeat after a check stopped a merge or a revert.
@@ -454,44 +410,36 @@ fn again(e: anyhow::Error, what: &str) -> anyhow::Error {
     }
 }
 
-pub(super) fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<()> {
+pub(super) fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<Reply> {
     let (name, op) = (args.name.as_deref(), args.op.as_deref());
-    let target = match (name, op) {
-        (Some(name), _) => name.to_string(),
-        (None, Some(op)) => conflicts::op_workspace(engine, op)?,
-        (None, None) => anyhow::bail!("name a workspace, or give --op <id>"),
+    let what = name.or(op).context("name a workspace, or give --op <id>")?;
+    let target = match name {
+        Some(name) => name.to_string(),
+        None => conflicts::op_workspace(engine, what)?,
     };
     // A revert copy is internal and has no lead: only a listed workspace has one to check.
     if let Ok(ws) = latest_record(engine, &target) {
         engine.check_lead(&ws)?;
     }
     let check = check_of(&args.check, args.check_timeout);
-    let report = match (op, args.sync, name) {
-        (Some(op), _, _) => {
-            conflicts::revert_op(engine, op, check.as_ref()).map_err(|e| again(e, "revert"))?
-        }
-        (None, true, Some(name)) => conflicts::revert_sync(engine, name)?,
-        (None, false, Some(name)) => {
-            conflicts::revert(engine, name, check.as_ref()).map_err(|e| again(e, "revert"))?
-        }
-        (None, _, None) => anyhow::bail!("name a workspace, or give --op <id>"),
-    };
+    let report = match op {
+        Some(op) => conflicts::revert_op(engine, op, check.as_ref()),
+        None if args.sync => conflicts::revert_sync(engine, what),
+        None => conflicts::revert(engine, what, check.as_ref()),
+    }
+    .map_err(|e| again(e, "revert"))?;
     if let Some(copy) = report
         .conflict_workspace
         .as_deref()
         .filter(|_| !report.clean)
     {
         let files: Vec<&str> = report.conflicts.iter().map(|c| c.path.as_str()).collect();
-        if args.json {
-            print_json(&report)?;
-            std::process::exit(1);
-        }
-        anyhow::bail!(
+        return Ok(Reply::list(&report, Vec::new())?.failed(format!(
             "the revert conflicts with the project in {}; nothing was reverted. Resolve them with \
              `shadow conflicts {copy}` and `shadow resolve {copy} <path> --take ...`, then \
              `shadow merge {copy}` (or `shadow merge {copy} --abort`, which also drops the copy)",
             files.join(", ")
-        );
+        )));
     }
     if let Some(result) = report.check.as_ref().filter(|c| !c.passed) {
         anyhow::bail!(
@@ -504,18 +452,13 @@ pub(super) fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<()> {
         report.clean,
         "the revert conflicts with the project; nothing was reverted"
     );
-    if args.json {
-        print_json(&report)?;
-        return Ok(());
-    }
-    let what = name.or(op).unwrap_or_default();
-    println!(
+    let line = format!(
         "{} reverted '{what}': {} file(s) back, {} removed",
         "✓".green(),
         report.written.len(),
         report.deleted.len()
     );
-    Ok(())
+    Reply::list(&report, vec![line])
 }
 
 /// The newest record named `name`, a merged one included.

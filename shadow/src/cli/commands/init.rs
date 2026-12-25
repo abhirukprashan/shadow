@@ -36,43 +36,36 @@ fn write_agents_md(root: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn cmd_init(engine: &Engine, args: &InitArgs) -> Result<()> {
+pub(super) fn cmd_init(engine: &Engine, args: &InitArgs) -> Result<Reply> {
     if args.agents {
         write_agents_md(engine.root(), args.json)?;
     }
     let fs_name = engine.fs_name();
-    if args.json {
-        let reflinks = !crate::co_w::fs_utils::is_problematic_fs(fs_name);
-        println!(
-            "{}",
-            json!({"root": engine.root().display().to_string(), "metadata": engine.db_path().display().to_string(), "filesystem": fs_name, "reflinks": reflinks})
-        );
-        return Ok(());
-    }
-    println!("{} initialized shadow metadata", "✓".green());
-    println!("  root:       {}", engine.root().display());
-    println!("  metadata:   {}", engine.db_path().display());
-    println!("  filesystem: {fs_name}");
-
-    if crate::co_w::fs_utils::is_problematic_fs(fs_name) {
-        println!(
-            "  {} filesystem '{}' does not support native CoW reflinks; \
+    let reflinks = !crate::co_w::fs_utils::is_problematic_fs(fs_name);
+    let (root, metadata) = (engine.root().display(), engine.db_path().display());
+    let mut text = format!(
+        "initialized shadow metadata\n  root:       {root}\n  metadata:   {metadata}\n  filesystem: {fs_name}\n"
+    );
+    text += &match reflinks {
+        true => format!("  {} native reflink CoW available", "✓".green()),
+        false => format!(
+            "  {} filesystem '{fs_name}' does not support native CoW reflinks; \
              workspaces will be full copies",
-            "!".yellow(),
-            fs_name
-        );
-    } else {
-        println!("  {} native reflink CoW available", "✓".green());
-    }
+            "!".yellow()
+        ),
+    };
     if let Some(one_drive) = env::var_os("OneDrive")
         && let Ok(one_drive) = canonicalize(Path::new(&one_drive))
         && canonicalize(engine.root())?.starts_with(one_drive)
     {
-        println!(
-            "  {} this project is inside OneDrive, which may upload every workspace and \
+        text += &format!(
+            "\n  {} this project is inside OneDrive, which may upload every workspace and \
              lock files while doing so; a folder outside OneDrive works better",
             "!".yellow()
         );
     }
-    Ok(())
+    Ok(Reply::done(
+        json!({"root": root.to_string(), "metadata": metadata.to_string(), "filesystem": fs_name, "reflinks": reflinks}),
+        text,
+    ))
 }

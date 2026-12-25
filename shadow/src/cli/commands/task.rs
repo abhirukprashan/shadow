@@ -5,7 +5,7 @@
 
 use super::*;
 
-pub(super) fn cmd_new(engine: &Engine, args: NewArgs) -> Result<()> {
+pub(super) fn cmd_new(engine: &Engine, args: NewArgs) -> Result<Reply> {
     let brief = match args.brief_file {
         Some(path) => Some(
             std::fs::read_to_string(&path)
@@ -26,21 +26,14 @@ pub(super) fn cmd_new(engine: &Engine, args: NewArgs) -> Result<()> {
     warn_if_large(engine);
     let parent = args.parent.as_deref();
     let ws = engine.create_with(&args.name, parent, &details, |_| Ok(()))?;
-    if args.json {
-        println!(
-            "{}",
-            json!({"name": ws.name, "path": ws.path, "parent": parent, "owner": ws.owner, "description": ws.description})
-        );
-        return Ok(());
-    }
     let lineage = describe_lineage(&engine.list().unwrap_or_default(), &ws);
-    println!(
-        "{} created workspace '{}' ({lineage})",
-        "✓".green(),
-        ws.name
-    );
-    println!("  path: {}", ws.path);
-    Ok(())
+    Ok(Reply::done(
+        json!({"name": ws.name, "path": ws.path, "parent": parent, "owner": ws.owner, "description": ws.description}),
+        format!(
+            "created workspace '{}' ({lineage})\n  path: {}",
+            ws.name, ws.path
+        ),
+    ))
 }
 
 /// Warn on stderr when the project is large. Never asks: scripts and agents run this.
@@ -82,11 +75,11 @@ pub(super) fn humanize_bytes(bytes: u64) -> String {
     }
 }
 
-pub(super) fn cmd_promote(engine: &Engine, ws: &Workspace, args: &PromoteArgs) -> Result<()> {
+pub(super) fn cmd_promote(engine: &Engine, ws: &Workspace, args: &PromoteArgs) -> Result<Reply> {
     let ws = engine.promote(ws, &args.message)?;
+    let reply = step(&ws, &args.message);
     if args.json {
-        print_step(&ws, &args.message, true);
-        return Ok(());
+        return Ok(reply);
     }
     let changes = workspace_changes(Path::new(&ws.path))?;
     let files: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
@@ -94,76 +87,67 @@ pub(super) fn cmd_promote(engine: &Engine, ws: &Workspace, args: &PromoteArgs) -
         true => String::new(),
         false => format!(" ({})", files.join(", ")),
     };
-    println!(
-        "{} '{}' is in review: {} file(s){listed}; a reviewer takes it with `shadow claim --role reviewer`",
-        "✓".green(),
-        ws.name,
-        files.len()
-    );
-    Ok(())
+    Ok(Reply {
+        text: format!(
+            "{} '{}' is in review: {} file(s){listed}; a reviewer takes it with `shadow claim --role reviewer`",
+            "✓".green(),
+            ws.name,
+            files.len()
+        ),
+        ..reply
+    })
 }
 
-pub(super) fn cmd_approve(engine: &Engine, args: &ApproveArgs) -> Result<()> {
+pub(super) fn cmd_approve(engine: &Engine, args: &ApproveArgs) -> Result<Reply> {
     let ws = engine.approve(&engine.find(&args.name)?, &args.message)?;
-    print_step(&ws, &args.message, args.json);
-    Ok(())
+    Ok(step(&ws, &args.message))
 }
 
-pub(super) fn cmd_demote(engine: &Engine, args: &DemoteArgs) -> Result<()> {
+pub(super) fn cmd_demote(engine: &Engine, args: &DemoteArgs) -> Result<Reply> {
     let ws = engine.find(&args.name)?;
     if !same(ws.reviewer.as_deref(), engine.actor().unwrap_or_default()) {
         engine.check_lead(&ws)?;
     }
     let ws = engine.demote(&ws, &args.message)?;
-    print_step(&ws, &args.message, args.json);
-    Ok(())
+    Ok(step(&ws, &args.message))
 }
 
-pub(super) fn cmd_fail(engine: &Engine, ws: &Workspace, args: &FailArgs) -> Result<()> {
+pub(super) fn cmd_fail(engine: &Engine, ws: &Workspace, args: &FailArgs) -> Result<Reply> {
     let ws = engine.fail(ws, &args.message)?;
-    print_step(&ws, &args.message, args.json);
-    Ok(())
+    Ok(step(&ws, &args.message))
 }
 
-/// Say what a step on a task left it as.
-fn print_step(ws: &Workspace, text: &str, json: bool) {
-    if json {
-        println!(
-            "{}",
-            json!({"name": ws.name, "state": ws.state.map(TaskState::as_str), "message": text})
-        );
-        return;
-    }
+/// What a step on a task left it as.
+fn step(ws: &Workspace, text: &str) -> Reply {
     let state = match ws.state {
         Some(TaskState::Review) => "in review",
         s => s.map_or("", TaskState::as_str),
     };
-    println!("{} '{}' is {state}: {text}", "✓".green(), ws.name);
+    Reply::done(
+        json!({"name": ws.name, "state": ws.state, "message": text}),
+        format!("'{}' is {state}: {text}", ws.name),
+    )
 }
 
-pub(super) fn cmd_release(engine: &Engine, args: &ReleaseArgs) -> Result<()> {
+pub(super) fn cmd_release(engine: &Engine, args: &ReleaseArgs) -> Result<Reply> {
     let ws = engine.release(&engine.find(&args.name)?, &args.message)?;
-    done(
-        args.json,
-        json!({"name": ws.name, "state": ws.state.map(TaskState::as_str), "message": args.message}),
+    Ok(Reply::done(
+        json!({"name": ws.name, "state": ws.state, "message": args.message}),
         format!("released '{}': {}", ws.name, args.message),
-    );
-    Ok(())
+    ))
 }
 
-pub(super) fn cmd_reassign(engine: &Engine, args: &ReassignArgs) -> Result<()> {
+pub(super) fn cmd_reassign(engine: &Engine, args: &ReassignArgs) -> Result<Reply> {
     let ws = engine.find(&args.name)?;
     engine.check_lead(&ws)?;
     let ws = engine.reassign(&ws, &args.to, args.lead.as_deref())?;
-    done(
-        args.json,
+    Ok(Reply::done(
         json!({"name": ws.name, "owner": args.to}),
         format!("'{}' is now owned by '{}'", ws.name, args.to),
-    );
-    Ok(())
+    ))
 }
 
-pub(super) fn cmd_claim(engine: &Engine, args: &ClaimArgs) -> Result<()> {
+pub(super) fn cmd_claim(engine: &Engine, args: &ClaimArgs) -> Result<Reply> {
     let agent = engine
         .actor()
         .context("claim needs --agent <name> (or SHADOW_AGENT)")?;
@@ -192,54 +176,48 @@ pub(super) fn cmd_claim(engine: &Engine, args: &ClaimArgs) -> Result<()> {
     let path = copy.as_ref().map_or(ws.path.clone(), |c| c.path.clone());
     let review = copy.map(|c| c.name);
     // Catch up with the project; a claim still succeeds when the task cannot sync now.
-    let catch_up = if reviewer {
-        None
-    } else {
-        Some(conflicts::sync_clean(engine, &ws.name))
+    let (synced, needs_sync) = match reviewer {
+        true => Default::default(),
+        false => match conflicts::sync_clean(engine, &ws.name) {
+            Ok(CleanSync::Updated(files)) => (files, Vec::new()),
+            Ok(CleanSync::Conflicts(paths)) => (Vec::new(), paths),
+            Err(e) => (Vec::new(), vec![format!("{e:#}")]),
+        },
     };
-    let (synced, needs_sync) = match catch_up {
-        Some(Ok(CleanSync::Updated(files))) => (files, Vec::new()),
-        Some(Ok(CleanSync::Conflicts(paths))) => (Vec::new(), paths),
-        Some(Err(e)) => (Vec::new(), vec![format!("{e:#}")]),
-        None => (Vec::new(), Vec::new()),
-    };
-    if args.json {
-        println!(
-            "{}",
-            json!({"name": ws.name, "role": role, "path": path, "review": review, "brief": ws.brief, "synced": synced, "needs_sync": needs_sync})
-        );
-        return Ok(());
-    }
-    println!("{} claimed '{}' as {role}", "✓".green(), ws.name);
-    match &review {
-        Some(name) => println!("  review copy: {name} ({path})"),
-        None => println!("  path: {path}"),
-    }
+
+    let mut lines = vec![format!("claimed '{}' as {role}", ws.name)];
+    lines.push(match &review {
+        Some(name) => format!("  review copy: {name} ({path})"),
+        None => format!("  path: {path}"),
+    });
     if let Some(brief) = &ws.brief {
-        println!("  brief: {brief}");
+        lines.push(format!("  brief: {brief}"));
     }
     if review.is_none() {
-        println!(
+        lines.push(format!(
             "  note: git does not work in a workspace on purpose; use `shadow diff {}`. \
              Never edit or commit .shadow-baseline*, .shadow-artifacts or .shadow-lock: Shadow's own.",
             ws.name
-        );
+        ));
     }
     if !synced.is_empty() {
-        println!(
+        lines.push(format!(
             "  brought in {} change(s) from the project: {}",
             synced.len(),
             synced.join(", ")
-        );
+        ));
     }
     if !needs_sync.is_empty() {
-        println!(
+        lines.push(format!(
             "  conflicts with the project (run `shadow sync {}`): {}",
             ws.name,
             needs_sync.join(", ")
-        );
+        ));
     }
-    Ok(())
+    Ok(Reply::done(
+        json!({"name": ws.name, "role": role, "path": path, "review": review, "brief": ws.brief, "synced": synced, "needs_sync": needs_sync}),
+        lines.join("\n"),
+    ))
 }
 
 /// The role `agent` plays in `ws`, if it owns or reviews it.
@@ -253,83 +231,69 @@ fn role_of(ws: &Workspace, agent: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn cmd_task(engine: &Engine, args: &TaskArgs) -> Result<()> {
+/// The tasks that `agent` owns or reviews.
+fn tasks_of(engine: &Engine, agent: &str) -> Result<Reply> {
+    let (mut rows, mut lines) = (Vec::new(), Vec::new());
+    for ws in engine.list()? {
+        if ws.status != WorkspaceStatus::Active {
+            continue;
+        }
+        if let Some(role) = role_of(&ws, agent) {
+            rows.push(json!({"name": ws.name, "state": ws.state, "role": role}));
+            let state = ws.state.map_or("no task", TaskState::as_str);
+            lines.push(format!("{}: {role}, {state}", ws.name));
+        }
+    }
+    Reply::list(&rows, lines)
+}
+
+pub(super) fn cmd_task(engine: &Engine, args: &TaskArgs) -> Result<Reply> {
     let agent = engine.actor();
     let Some(name) = &args.name else {
         let agent = agent.context("name a task, or give --agent <name> to list its tasks")?;
-        let mine: Vec<(Workspace, &str)> = engine
-            .list()?
-            .into_iter()
-            .filter(|w| w.status == WorkspaceStatus::Active)
-            .filter_map(|w| role_of(&w, agent).map(|role| (w, role)))
-            .collect();
-        if args.json {
-            let rows: Vec<_> = mine
-                .iter()
-                .map(|(w, role)| json!({"name": w.name, "state": w.state.map(TaskState::as_str), "role": role}))
-                .collect();
-            print_json(&rows)?;
-        } else {
-            for (w, role) in &mine {
-                let state = w.state.map_or("no task", TaskState::as_str);
-                println!("{}: {role}, {state}", w.name);
-            }
-        }
-        return Ok(());
+        return tasks_of(engine, agent);
     };
     let ws = engine.find(name)?;
-    let role = agent.and_then(|a| role_of(&ws, a));
-    let state = ws.state.map(TaskState::as_str);
-    if args.json {
-        let row = json!({
-            "name": ws.name,
-            "state": state,
-            "owner": ws.owner,
-            "reviewer": ws.reviewer,
-            "approvals": ws.approvals,
-            "reviews": ws.reviews_needed(),
-            "brief": ws.brief,
-            "notes": ws.notes,
-            "role": role,
-            "leader": ws.leader,
-            "tags": ws.tags,
-        });
-        print_json(&row)?;
-        return Ok(());
-    }
-    println!("{} [{}]", ws.name.bold(), state.unwrap_or("no task"));
-    if let Some(owner) = &ws.owner {
-        println!("  owner: {owner}");
-    }
-    if let Some(reviewer) = &ws.reviewer {
-        println!("  reviewer: {reviewer}");
-    }
-    if let Some(lead) = &ws.leader {
-        println!("  lead: {lead}");
-    }
-    if !ws.tags.is_empty() {
-        println!("  tags: {}", ws.tags.join(", "));
-    }
-    if let Some(brief) = &ws.brief {
-        println!("  brief: {brief}");
+    let state = ws.state.map_or("no task", TaskState::as_str);
+    let tags = Some(ws.tags.join(", ")).filter(|tags| !tags.is_empty());
+    let mut lines = vec![format!("{} [{state}]", ws.name.bold())];
+    for (label, value) in [
+        ("owner", &ws.owner),
+        ("reviewer", &ws.reviewer),
+        ("lead", &ws.leader),
+        ("tags", &tags),
+        ("brief", &ws.brief),
+    ] {
+        lines.extend(value.as_ref().map(|value| format!("  {label}: {value}")));
     }
     for note in &ws.notes {
         let by = note.by.as_deref().unwrap_or("leader");
-        println!("  {by}: {} {}", note.action, note.text);
+        lines.push(format!("  {by}: {} {}", note.action, note.text));
     }
-    Ok(())
+    let row = json!({
+        "name": ws.name,
+        "state": ws.state,
+        "owner": ws.owner,
+        "reviewer": ws.reviewer,
+        "approvals": ws.approvals,
+        "reviews": ws.reviews_needed(),
+        "brief": ws.brief,
+        "notes": ws.notes,
+        "role": agent.and_then(|a| role_of(&ws, a)),
+        "leader": ws.leader,
+        "tags": ws.tags,
+    });
+    Reply::list(&row, lines)
 }
 
 /// Tag or untag a workspace. Its leader (or the chief) only.
-pub(super) fn cmd_tag(engine: &Engine, args: &TagArgs) -> Result<()> {
+pub(super) fn cmd_tag(engine: &Engine, args: &TagArgs) -> Result<Reply> {
     let ws = engine.find(&args.name)?;
     engine.check_lead(&ws)?;
     let add = tag_list(&args.add)?;
     let ws = engine.tag(&ws, &add, &args.remove)?;
-    done(
-        args.json,
+    Ok(Reply::done(
         json!({"name": ws.name, "tags": ws.tags}),
         format!("'{}' tags: {}", ws.name, ws.tags.join(", ")),
-    );
-    Ok(())
+    ))
 }

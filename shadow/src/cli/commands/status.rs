@@ -8,23 +8,19 @@ use super::*;
 /// How many merged workspaces `status` lists.
 const MERGED_SHOWN: usize = 5;
 
-/// The workspaces `status` lists: merged ones beyond the newest `MERGED_SHOWN` are left out.
-fn shown_workspaces(workspaces: &[Workspace]) -> Vec<&Workspace> {
-    let merged = |ws: &&Workspace| ws.status == WorkspaceStatus::Merged;
-    let hidden = workspaces
+/// The workspaces `status` lists: of the merged ones only the newest `MERGED_SHOWN`.
+fn shown_workspaces(oldest_first: &[Workspace]) -> Vec<&Workspace> {
+    let mut merged = 0;
+    let mut shown: Vec<_> = oldest_first
         .iter()
-        .filter(merged)
-        .count()
-        .saturating_sub(MERGED_SHOWN);
-    let mut to_hide = hidden;
-    workspaces
-        .iter()
+        .rev()
         .filter(|ws| {
-            let hide = merged(ws) && to_hide > 0;
-            to_hide -= hide as usize;
-            !hide
+            merged += (ws.status == WorkspaceStatus::Merged) as usize;
+            ws.status != WorkspaceStatus::Merged || merged <= MERGED_SHOWN
         })
-        .collect()
+        .collect();
+    shown.reverse();
+    shown
 }
 
 /// When the newest merge into the project happened.
@@ -55,24 +51,25 @@ pub(super) fn selected(ws: &Workspace, tags: &[String], leader: Option<&str>) ->
 fn status_row(
     workspaces: &[Workspace],
     ws: &Workspace,
-    last_merge: Option<DateTime<Utc>>,
+    changed: Option<usize>,
+    behind: bool,
     full: bool,
 ) -> serde_json::Value {
     let mut row = json!({
         "name": ws.name,
         "status": status_of(ws),
-        "changed_files": changed_files(ws),
+        "changed_files": changed,
         "path": ws.path,
         "parent": workspaces.iter().find(|w| Some(w.id) == ws.parent_id).map(|w| &w.name),
         "created_at": ws.created_at,
         "owner": ws.owner,
         "description": ws.description,
-        "state": ws.state.map(TaskState::as_str),
+        "state": ws.state,
         "summary": ws.summary,
         "state_at": ws.state_at,
         "approvals": ws.approvals,
         "reviews": ws.reviews_needed(),
-        "behind": behind(ws, last_merge),
+        "behind": behind,
         "leader": ws.leader,
         "tags": ws.tags,
     });
@@ -83,12 +80,12 @@ fn status_row(
     row
 }
 
-fn print_status_line(
+fn status_line(
     workspaces: &[Workspace],
     ws: &Workspace,
     changed: Option<usize>,
     behind: bool,
-) {
+) -> String {
     // A task is shown by its state; active or idle says nothing about its progress.
     let status = match ws.state {
         Some(state) if ws.status != WorkspaceStatus::Merged => state.as_str(),
@@ -114,7 +111,7 @@ fn print_status_line(
         .as_deref()
         .map(|o| format!(" [owner: {}]", shorten(o, 30)))
         .unwrap_or_default();
-    println!(
+    let line = format!(
         "{:<16} {:<12} {:<10} {:<10} {}",
         format!("{}{owner}", ws.name),
         status,
@@ -123,24 +120,38 @@ fn print_status_line(
         describe_lineage(workspaces, ws)
     );
     // On their own line, so that the columns above stay aligned.
-    let about: Vec<String> = ws
-        .description
-        .as_deref()
-        .map(|d| shorten(d, 60))
-        .into_iter()
-        .chain(
-            [state_note(ws), lead_note(ws)]
-                .into_iter()
-                .map(|s| s.trim().to_string()),
-        )
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !about.is_empty() {
-        println!("  {}", about.join(" "));
+    let about = about(ws);
+    match about.is_empty() {
+        true => line,
+        false => format!("{line}\n  {}", about.join(" ")),
     }
 }
 
-pub(super) fn cmd_status(engine: Engine, args: &StatusArgs) -> Result<()> {
+/// What a workspace is for, how far its task is, and who leads it.
+fn about(ws: &Workspace) -> Vec<String> {
+    let mut about = Vec::new();
+    about.extend(ws.description.as_ref().map(|d| shorten(d, 60)));
+    if let Some(state) = ws.state {
+        let mut note = state.as_str().to_string();
+        if matches!(state, TaskState::Review | TaskState::Approved) {
+            note += &format!(" approvals {}/{}", ws.approvals.len(), ws.reviews_needed());
+        }
+        if let Some(at) = ws.state_at {
+            note += &format!(" {}", humanize_age(at));
+        }
+        if let Some(summary) = &ws.summary {
+            note += &format!(": {}", shorten(summary, 60));
+        }
+        about.push(note);
+    }
+    about.extend(ws.leader.as_ref().map(|lead| format!("lead: {lead}")));
+    if !ws.tags.is_empty() {
+        about.push(format!("tags: {}", ws.tags.join(", ")));
+    }
+    about
+}
+
+pub(super) fn cmd_status(engine: Engine, args: &StatusArgs) -> Result<Reply> {
     let tags = &tag_list(&args.tags)?;
     let leader = args.leader.as_deref();
     let pruned = engine.reconcile()?;
@@ -157,79 +168,33 @@ pub(super) fn cmd_status(engine: Engine, args: &StatusArgs) -> Result<()> {
     // The rest only reads files, and an open database would lock out other commands.
     let _reading = engine.reading_lock()?;
     drop(engine);
-    if args.json {
-        let rows: Vec<_> = shown_workspaces(&workspaces)
-            .into_iter()
-            .filter(|w| selected(w, tags, leader))
-            .collect::<Vec<_>>()
-            .par_iter()
-            .map(|ws| status_row(&workspaces, ws, last_merge, args.full))
-            .collect();
-        print_json(&rows)?;
-        return Ok(());
-    }
-    if workspaces.is_empty() {
-        println!("No workspaces. Create one with `shadow new <name>`.");
-        return Ok(());
-    }
-
-    let all_shown = shown_workspaces(&workspaces);
-    let hidden = workspaces.len() - all_shown.len();
-    let shown: Vec<&Workspace> = all_shown
-        .into_iter()
-        .filter(|w| selected(w, tags, leader))
-        .collect();
+    let mut shown = shown_workspaces(&workspaces);
+    let hidden = workspaces.len() - shown.len();
+    shown.retain(|w| selected(w, tags, leader));
     // Counting reads every workspace, so do it in parallel.
     let counts: Vec<Option<usize>> = shown.par_iter().map(|ws| changed_files(ws)).collect();
 
-    println!(
+    let mut lines = vec![format!(
         "{:<16} {:<12} {:<10} {:<10} {}",
         "NAME".bold(),
         "STATUS".bold(),
         "AGE".bold(),
         "DELTA".bold(),
         "LINEAGE".bold()
-    );
-    for (ws, count) in shown.into_iter().zip(counts) {
-        print_status_line(&workspaces, ws, count, behind(ws, last_merge));
+    )];
+    let mut rows = Vec::new();
+    for (ws, changed) in shown.into_iter().zip(counts) {
+        let behind = behind(ws, last_merge);
+        rows.push(status_row(&workspaces, ws, changed, behind, args.full));
+        lines.push(status_line(&workspaces, ws, changed, behind));
     }
     if hidden > 0 {
-        println!("{hidden} older merged workspaces not shown");
+        lines.push(format!("{hidden} older merged workspaces not shown"));
     }
-    Ok(())
-}
-
-/// Names a workspace's task state after the name in `status`, e.g. ` done: summary`.
-fn state_note(ws: &Workspace) -> String {
-    let Some(state) = ws.state else {
-        return String::new();
-    };
-    let approvals = match state {
-        TaskState::Review | TaskState::Approved => {
-            format!(" approvals {}/{}", ws.approvals.len(), ws.reviews_needed())
-        }
-        _ => String::new(),
-    };
-    let age = ws
-        .state_at
-        .map_or(String::new(), |t| format!(" {}", humanize_age(t)));
-    let text = ws
-        .summary
-        .as_ref()
-        .map_or(String::new(), |s| format!(": {}", shorten(s, 60)));
-    format!(" {}{approvals}{age}{text}", state.as_str())
-}
-
-/// The leader and tags of a task, after its name in `status`.
-fn lead_note(ws: &Workspace) -> String {
-    let mut note = String::new();
-    if let Some(lead) = &ws.leader {
-        note += &format!(" lead: {lead}");
+    if workspaces.is_empty() {
+        lines = vec!["No workspaces. Create one with `shadow new <name>`.".into()];
     }
-    if !ws.tags.is_empty() {
-        note += &format!(" tags: {}", ws.tags.join(", "));
-    }
-    note
+    Reply::list(&rows, lines)
 }
 
 fn status_of(ws: &Workspace) -> &'static str {
@@ -255,31 +220,22 @@ pub(super) fn changed_files(ws: &Workspace) -> Option<usize> {
 
 /// Where a workspace comes from: `main -> parent -> name`.
 pub(super) fn describe_lineage(all: &[Workspace], ws: &Workspace) -> String {
-    let mut chain = vec![ws.name.clone()];
-    let mut cursor = ws.parent_id;
-    while let Some(pid) = cursor {
-        match all.iter().find(|w| w.id == pid) {
-            Some(parent) => {
-                chain.push(parent.name.clone());
-                cursor = parent.parent_id;
-            }
-            None => break,
-        }
+    let mut chain = vec![ws.name.as_str()];
+    let mut at = ws;
+    while let Some(parent) = all.iter().find(|w| Some(w.id) == at.parent_id) {
+        chain.push(&parent.name);
+        at = parent;
     }
-    chain.push("main".to_string());
+    chain.push("main");
     chain.reverse();
     chain.join(" -> ")
 }
 
-fn humanize_age(created: chrono::DateTime<chrono::Utc>) -> String {
-    let secs = (chrono::Utc::now() - created).num_seconds().max(0);
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else if secs < 86400 {
-        format!("{}h", secs / 3600)
-    } else {
-        format!("{}d", secs / 86400)
+fn humanize_age(created: DateTime<Utc>) -> String {
+    let secs = (Utc::now() - created).num_seconds().max(0);
+    let units = [(86400, "d"), (3600, "h"), (60, "m")];
+    match units.iter().find(|(size, _)| secs >= *size) {
+        Some((size, unit)) => format!("{}{unit}", secs / size),
+        None => format!("{secs}s"),
     }
 }

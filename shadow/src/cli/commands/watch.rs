@@ -6,7 +6,6 @@
 use super::*;
 
 /// What `events` keeps: one workspace, one agent's view, a leader's tasks, some tags.
-#[derive(Default)]
 struct EventFilter {
     workspace: Option<String>,
     agent: Option<String>,
@@ -14,30 +13,20 @@ struct EventFilter {
     tags: Vec<String>,
 }
 
-/// Whether `e` passes `f`. An agent sees the events of tasks it owns or reviews, and its own.
-fn event_wanted(e: &Event, tasks: &[Workspace], f: &EventFilter) -> bool {
-    if f.workspace.as_deref().is_some_and(|w| w != e.workspace) {
-        return false;
+impl EventFilter {
+    /// An agent sees the events of tasks it owns or reviews, and its own.
+    fn wants(&self, e: &Event, tasks: &[Workspace]) -> bool {
+        let of_agent = |agent: &String| {
+            let is = |name: &Option<String>| same(name.as_deref(), agent);
+            let now = |t: &Workspace| t.name == e.workspace && (is(&t.owner) || is(&t.reviewer));
+            is(&e.by) || is(&e.owner) || is(&e.reviewer) || tasks.iter().any(now)
+        };
+        let of_leader = |leader: &String| same(e.leader.as_deref(), leader);
+        self.workspace.as_ref().is_none_or(|w| *w == e.workspace)
+            && self.leader.as_ref().is_none_or(of_leader)
+            && self.tags.iter().all(|t| e.tags.contains(t))
+            && self.agent.as_ref().is_none_or(of_agent)
     }
-    if f.leader
-        .as_deref()
-        .is_some_and(|l| !same(e.leader.as_deref(), l))
-    {
-        return false;
-    }
-    if !f.tags.iter().all(|t| e.tags.contains(t)) {
-        return false;
-    }
-    let Some(agent) = f.agent.as_deref() else {
-        return true;
-    };
-    same(e.by.as_deref(), agent)
-        || same(e.owner.as_deref(), agent)
-        || same(e.reviewer.as_deref(), agent)
-        || tasks.iter().any(|t| {
-            t.name == e.workspace
-                && (same(t.owner.as_deref(), agent) || same(t.reviewer.as_deref(), agent))
-        })
 }
 
 fn print_event(e: &Event) {
@@ -81,7 +70,7 @@ pub(super) fn cmd_events(engine: Engine, args: &EventsArgs) -> Result<()> {
         let mut gap = None;
         let wanted: Vec<Event> = if std::mem::take(&mut first) {
             // Without --since: walk back from the newest event until 20 match.
-            let (newest, found) = db.newest_events(20, |e| event_wanted(e, &tasks, filter))?;
+            let (newest, found) = db.newest_events(20, |e| filter.wants(e, &tasks))?;
             seen = newest;
             found
         } else {
@@ -91,7 +80,7 @@ pub(super) fn cmd_events(engine: Engine, args: &EventsArgs) -> Result<()> {
             seen = events.last().map_or(seen, |e| e.seq);
             events
                 .into_iter()
-                .filter(|e| event_wanted(e, &tasks, filter))
+                .filter(|e| filter.wants(e, &tasks))
                 .collect()
         };
         drop(db);
@@ -202,37 +191,25 @@ pub(super) fn cmd_wait(engine: Engine, args: &WaitArgs) -> Result<()> {
             all = Engine::open(&root)?.list()?;
         }
         polls += 1;
-        let mut finished = Vec::new();
-        let mut pending = Vec::new();
+        let (mut finished, mut lines, mut pending) = (Vec::new(), Vec::new(), Vec::new());
         for (id, name) in &watched {
             let ws = all.iter().find(|w| w.id == *id);
             match end_state(ws, only) {
-                Some((state, summary)) => finished.push(json!({
-                    "name": name,
-                    "state": state,
-                    "summary": summary,
-                    "changed_files": ws.and_then(changed_files),
-                })),
+                Some((state, summary)) => {
+                    let about = summary.as_ref().map(|s| format!(" — {s}"));
+                    lines.push(format!("{name}: {state}{}", about.unwrap_or_default()));
+                    finished.push(json!({
+                        "name": name,
+                        "state": state,
+                        "summary": summary,
+                        "changed_files": ws.and_then(changed_files),
+                    }));
+                }
                 None => pending.push(name.clone()),
             }
         }
         if !finished.is_empty() {
-            if json {
-                print_json(&finished)?;
-            } else {
-                for f in &finished {
-                    let summary = f["summary"]
-                        .as_str()
-                        .map(|s| format!(" — {s}"))
-                        .unwrap_or_default();
-                    println!(
-                        "{}: {}{summary}",
-                        f["name"].as_str().unwrap_or_default(),
-                        f["state"].as_str().unwrap_or_default()
-                    );
-                }
-            }
-            return Ok(());
+            return Reply::list(&finished, lines)?.print(json);
         }
         if args.timeout.is_some_and(|t| start.elapsed() >= t) {
             let still = format!("still working: {}", pending.join(", "));
