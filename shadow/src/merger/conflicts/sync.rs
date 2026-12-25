@@ -175,14 +175,16 @@ fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
                 fingerprint,
             }
         } else {
-            merge_path(
-                Blob::read(&base_dir, &path)?,
-                Blob::read(&ws_dir, &path)?,
-                theirs.clone(),
-                "workspace",
-                "project",
-                fingerprint,
-            )
+            let versions = Versions {
+                base: Blob::read(&base_dir, &path)?,
+                ours: Blob::read(&ws_dir, &path)?,
+                theirs: theirs.clone(),
+            };
+            let labels = Labels {
+                ours: "workspace",
+                theirs: "project",
+            };
+            versions.merge(labels, fingerprint)
         };
         steps.push(Step {
             path,

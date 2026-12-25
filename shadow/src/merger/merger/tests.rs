@@ -50,6 +50,15 @@ fn strings(paths: &[&str]) -> Vec<String> {
     paths.iter().map(|p| p.to_string()).collect()
 }
 
+fn apply(dir: &Path, root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
+    let staged = Staged {
+        dir: dir.to_path_buf(),
+        writes: writes.to_vec(),
+        deletes: deletes.to_vec(),
+    };
+    staged.apply(root)
+}
+
 #[test]
 fn apply_swaps_files_and_directories() {
     let dir = tempfile::tempdir().unwrap();

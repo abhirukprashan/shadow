@@ -18,7 +18,7 @@ use crate::storage::db::Db;
 use crate::storage::models::{Details, Event, TaskState, Workspace, WorkspaceStatus};
 use crate::utils::fs::canonicalize;
 use crate::utils::process::{
-    alive, checkout_command, find_program, ignore_ctrl_c, run_command, shell_path,
+    Limits, alive, checkout_command, find_program, ignore_ctrl_c, run_command, shell_path,
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};

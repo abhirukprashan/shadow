@@ -105,20 +105,18 @@ pub(super) fn cmd_exec(engine: Engine, args: &ExecArgs) -> Result<()> {
     let _guard = Heartbeat::new(ws_path).start_refresher();
 
     ignore_ctrl_c();
-    let (status, stdout, stderr) = run_command(
-        &mut command,
-        args.timeout,
-        &cmd[0],
-        args.json.then_some(20_000),
-        args.exit_with,
-    )
-    .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
-    // A timeout is 124, as with timeout(1); a stopped process has no status.
-    let code = status.map_or(124, |s| s.code().unwrap_or(1));
+    let limits = Limits {
+        time: args.timeout,
+        keep: args.json.then_some(20_000),
+        watch: args.exit_with,
+    };
+    let done = run_command(&mut command, &cmd[0], &limits)
+        .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
+    let code = done.code();
     if args.json {
         println!(
             "{}",
-            json!({"exit_code": code, "stdout": stdout.text, "stderr": stderr.text, "timed_out": status.is_none(), "truncated": stdout.truncated || stderr.truncated})
+            json!({"exit_code": code, "stdout": done.out.text, "stderr": done.err.text, "timed_out": done.stopped(), "truncated": done.out.truncated || done.err.truncated})
         );
     }
     if code != 0 {

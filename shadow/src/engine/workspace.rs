@@ -12,7 +12,7 @@ use crate::co_w::cow;
 use crate::co_w::fs_utils::retry_busy;
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{self, FileEntry, Manifest};
-use crate::merger::merger;
+use crate::merger::merger::{self, Staged};
 use crate::storage::db::Db;
 use crate::storage::models::{
     Commit, Details, OperationLog, TaskState, Undo, Workspace, WorkspaceStatus,
@@ -768,21 +768,22 @@ impl Engine {
         let wanted: Manifest = serde_json::from_slice(&raw)?;
 
         let (before, current) = self.checkpoint(&ws, &format!("before restoring {short}"))?;
-        let (mut writes, mut deletes) = (Vec::new(), Vec::new());
+        let op = Uuid::new_v4();
+        let mut staged = Staged {
+            dir: self.undo_dir(op).join("restore"),
+            ..Staged::default()
+        };
         for change in snapshot::diff(&current, &wanted) {
             match change.kind {
-                snapshot::ChangeKind::Deleted => deletes.push(change.path),
-                _ => writes.push(change.path),
+                snapshot::ChangeKind::Deleted => staged.deletes.push(change.path),
+                _ => staged.writes.push(change.path),
             }
         }
-
         let ws_path = Path::new(&ws.path);
-        merger::check(ws_path, &writes, &deletes)?;
+        staged.check(ws_path)?;
         // Unfiltered: a path ignored since the checkpoint was not copied into it either.
         let base = snapshot::recorded_baseline(ws_path)?;
-        let op = Uuid::new_v4();
-        let staged = self.undo_dir(op).join("restore");
-        for rel in &writes {
+        for rel in &staged.writes {
             let in_baseline = base
                 .get(rel)
                 .is_some_and(|b| snapshot::same(b, &wanted[rel]));
@@ -790,10 +791,10 @@ impl Engine {
                 true => self.baseline_dir(&ws),
                 false => dir.join("files"),
             };
-            snapshot::copy_path(&source, &staged, rel)
+            snapshot::copy_path(&source, &staged.dir, rel)
                 .with_context(|| format!("restoring '{rel}'"))?;
         }
-        merger::apply(&staged, ws_path, &writes, &deletes)?;
+        staged.apply(ws_path)?;
         self.record(
             op,
             "restore",

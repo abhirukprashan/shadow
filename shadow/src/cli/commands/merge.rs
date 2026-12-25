@@ -129,7 +129,11 @@ fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<Reply> {
     let report = match (&args.workspaces[..], args.out.as_deref()) {
         ([name], None) => {
             let check = check_of(&args.check, args.check_timeout);
-            conflicts::promote_checked(engine, name, args.dry_run, check.as_ref(), &mergeable)
+            let mode = match args.dry_run {
+                true => conflicts::Mode::Preview,
+                false => conflicts::Mode::Apply(check.as_ref()),
+            };
+            conflicts::promote_checked(engine, name, mode, &mergeable)
                 .map_err(|e| again(e, "merge"))?
         }
         ([a, b], Some(out)) => {

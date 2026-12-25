@@ -104,6 +104,7 @@ fn in_place(
         Before::Root => "root",
     });
     let stage = dir.join("stage");
+    let _ = fs::remove_dir_all(&stage);
     let overlaps = merge_in_place(
         Path::new(&ws.path),
         &dir.join("merged"),
@@ -136,36 +137,35 @@ fn merge_in_place(
     rels: &[String],
     stage: &Path,
 ) -> Result<Vec<String>> {
-    let (mut overlaps, mut writes, mut deletes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut overlaps = Vec::new();
+    let mut staged = Staged {
+        dir: stage.to_path_buf(),
+        ..Staged::default()
+    };
     // Engine files (the sync conflict list) are never project content.
     for rel in rels.iter().filter(|r| !cow::is_reserved(Path::new(r))) {
-        let (b, o, t) = (
-            Blob::read(base, rel)?,
-            Blob::read(dir, rel)?,
-            Blob::read(theirs, rel)?,
-        );
-        match merge_path(b, o, t, "workspace", "before", Uuid::new_v4().to_string()) {
-            Decision::Write(content) => writes.push((rel.clone(), content)),
-            Decision::Delete => deletes.push(rel.clone()),
+        let versions = Versions {
+            base: Blob::read(base, rel)?,
+            ours: Blob::read(dir, rel)?,
+            theirs: Blob::read(theirs, rel)?,
+        };
+        let labels = Labels {
+            ours: "workspace",
+            theirs: "before",
+        };
+        match versions.merge(labels, String::new()) {
+            Decision::Write(content) => {
+                content.write(stage, rel)?;
+                staged.writes.push(rel.clone());
+            }
+            Decision::Delete => staged.deletes.push(rel.clone()),
             Decision::Conflict { .. } => overlaps.push(rel.clone()),
         }
     }
-    if !overlaps.is_empty() {
-        return Ok(overlaps);
+    if overlaps.is_empty() {
+        staged.apply(dir)?;
     }
-    let _ = fs::remove_dir_all(stage);
-    let mut write_paths = Vec::new();
-    for (path, content) in &writes {
-        match content {
-            Content::Bytes(blob) => blob.write(stage, path)?,
-            Content::File { source, .. } => {
-                cow::clone_entry(source, &stage.join(snapshot::rel_path(path)))?
-            }
-        }
-        write_paths.push(path.clone());
-    }
-    merger::apply(stage, dir, &write_paths, &deletes)?;
-    Ok(Vec::new())
+    Ok(overlaps)
 }
 
 /// The name of a revert copy: `revert-<task>`, then `-2`, `-3`… while taken.
@@ -214,7 +214,7 @@ fn revert_merge(
     })?;
     // The merge below can take long, and other commands remove copies that look dead.
     let _alive = Heartbeat::new(Path::new(&ws.path)).start_refresher();
-    let merged = merge_held(engine, &ws, false, check);
+    let merged = merge_held(engine, &ws, Mode::Apply(check));
     // Without its copy, a conflict would be listed forever and could not be resolved.
     let keep = matches!(&merged, Ok(report) if !report.conflicts.is_empty());
     if !keep && matches!(&merged, Ok(report) if !report.clean) {

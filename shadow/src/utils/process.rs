@@ -136,15 +136,53 @@ pub(crate) struct Captured {
     pub truncated: bool,
 }
 
-/// A private file for the output of a child. Not a pipe: a background process that the
-/// child leaves behind would keep us waiting.
-fn spool() -> io::Result<(fs::File, PathBuf)> {
-    let path = env::temp_dir().join(format!("shadow-out-{}", Uuid::new_v4().simple()));
-    let mut options = fs::OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    Ok((options.open(&path)?, path))
+/// A private file for the output of a child, deleted when dropped. Not a pipe: a background
+/// process that the child leaves behind would keep us waiting.
+struct Spool(PathBuf);
+
+impl Spool {
+    fn new() -> io::Result<(fs::File, Self)> {
+        let path = env::temp_dir().join(format!("shadow-out-{}", Uuid::new_v4().simple()));
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        Ok((options.open(&path)?, Self(path)))
+    }
+
+    /// The last `keep` characters, and whether earlier ones were cut.
+    fn tail(&self, keep: usize) -> Captured {
+        let (bytes, cut) = self.last_bytes(4 * keep as u64 + 4); // a character is at most four
+        // A cut can go through a character: skip the rest of it.
+        let rest = |b: &&u8| cut && **b & 0xC0 == 0x80;
+        let skip = bytes.iter().take_while(rest).count();
+        let text = String::from_utf8_lossy(&bytes[skip..]);
+        let extra = text.chars().count().saturating_sub(keep);
+        Captured {
+            text: text.chars().skip(extra).collect(),
+            truncated: cut || extra > 0,
+        }
+    }
+
+    /// Up to `max` bytes from the end, and whether there are more before them.
+    fn last_bytes(&self, max: u64) -> (Vec<u8>, bool) {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut bytes = Vec::new();
+        let Ok(mut file) = fs::File::open(&self.0) else {
+            return (bytes, false);
+        };
+        let len = file.metadata().map_or(0, |m| m.len());
+        let start = len.saturating_sub(max);
+        let _ = file.seek(SeekFrom::Start(start));
+        let _ = file.take(len - start).read_to_end(&mut bytes);
+        (bytes, start > 0)
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Keep our own handles from the child: Windows hands down every inheritable one, and
@@ -163,31 +201,6 @@ fn keep_own_handles() {
                 SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0);
             }
         }
-    }
-}
-
-/// The last `keep` characters of a spooled output, and whether earlier ones were cut.
-fn tail_of(path: &Path, keep: usize) -> Captured {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut bytes = Vec::new();
-    let mut start = 0;
-    if let Ok(mut file) = fs::File::open(path) {
-        let len = file.metadata().map_or(0, |m| m.len());
-        start = len.saturating_sub(4 * keep as u64 + 4); // a character is at most four bytes
-        let _ = file.seek(SeekFrom::Start(start));
-        let _ = file.take(len - start).read_to_end(&mut bytes);
-    }
-    let _ = fs::remove_file(path);
-    let skip = if start > 0 {
-        bytes.iter().take_while(|b| *b & 0xC0 == 0x80).count()
-    } else {
-        0
-    };
-    let text = String::from_utf8_lossy(&bytes[skip..]);
-    let count = text.chars().count();
-    Captured {
-        text: text.chars().skip(count.saturating_sub(keep)).collect(),
-        truncated: start > 0 || count > keep,
     }
 }
 
@@ -215,64 +228,72 @@ fn wait_for(
     Ok(None)
 }
 
-/// Run `command`. Past `limit` it is killed with its children, and has no status. With
-/// `keep`, the last characters it wrote are returned instead of shown.
+/// When to stop a command, and what to keep of its output.
+#[derive(Default)]
+pub(crate) struct Limits {
+    pub time: Option<Duration>,
+    /// Return the last characters it wrote, instead of showing them.
+    pub keep: Option<usize>,
+    /// Stop it when this process ends.
+    pub watch: Option<u32>,
+}
+
+/// A command that ended, or was stopped.
+pub(crate) struct Finished {
+    /// None if it was stopped.
+    status: Option<ExitStatus>,
+    pub out: Captured,
+    pub err: Captured,
+}
+
+impl Finished {
+    pub fn stopped(&self) -> bool {
+        self.status.is_none()
+    }
+
+    /// Its exit code; 124 if it was stopped, as with timeout(1).
+    pub fn code(&self) -> i32 {
+        self.status.map_or(124, |s| s.code().unwrap_or(1))
+    }
+}
+
+/// Run `command`, called `program` in messages. At a limit it is killed with its children.
 pub(crate) fn run_command(
     command: &mut Command,
-    limit: Option<Duration>,
     program: &str,
-    keep: Option<usize>,
-    watch: Option<u32>,
-) -> io::Result<(Option<ExitStatus>, Captured, Captured)> {
-    if limit.is_none() && keep.is_none() && watch.is_none() {
-        return Ok((
-            Some(command.status()?),
-            Captured::default(),
-            Captured::default(),
-        ));
-    }
+    limits: &Limits,
+) -> io::Result<Finished> {
     // Its own group lets the kill reach its children, but takes it out of reach of
     // Ctrl-C, so only when nobody is at the terminal.
     // shortcut: at a terminal only the command itself is stopped, not what it started.
-    let group = cfg!(unix) && (limit.is_some() || watch.is_some()) && !io::stdin().is_terminal();
+    let limited = limits.time.is_some() || limits.watch.is_some();
+    let group = cfg!(unix) && limited && !io::stdin().is_terminal();
     #[cfg(unix)]
     if group {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let spools = match keep {
-        Some(_) => {
-            let ((out, out_path), (err, err_path)) = (spool()?, spool()?);
-            command.stdin(Stdio::null()).stdout(out).stderr(err);
-            keep_own_handles();
-            Some((out_path, err_path))
-        }
-        None => None,
-    };
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(e) => {
-            // The program did not start, so nothing else will remove the spool files.
-            for path in spools.iter().flat_map(|(out, err)| [out, err]) {
-                let _ = fs::remove_file(path);
-            }
-            return Err(e);
-        }
-    };
-    let status = wait_for(&mut child, limit, watch)?;
+    let mut spools = None;
+    if let Some(keep) = limits.keep {
+        let ((out, out_spool), (err, err_spool)) = (Spool::new()?, Spool::new()?);
+        command.stdin(Stdio::null()).stdout(out).stderr(err);
+        keep_own_handles();
+        spools = Some((out_spool, err_spool, keep));
+    }
+    let mut child = command.spawn()?;
+    let status = wait_for(&mut child, limits.time, limits.watch)?;
     if status.is_none() {
         kill_tree(child.id(), group);
         child.wait()?;
-        if let Some(limit) = limit {
+        if let Some(limit) = limits.time {
             eprintln!(
                 "'{program}' did not finish within {}s and was stopped",
                 limit.as_secs()
             );
         }
     }
-    let (out, err) = match (spools, keep) {
-        (Some((o, e)), Some(keep)) => (tail_of(&o, keep), tail_of(&e, keep)),
-        _ => Default::default(),
-    };
-    Ok((status, out, err))
+    let (out, err) = spools
+        .map(|(out, err, keep)| (out.tail(keep), err.tail(keep)))
+        .unwrap_or_default();
+    Ok(Finished { status, out, err })
 }

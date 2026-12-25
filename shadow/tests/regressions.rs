@@ -10,6 +10,7 @@ use std::process::Command;
 
 use shadow::engine::workspace::Engine;
 use shadow::merger::conflicts;
+use shadow::merger::merger::Staged;
 use shadow::storage::models::Workspace;
 
 const BIN: &str = env!("CARGO_BIN_EXE_shadow");
@@ -30,6 +31,15 @@ fn shadow(root: &Path, args: &[&str]) -> Command {
 
 fn file(ws: &Workspace, rel: &str) -> PathBuf {
     Path::new(&ws.path).join(rel)
+}
+
+/// What is staged for the merge of `dev`.
+fn staged(engine: &Engine, writes: &[String]) -> Staged {
+    Staged {
+        dir: engine.staging_dir("dev"),
+        writes: writes.to_vec(),
+        ..Staged::default()
+    }
 }
 
 fn read(path: impl AsRef<Path>) -> String {
@@ -1011,14 +1021,7 @@ fn a_merge_that_fails_or_is_killed_half_way_can_be_undone() {
     let op = uuid::Uuid::new_v4();
     assert!(
         engine
-            .promote_staged(
-                op,
-                &ws,
-                &both,
-                &[],
-                &engine.staging_dir("dev"),
-                &Default::default()
-            )
+            .promote_staged(op, &ws, &staged(&engine, &both), &Default::default())
             .is_err()
     );
     assert_eq!(read(&a), "base\n");
@@ -1092,14 +1095,7 @@ fn a_file_saved_while_merging_is_not_overwritten() {
     let writes = ["f.txt".to_string()];
     let seen = [("f.txt".to_string(), seen)].into();
     let err = engine
-        .promote_staged(
-            uuid::Uuid::new_v4(),
-            &ws,
-            &writes,
-            &[],
-            &engine.staging_dir("dev"),
-            &seen,
-        )
+        .promote_staged(uuid::Uuid::new_v4(), &ws, &staged(&engine, &writes), &seen)
         .unwrap_err();
     assert!(
         err.to_string().contains("changed in the project"),

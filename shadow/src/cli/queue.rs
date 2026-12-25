@@ -341,13 +341,14 @@ fn merge_next(
     }
     let reviewed =
         |ws: &Workspace| matches!(ws.state, Some(TaskState::Review | TaskState::Approved));
-    let report = match conflicts::promote_checked(engine, name, false, check, &mergeable) {
-        // Only its worker can move or undo the files, so the tasks behind it go on.
-        Err(e) if e.is::<conflicts::LeftOut>() && reviewed(&engine.find(name)?) => {
-            return Ok(Outcome::SentBack(note_text(&format!("{e:#}"))));
-        }
-        result => result?,
-    };
+    let report =
+        match conflicts::promote_checked(engine, name, conflicts::Mode::Apply(check), &mergeable) {
+            // Only its worker can move or undo the files, so the tasks behind it go on.
+            Err(e) if e.is::<conflicts::LeftOut>() && reviewed(&engine.find(name)?) => {
+                return Ok(Outcome::SentBack(note_text(&format!("{e:#}"))));
+            }
+            result => result?,
+        };
     if let Some(result) = &report.check {
         checks.push(check_row(name, result));
         if !result.passed {

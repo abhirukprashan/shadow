@@ -335,23 +335,21 @@ impl Engine {
         &self,
         op: Uuid,
         ws: &Workspace,
-        writes: &[String],
-        deletes: &[String],
-        staging: &Path,
+        staged: &Staged,
         root_seen: &BTreeMap<String, Option<FileEntry>>,
     ) -> Result<Undo> {
         self.check_idle(ws)?;
-        merger::check_links(staging, &self.root, writes)?;
-        self.keep_for_revert(op, staging, writes, deletes)?;
-        merger::check_not_open(&self.root, &[writes, deletes].concat())?;
+        staged.check_links(&self.root)?;
+        self.keep_for_revert(op, staged)?;
+        staged.check_not_open(&self.root)?;
         // Something saved since the merge read the project would be lost.
-        merger::check_unchanged(&self.root, writes.iter().chain(deletes), root_seen)?;
-        let written = snapshot::entries(staging, writes)?;
+        staged.check_unchanged(&self.root, root_seen)?;
+        let written = snapshot::entries(&staged.dir, &staged.writes)?;
         // Stored before the first file changes, so that a killed merge can be undone.
         let undo = Undo::Promote {
             workspace: ws.clone(),
             written: written.clone(),
-            deleted: deletes.to_vec(),
+            deleted: staged.deletes.clone(),
             commits: self.commits_of(ws)?,
         };
         let marker = self.undo_dir(op).join(UNFINISHED);
@@ -366,10 +364,10 @@ impl Engine {
         })?;
 
         let applied = self
-            .replace_and_retire(op, ws, writes, deletes, staging)
+            .replace_and_retire(op, ws, staged)
             .and_then(|()| Ok(fs::remove_file(&marker)?));
         if let Err(err) = applied {
-            return match self.unpromote(op, ws, &written, deletes) {
+            return match self.unpromote(op, ws, &written, &staged.deletes) {
                 Ok(()) => {
                     self.db.remove_operation(&op.to_string())?;
                     let _ = fs::remove_file(&marker);
@@ -391,15 +389,9 @@ impl Engine {
     }
 
     /// Keep the merged files, for a later revert to merge against, and those they replace.
-    pub fn keep_for_revert(
-        &self,
-        op: Uuid,
-        staging: &Path,
-        writes: &[String],
-        deletes: &[String],
-    ) -> Result<()> {
+    pub fn keep_for_revert(&self, op: Uuid, staged: &Staged) -> Result<()> {
         let backup = self.undo_dir(op).join("root");
-        for rel in writes.iter().chain(deletes) {
+        for rel in staged.paths() {
             if merger::occupied(&self.root, rel) {
                 snapshot::copy_path(&self.root, &backup, rel)
                     .with_context(|| format!("backing up '{rel}'"))?;
@@ -407,10 +399,10 @@ impl Engine {
         }
         let merged = self.undo_dir(op).join("merged");
         fs::create_dir_all(&merged)?;
-        for rel in writes {
-            let staged = staging.join(snapshot::rel_path(rel));
-            if staged.symlink_metadata().is_ok() {
-                snapshot::copy_path(staging, &merged, rel)
+        for rel in &staged.writes {
+            let file = staged.dir.join(snapshot::rel_path(rel));
+            if file.symlink_metadata().is_ok() {
+                snapshot::copy_path(&staged.dir, &merged, rel)
                     .with_context(|| format!("saving the merged '{rel}'"))?;
             }
         }
@@ -418,21 +410,14 @@ impl Engine {
     }
 
     /// The part of a merge that changes the project: a failure here is rolled back.
-    fn replace_and_retire(
-        &self,
-        op: Uuid,
-        ws: &Workspace,
-        writes: &[String],
-        deletes: &[String],
-        staging: &Path,
-    ) -> Result<()> {
+    fn replace_and_retire(&self, op: Uuid, ws: &Workspace, staged: &Staged) -> Result<()> {
         // Windows does not move a folder a program works in: find out before the project
         // is touched.
         if cfg!(windows) {
             self.set_aside(op, ws)?;
             self.bring_back(op, ws)?;
         }
-        merger::apply(staging, &self.root, writes, deletes)?;
+        staged.apply(&self.root)?;
         self.set_aside(op, ws)?;
         // Read again: a check releases the database, so edits made meanwhile must survive.
         let mut merged = self.by_id(ws.id)?.unwrap_or_else(|| ws.clone());
@@ -466,18 +451,22 @@ impl Engine {
                 changed.push(rel.clone());
             }
         }
-        merger::check_not_open(&self.root, &changed)?;
-        let (restore, remove): (Vec<String>, Vec<String>) = changed
+        let (writes, deletes) = changed
             .into_iter()
             .partition(|rel| merger::occupied(&backup, rel));
+        let spare = Staged {
+            dir: self.undo_dir(op).join("restore"),
+            writes,
+            deletes,
+        };
+        spare.check_not_open(&self.root)?;
         // `apply` moves files, so work from a copy: the backup must survive an interruption.
-        let spare = self.undo_dir(op).join("restore");
-        let _ = fs::remove_dir_all(&spare);
-        for rel in &restore {
-            snapshot::copy_path(&backup, &spare, rel)
+        let _ = fs::remove_dir_all(&spare.dir);
+        for rel in &spare.writes {
+            snapshot::copy_path(&backup, &spare.dir, rel)
                 .with_context(|| format!("copying the backup of '{rel}'"))?;
         }
-        merger::apply(&spare, &self.root, &restore, &remove)?;
+        spare.apply(&self.root)?;
         if self.undo_dir(op).join("workspace").exists() {
             // A revert's merged copy is internal: undoing the revert discards it.
             if ws.internal {
