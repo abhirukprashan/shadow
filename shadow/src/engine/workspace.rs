@@ -471,51 +471,46 @@ impl Engine {
     }
 
     pub fn find(&self, name: &str) -> Result<Workspace> {
-        // A folder name, `<name>_<uuid>`, is accepted too if no workspace has that name.
         let all = self.list()?;
-        let active = |w: &&Workspace| w.status == WorkspaceStatus::Active;
-        let exact = all
-            .iter()
-            .filter(active)
-            .filter(|w| w.name == name)
-            .max_by_key(|w| w.created_at);
-        let (base, found) = match exact {
-            Some(ws) => (name, Some(ws)),
-            None => {
-                let (base, id) = match name.rsplit_once('_').map(|(b, t)| (b, Uuid::parse_str(t))) {
-                    Some((b, Ok(id))) if !b.is_empty() => (b, Some(id)),
-                    _ => (name, None),
-                };
-                validate_workspace_name(base)?;
-                let found = all
-                    .iter()
-                    .filter(active)
-                    .filter(|w| w.name == base)
-                    .filter(|w| id.is_none_or(|id| w.id == id))
-                    .max_by_key(|w| w.created_at);
-                (base, found)
-            }
+        let newest = |name: &str, id: Option<Uuid>| {
+            all.iter()
+                .filter(|w| w.status == WorkspaceStatus::Active && w.name == name)
+                .filter(|w| id.is_none_or(|id| w.id == id))
+                .max_by_key(|w| w.created_at)
         };
+        let (mut base, mut found) = (name, newest(name, None));
+        if found.is_none() {
+            // A folder name, `<name>_<uuid>`, is accepted too if no workspace has that name.
+            let parts = name.rsplit_once('_').filter(|(name, _)| !name.is_empty());
+            let folder = parts.and_then(|(name, id)| Some((name, Uuid::parse_str(id).ok()?)));
+            base = folder.map_or(name, |(name, _)| name);
+            validate_workspace_name(base)?;
+            found = newest(base, folder.map(|(_, id)| id));
+        }
         match found {
             Some(ws) if self.may_use(ws) => Ok(ws.clone()),
             Some(ws) => anyhow::bail!("'{}' is the review copy of another agent", ws.name),
-            None => {
-                let mut similar: Vec<&str> = all
-                    .iter()
-                    .filter(|w| w.status == WorkspaceStatus::Active && w.name != name)
-                    .filter(|w| w.review_of.is_none() || self.may_use(w))
-                    .map(|w| w.name.as_str())
-                    .filter(|n| n.contains(base) || base.contains(n) || n.get(..3) == base.get(..3))
-                    .collect();
-                similar.sort_unstable();
-                similar.dedup();
-                similar.truncate(3);
-                let hint = match similar.is_empty() {
-                    true => String::new(),
-                    false => format!(" (did you mean {}?)", similar.join(", ")),
-                };
-                anyhow::bail!("workspace '{base}' not found{hint}")
-            }
+            None => anyhow::bail!(
+                "workspace '{base}' not found{}",
+                self.did_you_mean(&all, name, base)
+            ),
+        }
+    }
+
+    fn did_you_mean(&self, all: &[Workspace], name: &str, base: &str) -> String {
+        let mut similar: Vec<&str> = all
+            .iter()
+            .filter(|w| w.status == WorkspaceStatus::Active && w.name != name)
+            .filter(|w| w.review_of.is_none() || self.may_use(w))
+            .map(|w| w.name.as_str())
+            .filter(|n| n.contains(base) || base.contains(n) || n.get(..3) == base.get(..3))
+            .collect();
+        similar.sort_unstable();
+        similar.dedup();
+        similar.truncate(3);
+        match similar.is_empty() {
+            true => String::new(),
+            false => format!(" (did you mean {}?)", similar.join(", ")),
         }
     }
 
