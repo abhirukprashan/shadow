@@ -88,28 +88,20 @@ fn stays_inside(root: &Path, rel: &Path, target: &Path, depth: u32) -> bool {
     let mut parts = target.components().peekable();
     while let Some(c) = parts.next() {
         match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !cur.pop() {
-                    return false;
-                }
-            }
-            Component::Normal(n) => {
-                cur.push(n);
-                let here = root.join(&cur);
-                if here.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                    if depth == 0 || parts.peek().is_some() || through {
-                        return false;
-                    }
-                    // A link to a link: that one must stay inside too.
-                    match fs::read_link(&here) {
-                        Ok(next) if stays_inside(root, &cur, &next, depth - 1) => {}
-                        _ => return false,
-                    }
-                }
-            }
+            Component::CurDir => continue,
+            Component::ParentDir if cur.pop() => continue,
+            Component::Normal(n) => cur.push(n),
             _ => return false,
         }
+        let here = root.join(&cur);
+        if !here.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+            continue;
+        }
+        if depth == 0 || parts.peek().is_some() || through {
+            return false;
+        }
+        // A link to a link: that one must stay inside too.
+        return fs::read_link(&here).is_ok_and(|next| stays_inside(root, &cur, &next, depth - 1));
     }
     true
 }

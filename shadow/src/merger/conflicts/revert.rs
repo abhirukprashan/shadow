@@ -10,30 +10,44 @@ pub fn revert(engine: &Engine, name: &str, check: Option<&Check>) -> Result<Merg
     crate::engine::workspace::validate_workspace_name(name)?;
     // The plans read the project, so they are made under the merge turn.
     let _turn = engine.merge_turn()?;
-    match engine.latest_merge_of(name) {
-        Ok((id, written, deleted)) => revert_merge(engine, id, name, &written, &deleted, check),
-        Err(err) => {
-            let id = engine.latest_integration_of(name).map_err(|_| err)?;
-            let paths = merged_paths(engine, id)?;
-            in_place(engine, id, name, &paths, Before::Root)
-        }
-    }
+    let merge = engine.latest_op(
+        |op| matches!(&op.undo, Some(Undo::Promote { workspace, .. }) if workspace.name == name),
+    )?;
+    let op = match merge {
+        Some(op) => op,
+        None => engine
+            .latest_op(|op| {
+                matches!(&op.undo, Some(Undo::Create { name: out, merged: Some(_) }) if out == name)
+            })?
+            .with_context(|| format!("'{name}' has no merge to revert"))?,
+    };
+    take_back(engine, op, name, check)
 }
 
 /// Take back the newest sync of `name` inside that workspace (`revert --sync`).
 pub fn revert_sync(engine: &Engine, name: &str) -> Result<MergeReport> {
     crate::engine::workspace::validate_workspace_name(name)?;
     let _turn = engine.merge_turn()?;
-    let (id, paths) = engine.latest_sync_of(&engine.find(name)?)?;
-    in_place(engine, id, name, &paths, Before::Workspace)
+    let ws = engine.find(name)?;
+    let op = engine
+        .latest_op(
+            |op| matches!(&op.undo, Some(Undo::Sync { workspace, .. }) if workspace.id == ws.id),
+        )?
+        .with_context(|| format!("'{}' has no sync to revert", ws.name))?;
+    take_back(engine, op, name, None)
 }
 
 /// The workspace an operation (by id or prefix) was about, for the lead check of `revert --op`.
 pub fn op_workspace(engine: &Engine, prefix: &str) -> Result<String> {
-    let op = engine.operation(prefix)?;
-    match op.undo {
-        Some(Undo::Promote { workspace, .. } | Undo::Sync { workspace, .. }) => Ok(workspace.name),
-        Some(Undo::Create { name, .. }) => Ok(name),
+    workspace_of(&engine.operation(prefix)?)
+}
+
+fn workspace_of(op: &OperationLog) -> Result<String> {
+    match &op.undo {
+        Some(Undo::Promote { workspace, .. } | Undo::Sync { workspace, .. }) => {
+            Ok(workspace.name.clone())
+        }
+        Some(Undo::Create { name, .. }) => Ok(name.clone()),
         _ => anyhow::bail!("operation {} ({}) wrote no files", op.id, op.operation),
     }
 }
@@ -42,76 +56,68 @@ pub fn op_workspace(engine: &Engine, prefix: &str) -> Result<String> {
 pub fn revert_op(engine: &Engine, prefix: &str, check: Option<&Check>) -> Result<MergeReport> {
     let _turn = engine.merge_turn()?;
     let op = engine.operation(prefix)?;
+    let name = workspace_of(&op)?;
+    take_back(engine, op, &name, check)
+}
+
+/// Take back `op`, which wrote to or merged the workspace `name`.
+fn take_back(
+    engine: &Engine,
+    op: OperationLog,
+    name: &str,
+    check: Option<&Check>,
+) -> Result<MergeReport> {
     match op.undo {
         Some(Undo::Promote {
-            workspace,
-            written,
-            deleted,
-            ..
-        }) => revert_merge(engine, op.id, &workspace.name, &written, &deleted, check),
-        Some(Undo::Sync {
-            workspace, paths, ..
+            written, deleted, ..
         }) => {
+            let touched: Vec<String> = written.into_keys().chain(deleted).collect();
+            revert_merge(engine, op.id, name, &touched, check)
+        }
+        Some(Undo::Create {
+            merged: Some(_), ..
+        }) => {
+            let merged = snapshot::compute(&engine.undo_dir(op.id).join("merged"))?;
+            in_place(engine, op.id, name, merged.into_keys().collect(), "root")
+        }
+        Some(Undo::Sync {
+            workspace,
+            paths,
+            baseline,
+            ..
+        }) => {
+            let ws = engine.find(name)?;
             anyhow::ensure!(
-                engine.find(&workspace.name)?.id == workspace.id,
+                ws.id == workspace.id,
                 "that sync was of an earlier workspace named '{}'",
                 workspace.name
             );
-            in_place(engine, op.id, &workspace.name, &paths, Before::Workspace)
-        }
-        Some(Undo::Create {
-            name,
-            merged: Some(_),
-        }) => {
-            let paths = merged_paths(engine, op.id)?;
-            in_place(engine, op.id, &name, &paths, Before::Root)
+            let report = in_place(engine, op.id, name, paths, "ws")?;
+            // The baseline goes back too, or the next merge would write the old files over the project.
+            engine.restore_baseline(op.id, &ws, &report.written, &baseline)?;
+            Ok(report)
         }
         _ => anyhow::bail!("operation {} ({}) wrote no files", op.id, op.operation),
     }
 }
 
-/// Where the files a merge or sync found before it are kept.
-#[derive(Clone, Copy)]
-enum Before {
-    /// The workspace before a sync (`ws/` in the undo data).
-    Workspace,
-    /// The project before a `merge --out` (`root/`).
-    Root,
-}
-
-/// The paths a merge or sync of `id` stored its merged files for.
-fn merged_paths(engine: &Engine, id: Uuid) -> Result<Vec<String>> {
-    Ok(snapshot::compute(&engine.undo_dir(id).join("merged"))?
-        .into_keys()
-        .collect())
-}
-
-/// Revert `paths` in workspace `name`: base is what the operation wrote, theirs what it
-/// found, ours the workspace now. Changes nothing if a path overlaps.
+/// Revert `paths` in workspace `name`: base is what operation `id` wrote, ours the workspace
+/// now, theirs what it found, in the folder `found` of its undo data. Changes nothing if a
+/// path overlaps.
 fn in_place(
     engine: &Engine,
     id: Uuid,
     name: &str,
-    paths: &[String],
-    before: Before,
+    paths: Vec<String>,
+    found: &str,
 ) -> Result<MergeReport> {
     let ws = engine.find(name)?;
     check_unfrozen(&ws)?;
     engine.check_idle(&ws)?;
-    let dir = engine.undo_dir(id);
-    let theirs = dir.join(match before {
-        Before::Workspace => "ws",
-        Before::Root => "root",
-    });
-    let stage = dir.join("stage");
+    let undo = engine.undo_dir(id);
+    let stage = undo.join("stage");
     let _ = fs::remove_dir_all(&stage);
-    let overlaps = merge_in_place(
-        Path::new(&ws.path),
-        &dir.join("merged"),
-        &theirs,
-        paths,
-        &stage,
-    );
+    let overlaps = merge_in_place(Path::new(&ws.path), &undo, found, &paths, &stage);
     let _ = fs::remove_dir_all(&stage);
     let overlaps = overlaps?;
     anyhow::ensure!(
@@ -119,12 +125,8 @@ fn in_place(
         "cannot revert in '{name}': {} changed since; nothing was changed",
         overlaps.join(", ")
     );
-    // The baseline goes back too, or the next merge would write the old files over the project.
-    if matches!(before, Before::Workspace) {
-        engine.restore_baseline(id, &ws, paths)?;
-    }
     Ok(MergeReport {
-        written: paths.to_vec(),
+        written: paths,
         ..MergeReport::new(MergeKind::Promotion)
     })
 }
@@ -132,11 +134,12 @@ fn in_place(
 /// Merge `rels` into `dir`. Returns the paths that overlap, and then writes nothing.
 fn merge_in_place(
     dir: &Path,
-    base: &Path,
-    theirs: &Path,
+    undo: &Path,
+    found: &str,
     rels: &[String],
     stage: &Path,
 ) -> Result<Vec<String>> {
+    let (base, theirs) = (undo.join("merged"), undo.join(found));
     let mut overlaps = Vec::new();
     let mut staged = Staged {
         dir: stage.to_path_buf(),
@@ -145,9 +148,9 @@ fn merge_in_place(
     // Engine files (the sync conflict list) are never project content.
     for rel in rels.iter().filter(|r| !cow::is_reserved(Path::new(r))) {
         let versions = Versions {
-            base: Blob::read(base, rel)?,
+            base: Blob::read(&base, rel)?,
             ours: Blob::read(dir, rel)?,
-            theirs: Blob::read(theirs, rel)?,
+            theirs: Blob::read(&theirs, rel)?,
         };
         let labels = Labels {
             ours: "workspace",
@@ -178,12 +181,10 @@ fn copy_name(engine: &Engine, task: &str) -> Result<String> {
         .map(|w| w.name)
         .collect();
     let base = format!("revert-{}", &task[..task.len().min(50)]);
-    if !taken.contains(&base) {
-        return Ok(base);
-    }
-    Ok((2..)
-        .map(|n| format!("{base}-{n}"))
-        .find(|c| !taken.contains(c))
+    let numbered = (2..).map(|n| format!("{base}-{n}"));
+    Ok(std::iter::once(base.clone())
+        .chain(numbered)
+        .find(|name| !taken.contains(name))
         .expect("an unused number"))
 }
 
@@ -192,8 +193,7 @@ fn revert_merge(
     engine: &Engine,
     id: Uuid,
     name: &str,
-    written: &Manifest,
-    deleted: &[String],
+    touched: &[String],
     check: Option<&Check>,
 ) -> Result<MergeReport> {
     let merged_dir = engine.undo_dir(id).join("merged");
@@ -202,7 +202,6 @@ fn revert_merge(
         "that merge kept no merged files; revert is not possible"
     );
     let backup = engine.undo_dir(id).join("root");
-    let touched: Vec<String> = written.keys().chain(deleted).cloned().collect();
     let copy = copy_name(engine, name)?;
     let details = crate::storage::models::Details {
         internal: true,
@@ -210,33 +209,35 @@ fn revert_merge(
         ..Details::default()
     };
     let ws = engine.create_unrecorded(&copy, None, &details, |path| {
-        three_way_inputs(path, &backup, &merged_dir, &touched)
+        three_way_inputs(path, &backup, &merged_dir, touched)
     })?;
     // The merge below can take long, and other commands remove copies that look dead.
     let _alive = Heartbeat::new(Path::new(&ws.path)).start_refresher();
-    let merged = merge_held(engine, &ws, Mode::Apply(check));
+    let merged = match merge_held(engine, &ws, Mode::Apply(check)) {
+        Ok(report) if !report.conflicts.is_empty() => {
+            // Listed from now on, so that `shadow conflicts`, `resolve` and `merge` can name it.
+            engine.db().put_workspace(&Workspace {
+                internal: false,
+                ..ws
+            })?;
+            return Ok(MergeReport {
+                conflict_workspace: Some(copy),
+                ..report
+            });
+        }
+        merged => merged,
+    };
     // Without its copy, a conflict would be listed forever and could not be resolved.
-    let keep = matches!(&merged, Ok(report) if !report.conflicts.is_empty());
-    if !keep && matches!(&merged, Ok(report) if !report.clean) {
+    if merged.as_ref().is_ok_and(|report| !report.clean) {
         abort(engine, &ws.name)?;
     }
     // Removed on every path, like a check copy; a merged copy was already set aside.
-    let removed = match (keep, Path::new(&ws.path).exists()) {
-        (false, true) => engine.discard(&ws),
-        _ => Ok(()),
+    let removed = match Path::new(&ws.path).exists() {
+        true => engine.discard(&ws),
+        false => Ok(()),
     };
-    let mut report = merged?;
+    let report = merged?;
     removed?;
-    if keep {
-        // Listed from now on, so that `shadow conflicts`, `resolve` and `merge` can name it.
-        let kept = Workspace {
-            internal: false,
-            ..ws.clone()
-        };
-        engine.db().put_workspace(&kept)?;
-        report.conflict_workspace = Some(copy);
-        return Ok(report);
-    }
     if report.clean
         && let Some(task) = engine.merged_record(name).ok().flatten()
     {

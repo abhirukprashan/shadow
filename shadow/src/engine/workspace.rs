@@ -166,11 +166,8 @@ impl Engine {
                 continue;
             }
             let id = dir.file_name().to_string_lossy().into_owned();
-            let ops = self.db.operations()?;
-            let Some(OperationLog {
-                undo: Some(undo), ..
-            }) = ops.into_iter().find(|op| op.id.to_string() == id)
-            else {
+            let op = self.latest_op(|op| op.id.to_string() == id)?;
+            let Some((op, undo)) = op.and_then(|op| Some((op.id, op.undo?))) else {
                 // Killed before anything was changed.
                 fs::remove_file(&marker)?;
                 continue;
@@ -184,7 +181,6 @@ impl Engine {
             else {
                 continue;
             };
-            let op = Uuid::parse_str(&id)?;
             let workspace = self.locate(workspace);
             if let Err(e) = self.unpromote(op, &workspace, &written, &deleted) {
                 eprintln!(
@@ -352,24 +348,19 @@ impl Engine {
         details: &Details,
         extra: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<Workspace> {
-        for (what, text) in [
-            ("owner", &details.owner),
-            ("description", &details.description),
-        ] {
-            text.as_deref().map_or(Ok(()), |t| check_line(what, t))?;
+        if let Some(owner) = &details.owner {
+            check_line("owner", owner)?;
+        }
+        if let Some(description) = &details.description {
+            check_line("description", description)?;
         }
         if details.brief.as_ref().is_some_and(|b| b.len() > MAX_BRIEF) {
             anyhow::bail!("the brief is larger than 64 KiB");
         }
         self.check_new_name(name)?;
 
-        let (base_dir, parent_id) = match parent {
-            Some(p) => {
-                let parent_ws = self.find(p)?;
-                (PathBuf::from(&parent_ws.path), Some(parent_ws.id))
-            }
-            None => (self.root.clone(), None),
-        };
+        let parent = parent.map(|name| self.find(name)).transpose()?;
+        let base_dir = parent.as_ref().map_or(&*self.root, |p| Path::new(&p.path));
 
         let id = Uuid::new_v4();
         let dir = Self::dir_name(name, id);
@@ -385,7 +376,7 @@ impl Engine {
         let alive = Heartbeat::new(&ws_path).start_refresher();
         self.db.release()?;
         if let Err(e) = self
-            .fill(name, &base_dir, &ws_path, details.bare)
+            .fill(name, base_dir, &ws_path, details.bare)
             .and_then(|()| extra(&ws_path))
             .and_then(|()| self.check_new_name(name))
         {
@@ -397,7 +388,7 @@ impl Engine {
         let ws = Workspace {
             id,
             name: name.to_string(),
-            parent_id,
+            parent_id: parent.map(|p| p.id),
             path: ws_path.to_string_lossy().to_string(),
             created_at: Utc::now(),
             status: WorkspaceStatus::Active,

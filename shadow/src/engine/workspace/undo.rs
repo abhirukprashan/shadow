@@ -35,68 +35,43 @@ impl Engine {
 
     /// Roll back the latest operation and return it.
     pub fn undo(&self) -> Result<OperationLog> {
-        let last = self
-            .db
-            .operations()?
-            .into_iter()
-            // An aborted merge changed nothing.
-            .rfind(|op| !op.operation.ends_with("-conflict"));
-        let Some((op, undo)) = last.and_then(|op| op.undo.clone().map(|undo| (op, undo))) else {
-            anyhow::bail!("nothing to undo");
-        };
-        // The workspace the operation was about, as it is now.
-        let now = match &undo {
-            Undo::Create { name, .. } => Some(self.find(name)?),
+        // An aborted merge changed nothing.
+        let last = self.latest_op(|op| !op.operation.ends_with("-conflict"))?;
+        let op = last.context("nothing to undo")?;
+        let undo = op.undo.as_ref().context("nothing to undo")?;
+        // The workspace it was about: as it is now, and as it was if it may be gone.
+        let (now, recorded) = match undo {
+            Undo::Create { name, .. } => (Some(self.find(name)?), None),
             Undo::Drop { workspace: w, .. }
             | Undo::Promote { workspace: w, .. }
-            | Undo::Sync { workspace: w, .. } => self.by_id(w.id)?,
-            Undo::Commit(c) | Undo::Restore(c) => self.by_id(c.workspace_id)?,
+            | Undo::Sync { workspace: w, .. } => (self.by_id(w.id)?, Some(w.clone())),
+            Undo::Commit(c) | Undo::Restore(c) => (self.by_id(c.workspace_id)?, None),
         };
         // Undo would change the files of a task that is in review.
         if let Some(ws) = now.as_ref().filter(|w| w.status == WorkspaceStatus::Active) {
             check_unfrozen(ws)?;
         }
-        let ws = now.or_else(|| match &undo {
-            Undo::Drop { workspace: w, .. }
-            | Undo::Promote { workspace: w, .. }
-            | Undo::Sync { workspace: w, .. } => Some(w.clone()),
-            _ => None,
-        });
+        let ws = now.or(recorded);
         if let Some(ws) = &ws {
             self.check_lead(ws)?;
         }
 
-        let details = format!("undid: {}", op.details.as_deref().unwrap_or_default());
-        let log = || {
-            if let Some(ws) = &ws {
-                self.log_event("undone", ws, None, &details);
-            }
-        };
         match undo {
-            // These two are ordinary operations, which makes the undo undoable too.
-            Undo::Create { name, merged } => {
-                self.undo_create(&name, merged)?;
-                log();
-                return Ok(op);
-            }
-            Undo::Restore(before) => {
-                self.restore(&before.id.to_string())?;
-                log();
-                return Ok(op);
-            }
+            Undo::Create { name, merged } => self.undo_create(name, merged.clone())?,
+            Undo::Restore(before) => drop(self.restore(&before.id.to_string())?),
             Undo::Drop {
                 workspace,
                 children,
                 commits,
-            } => self.undo_drop(op.id, workspace, &children, &commits)?,
+            } => self.undo_drop(op.id, workspace.clone(), children, commits)?,
             Undo::Sync {
                 workspace,
                 paths,
                 baseline,
                 after,
             } => {
-                self.check_same_since_sync(&workspace, &paths, &after)?;
-                self.unsync(op.id, &workspace, &paths, &baseline)?;
+                self.check_same_since_sync(workspace, paths, after)?;
+                self.unsync(op.id, workspace, paths, baseline)?;
             }
             Undo::Promote {
                 workspace,
@@ -104,8 +79,8 @@ impl Engine {
                 deleted,
                 commits,
             } => {
-                self.unpromote(op.id, &self.locate(workspace), &written, &deleted)?;
-                self.db.put_commits(&commits)?;
+                self.unpromote(op.id, &self.locate(workspace.clone()), written, deleted)?;
+                self.db.put_commits(commits)?;
                 // No longer a merge: `behind` and `revert` skip it.
                 self.db.put_operation(&OperationLog {
                     operation: "promotion-undone".into(),
@@ -114,14 +89,20 @@ impl Engine {
                 })?;
             }
             Undo::Commit(commit) => {
-                self.db.remove_commits(std::slice::from_ref(&commit))?;
+                self.db.remove_commits(std::slice::from_ref(commit))?;
                 if let Some(ws) = &ws {
                     let _ = fs::remove_dir_all(Self::checkpoint_dir(ws, commit.id));
                 }
             }
         }
-        log();
-        self.record(Uuid::new_v4(), "undo", details, None)?;
+        let details = format!("undid: {}", op.details.as_deref().unwrap_or_default());
+        if let Some(ws) = &ws {
+            self.log_event("undone", ws, None, &details);
+        }
+        // These two were undone by an ordinary operation, which makes the undo undoable too.
+        if !matches!(undo, Undo::Create { .. } | Undo::Restore(_)) {
+            self.record(Uuid::new_v4(), "undo", details, None)?;
+        }
         Ok(op)
     }
 
@@ -198,46 +179,12 @@ impl Engine {
         }
     }
 
-    /// What `pick` makes of the newest operation it accepts.
-    fn latest_op<T>(&self, pick: impl Fn(OperationLog) -> Option<T>) -> Result<Option<T>> {
-        Ok(self.db.operations()?.into_iter().rev().find_map(pick))
-    }
-
-    /// The newest sync of `ws`: its operation id and the synced paths.
-    pub fn latest_sync_of(&self, ws: &Workspace) -> Result<(Uuid, Vec<String>)> {
-        self.latest_op(|op| match op.undo {
-            Some(Undo::Sync {
-                workspace, paths, ..
-            }) if workspace.id == ws.id => Some((op.id, paths)),
-            _ => None,
-        })?
-        .ok_or_else(|| anyhow::anyhow!("'{}' has no sync to revert", ws.name))
-    }
-
-    /// The newest merge of several workspaces into `name` (`merge --out`), as an operation id.
-    pub fn latest_integration_of(&self, name: &str) -> Result<Uuid> {
-        self.latest_op(|op| match op.undo {
-            Some(Undo::Create {
-                name: out,
-                merged: Some(_),
-            }) if out == name => Some(op.id),
-            _ => None,
-        })?
-        .ok_or_else(|| anyhow::anyhow!("'{name}' has no merge to revert"))
-    }
-
-    /// The operation id, written files and deleted files of the latest merge of `name`.
-    pub fn latest_merge_of(&self, name: &str) -> Result<(Uuid, Manifest, Vec<String>)> {
-        self.latest_op(|op| match op.undo {
-            Some(Undo::Promote {
-                workspace,
-                written,
-                deleted,
-                ..
-            }) if workspace.name == name => Some((op.id, written, deleted)),
-            _ => None,
-        })?
-        .ok_or_else(|| anyhow::anyhow!("'{name}' has no merge to revert"))
+    /// The newest operation that `wanted` accepts.
+    pub fn latest_op(
+        &self,
+        wanted: impl Fn(&OperationLog) -> bool,
+    ) -> Result<Option<OperationLog>> {
+        Ok(self.db.operations()?.into_iter().rfind(wanted))
     }
 
     /// Where operation `op` keeps the files needed to undo it.
@@ -353,7 +300,6 @@ impl Engine {
             commits: self.commits_of(ws)?,
         };
         let marker = self.undo_dir(op).join(UNFINISHED);
-        fs::create_dir_all(self.undo_dir(op))?;
         fs::write(&marker, "")?;
         self.db.put_operation(&OperationLog {
             id: op,
@@ -367,17 +313,15 @@ impl Engine {
             .replace_and_retire(op, ws, staged)
             .and_then(|()| Ok(fs::remove_file(&marker)?));
         if let Err(err) = applied {
-            return match self.unpromote(op, ws, &written, &staged.deletes) {
-                Ok(()) => {
-                    self.db.remove_operation(&op.to_string())?;
-                    let _ = fs::remove_file(&marker);
-                    Err(err)
-                }
-                Err(e) => Err(err.context(format!(
+            if let Err(e) = self.unpromote(op, ws, &written, &staged.deletes) {
+                return Err(err.context(format!(
                     "the project is partly merged; the next shadow command tries again to \
                      roll it back ({e:#})"
-                ))),
-            };
+                )));
+            }
+            self.db.remove_operation(&op.to_string())?;
+            let _ = fs::remove_file(&marker);
+            return Err(err);
         }
         self.log_event(
             "merged",
@@ -434,31 +378,28 @@ impl Engine {
         written: &Manifest,
         deleted: &[String],
     ) -> Result<()> {
-        let backup = self.undo_dir(op).join("root");
+        let dir = self.undo_dir(op);
+        let backup = dir.join("root");
+        let mut spare = Staged {
+            dir: dir.join("restore"),
+            ..Staged::default()
+        };
         for rel in written.keys().chain(deleted) {
             let now = merger::current(&self.root, rel)?;
-            if now.as_ref() != written.get(rel) && now != merger::current(&backup, rel)? {
-                anyhow::bail!(
-                    "cannot undo the merge: '{rel}' has been changed since; `shadow revert {}` takes the merge back without undoing later work",
-                    ws.name
-                );
+            // A rollback must not stop at a file the merge never got to.
+            if now == merger::current(&backup, rel)? {
+                continue;
+            }
+            anyhow::ensure!(
+                now.as_ref() == written.get(rel),
+                "cannot undo the merge: '{rel}' has been changed since; `shadow revert {}` takes the merge back without undoing later work",
+                ws.name
+            );
+            match merger::occupied(&backup, rel) {
+                true => spare.writes.push(rel.clone()),
+                false => spare.deletes.push(rel.clone()),
             }
         }
-        // Only what differs from the backup: a rollback must not stop at a file it never changed.
-        let mut changed = Vec::new();
-        for rel in written.keys().chain(deleted) {
-            if merger::current(&self.root, rel)? != merger::current(&backup, rel)? {
-                changed.push(rel.clone());
-            }
-        }
-        let (writes, deletes) = changed
-            .into_iter()
-            .partition(|rel| merger::occupied(&backup, rel));
-        let spare = Staged {
-            dir: self.undo_dir(op).join("restore"),
-            writes,
-            deletes,
-        };
         spare.check_not_open(&self.root)?;
         // `apply` moves files, so work from a copy: the backup must survive an interruption.
         let _ = fs::remove_dir_all(&spare.dir);
@@ -467,13 +408,12 @@ impl Engine {
                 .with_context(|| format!("copying the backup of '{rel}'"))?;
         }
         spare.apply(&self.root)?;
-        if self.undo_dir(op).join("workspace").exists() {
+        let aside = dir.join("workspace");
+        if ws.internal {
             // A revert's merged copy is internal: undoing the revert discards it.
-            if ws.internal {
-                let _ = fs::remove_dir_all(self.undo_dir(op).join("workspace"));
-            } else {
-                self.bring_back(op, ws)?;
-            }
+            let _ = fs::remove_dir_all(aside);
+        } else if aside.exists() {
+            self.bring_back(op, ws)?;
         }
         self.db.put_workspace(ws)
     }
@@ -511,11 +451,14 @@ impl Engine {
         self.db.put_workspace(&current)
     }
 
-    /// Put back the baseline entries of `paths` that sync `op` of `ws` moved (`revert --sync`).
-    pub fn restore_baseline(&self, op: Uuid, ws: &Workspace, paths: &[String]) -> Result<()> {
-        let Some(Undo::Sync { baseline, .. }) = self.operation(&op.to_string())?.undo else {
-            anyhow::bail!("operation {op} is not a sync");
-        };
+    /// Put back the entries of `paths` in the `baseline` from before sync `op` (`revert --sync`).
+    pub fn restore_baseline(
+        &self,
+        op: Uuid,
+        ws: &Workspace,
+        paths: &[String],
+        baseline: &Manifest,
+    ) -> Result<()> {
         let ws_dir = PathBuf::from(&self.locate(ws.clone()).path);
         let mut current = snapshot::recorded_baseline(&ws_dir)?;
         for rel in paths {

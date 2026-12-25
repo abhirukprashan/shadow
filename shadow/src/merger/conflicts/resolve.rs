@@ -172,7 +172,8 @@ pub fn pending(engine: &Engine, key: Option<&str>) -> Result<Vec<PendingConflict
 /// `edited` keeps the file as resolved by hand.
 pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<()> {
     check_key(key)?;
-    if read_manifest(engine, key)?.is_none()
+    let manifest = read_manifest(engine, key)?;
+    if manifest.is_none()
         && let Ok(ws) = engine.find(key)
         && sync_listing(&ws)?.iter().any(|p| p == path)
     {
@@ -184,42 +185,43 @@ pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<(
         }
     }
     merger::sanitize_rel(path)?;
-    let manifest = read_manifest(engine, key)?
-        .with_context(|| format!("no conflicts are pending for '{key}'"))?;
-    anyhow::ensure!(
-        manifest.conflicts.iter().any(|c| c.path == path),
-        "'{path}' is not a conflict of the merge of '{key}'"
-    );
-    // A merge conflict is edited in staging, not in the workspace.
-    if side == "edited" {
-        let staged = engine.staging_dir(key).join(snapshot::rel_path(path));
-        check_edited(&staged, path)?;
-        // An untouched file is not saved, so the next merge would conflict again.
-        let now = Blob::read(&engine.staging_dir(key), path)?.map(|b| sha256(&b.bytes));
-        anyhow::ensure!(
-            !manifest
-                .conflicts
-                .iter()
-                .any(|c| c.path == path && c.staged_hash == now),
-            "'{path}' was not edited; change {} or take a side by name",
-            staged.display()
-        );
-        return Ok(());
-    }
-    anyhow::ensure!(
-        side != "project" || manifest.kind != MergeKind::Integration.as_str(),
-        "combining workspaces has no project side; take '{}'",
-        manifest.sources.join("' or '")
-    );
-    let dir = if side == "project" {
-        engine.root().to_path_buf()
-    } else {
-        anyhow::ensure!(
-            manifest.sources.iter().any(|s| s == side),
-            "'{side}' is not a source of the merge of '{key}' (sources: {})",
-            manifest.sources.join(", ")
-        );
-        PathBuf::from(engine.find(side)?.path)
+    let manifest = manifest.with_context(|| format!("no conflicts are pending for '{key}'"))?;
+    let conflict = manifest
+        .conflicts
+        .iter()
+        .find(|c| c.path == path)
+        .with_context(|| format!("'{path}' is not a conflict of the merge of '{key}'"))?;
+    let staging = engine.staging_dir(key);
+    let dir = match side {
+        // A merge conflict is edited in staging, not in the workspace.
+        "edited" => {
+            let staged = staging.join(snapshot::rel_path(path));
+            check_edited(&staged, path)?;
+            // An untouched file is not saved, so the next merge would conflict again.
+            let now = Blob::read(&staging, path)?.map(|b| sha256(&b.bytes));
+            anyhow::ensure!(
+                conflict.staged_hash != now,
+                "'{path}' was not edited; change {} or take a side by name",
+                staged.display()
+            );
+            return Ok(());
+        }
+        "project" => {
+            anyhow::ensure!(
+                manifest.kind != MergeKind::Integration.as_str(),
+                "combining workspaces has no project side; take '{}'",
+                manifest.sources.join("' or '")
+            );
+            engine.root().to_path_buf()
+        }
+        _ => {
+            anyhow::ensure!(
+                manifest.sources.iter().any(|s| s == side),
+                "'{side}' is not a source of the merge of '{key}' (sources: {})",
+                manifest.sources.join(", ")
+            );
+            PathBuf::from(engine.find(side)?.path)
+        }
     };
     let blob = Blob::read(&dir, path)?.with_context(|| {
         format!(
@@ -227,12 +229,10 @@ pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<(
         )
     })?;
     // Saved here too: the next merge cannot tell a side that equals the staged file from no edit.
-    for c in manifest.conflicts.iter().filter(|c| c.path == path) {
-        if is_fingerprint(&c.fingerprint) {
-            blob.write(&engine.resolutions_dir().join(&c.fingerprint), path)?;
-        }
+    if is_fingerprint(&conflict.fingerprint) {
+        blob.write(&engine.resolutions_dir().join(&conflict.fingerprint), path)?;
     }
-    blob.write(&engine.staging_dir(key), path)
+    blob.write(&staging, path)
 }
 
 /// Forget a merge: its conflicts, staging and saved resolutions. False if none were pending.
@@ -277,32 +277,26 @@ pub(super) fn save_staged_edits(engine: &Engine, key: &str) -> Result<()> {
 pub(super) fn apply_saved_edit(
     engine: &Engine,
     path: &str,
-    decision: Decision,
+    mut decision: Decision,
     ours_label: &str,
     theirs_label: &str,
     used: &mut Used,
 ) -> Result<Decision> {
     let Decision::Conflict {
-        hunks,
         staged,
         fingerprint,
-    } = decision
+        ..
+    } = &mut decision
     else {
         return Ok(decision);
     };
-    let saved = Blob::read(&engine.resolutions_dir().join(&fingerprint), path)?;
-    let staged = match saved {
-        Some(saved) if !has_conflict_markers(&saved.bytes, ours_label, theirs_label) => {
-            used.resolutions.push(fingerprint);
-            return Ok(Decision::Write(Content::Bytes(saved)));
-        }
-        // Edited, but not finished.
-        Some(saved) => Some(saved),
-        None => staged,
+    let Some(saved) = Blob::read(&engine.resolutions_dir().join(&*fingerprint), path)? else {
+        return Ok(decision);
     };
-    Ok(Decision::Conflict {
-        hunks,
-        staged,
-        fingerprint,
-    })
+    if has_conflict_markers(&saved.bytes, ours_label, theirs_label) {
+        *staged = Some(saved);
+        return Ok(decision);
+    }
+    used.resolutions.push(fingerprint.clone());
+    Ok(Decision::Write(Content::Bytes(saved)))
 }
