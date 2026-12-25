@@ -36,17 +36,16 @@ fn profile_dir(args: &[String]) -> &str {
 
 /// The `Cargo.toml` that `args` name, `Cargo.toml` by default.
 fn manifest_arg(args: &[String]) -> &str {
-    args.iter()
-        .enumerate()
-        .find_map(|(i, a)| {
-            a.strip_prefix("--manifest-path=").or_else(|| {
-                (a == "--manifest-path")
-                    .then_some(i + 1)
-                    .and_then(|j| args.get(j))
-                    .map(String::as_str)
-            })
-        })
-        .unwrap_or("Cargo.toml")
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if let Some(path) = arg.strip_prefix("--manifest-path=") {
+            return path;
+        }
+        if arg == "--manifest-path" {
+            return args.next().map_or("Cargo.toml", String::as_str);
+        }
+    }
+    "Cargo.toml"
 }
 
 /// Whether `args` build for another target, whose output is not in `target/<profile>`.
@@ -108,10 +107,8 @@ pub fn reuse_dependencies(root: &Path, ws: &Path, target: &Path, args: &[String]
         .parent()
         .unwrap_or(Path::new(""));
     let profile = profile_dir(args);
-    let (from, to) = (
-        root.join(package).join("target").join(profile),
-        target.join(profile),
-    );
+    let from = root.join(package).join("target").join(profile);
+    let to = target.join(profile);
     if targets_other(args) || package.is_absolute() || to.exists() || !from.is_dir() {
         return Ok(false);
     }
@@ -124,14 +121,12 @@ pub fn reuse_dependencies(root: &Path, ws: &Path, target: &Path, args: &[String]
     }
 
     // Cargo holds one of these while it builds, when files may be incomplete.
-    let mut locks = Vec::new();
-    for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
-        if let Ok(file) = fs::File::open(from.join(name)) {
-            if file.try_lock_shared().is_err() {
-                return Ok(false);
-            }
-            locks.push(file);
-        }
+    let locks: Vec<fs::File> = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
+        .iter()
+        .filter_map(|name| fs::File::open(from.join(name)).ok())
+        .collect();
+    if locks.iter().any(|lock| lock.try_lock_shared().is_err()) {
+        return Ok(false);
     }
 
     let (mut files, mut total) = (Vec::new(), 0);
@@ -155,14 +150,14 @@ pub fn reuse_dependencies(root: &Path, ws: &Path, target: &Path, args: &[String]
     // Renamed once complete, so an interrupted copy is never built upon.
     let partial = target.join(".shadow-partial");
     let _ = fs::remove_dir_all(&partial);
-    let copied = files
+    files
         .par_iter()
         .try_for_each(|rel: &PathBuf| copy(&from.join(rel), &partial.join(rel)))
-        .and_then(|()| Ok(fs::rename(&partial, &to)?));
-    if copied.is_err() {
-        let _ = fs::remove_dir_all(&partial);
-    }
-    copied.map(|()| true)
+        .and_then(|()| Ok(fs::rename(&partial, &to)?))
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(&partial);
+        })?;
+    Ok(true)
 }
 
 /// Copy a file with its modification time, by which Cargo tells what is outdated.

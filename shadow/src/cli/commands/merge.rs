@@ -143,10 +143,13 @@ fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<Reply> {
         ([_], Some(_)) => anyhow::bail!("--out requires two source workspaces"),
         _ => anyhow::bail!("usage: shadow merge <ws> | shadow merge <ws1> <ws2> --out <new>"),
     };
+    if args.dry_run {
+        return preview(&report);
+    }
     if let Some(result) = report.check.as_ref().filter(|c| !c.passed) {
         let note = check_note(result);
         let ws = engine.find(&args.workspaces[0])?;
-        if matches!(ws.state, Some(TaskState::Review | TaskState::Approved)) {
+        if promoted(&ws) {
             engine.send_back(&ws, None, &note, "demoted")?;
         }
         if !args.json {
@@ -155,12 +158,8 @@ fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<Reply> {
         let error = format!("{note}; nothing was merged");
         return Ok(Reply::list(&report, Vec::new())?.failed(error));
     }
-    if !args.dry_run && report.clean && args.out.is_none() {
+    if report.clean && args.out.is_none() {
         engine.note_merged(&args.workspaces[0])?;
-    }
-
-    if args.dry_run {
-        return preview(&report);
     }
     if !report.clean && !args.json {
         print_conflicts(&report);
@@ -398,12 +397,13 @@ fn cmd_sync_all(engine: &Engine) -> Result<Reply> {
             )),
         }
     }
-    let [synced, needs_sync, skipped]: [(Vec<_>, Vec<_>); 3] =
-        [synced, needs_sync, skipped].map(|entries| entries.into_iter().unzip());
-    Ok(Reply::new(
-        json!({"synced": synced.0, "needs_sync": needs_sync.0, "skipped": skipped.0}),
-        [synced.1, needs_sync.1, skipped.1].concat().join("\n"),
-    ))
+    let rows = |entries: &[(serde_json::Value, String)]| -> serde_json::Value {
+        entries.iter().map(|(row, _)| row.clone()).collect()
+    };
+    let json = json!({"synced": rows(&synced), "needs_sync": rows(&needs_sync), "skipped": rows(&skipped)});
+    let entries = [synced, needs_sync, skipped].concat();
+    let lines: Vec<String> = entries.into_iter().map(|(_, line)| line).collect();
+    Ok(Reply::new(json, lines.join("\n")))
 }
 
 /// Name the command to repeat after a check stopped a merge or a revert.
@@ -417,9 +417,9 @@ fn again(e: anyhow::Error, what: &str) -> anyhow::Error {
 pub(super) fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<Reply> {
     let (name, op) = (args.name.as_deref(), args.op.as_deref());
     let what = name.or(op).context("name a workspace, or give --op <id>")?;
-    let target = match name {
-        Some(name) => name.to_string(),
-        None => conflicts::op_workspace(engine, what)?,
+    let target = match op {
+        Some(op) => conflicts::op_workspace(engine, op)?,
+        None => what.to_string(),
     };
     // A revert copy is internal and has no lead: only a listed workspace has one to check.
     if let Ok(ws) = latest_record(engine, &target) {
@@ -432,11 +432,7 @@ pub(super) fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<Reply> {
         None => conflicts::revert(engine, what, check.as_ref()),
     }
     .map_err(|e| again(e, "revert"))?;
-    if let Some(copy) = report
-        .conflict_workspace
-        .as_deref()
-        .filter(|_| !report.clean)
-    {
+    if let (false, Some(copy)) = (report.clean, &report.conflict_workspace) {
         let files: Vec<&str> = report.conflicts.iter().map(|c| c.path.as_str()).collect();
         return Ok(Reply::list(&report, Vec::new())?.failed(format!(
             "the revert conflicts with the project in {}; nothing was reverted. Resolve them with \

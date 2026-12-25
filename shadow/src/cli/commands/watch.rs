@@ -49,8 +49,8 @@ fn print_event(e: &Event) {
 /// Print the events after `since` (default: the last 20). With `follow`, keep printing.
 ///
 /// `events.seq` says when there is a new one, so the database stays free in between.
-pub(super) fn cmd_events(engine: Engine, args: &EventsArgs) -> Result<()> {
-    let filter = &EventFilter {
+pub(super) fn cmd_events(engine: Engine, args: &EventsArgs) -> Result<Reply> {
+    let filter = EventFilter {
         workspace: args.workspace.clone(),
         agent: engine.actor().map(String::from),
         leader: args.leader.clone(),
@@ -58,38 +58,34 @@ pub(super) fn cmd_events(engine: Engine, args: &EventsArgs) -> Result<()> {
     };
     let json = args.json;
     let db_path = engine.db_path().to_path_buf();
-    let mut seen = args.since.unwrap_or(0);
+    let mut since = args.since;
     drop(engine);
-    // Without --since, the last 20 events that pass the filters.
-    let mut first = args.since.is_none();
     loop {
         // Read before the events, so an event written meanwhile is never missed.
         let published = Db::published_seq(&db_path);
         let db = Db::open(&db_path)?;
         let tasks = db.workspaces()?;
+        let wants = |e: &Event| filter.wants(e, &tasks);
         let mut gap = None;
-        let wanted: Vec<Event> = if std::mem::take(&mut first) {
-            // Without --since: walk back from the newest event until 20 match.
-            let (newest, found) = db.newest_events(20, |e| filter.wants(e, &tasks))?;
-            seen = newest;
-            found
-        } else {
-            let events = db.events_after(seen)?;
-            // Events older than the oldest kept one were pruned: say so.
-            gap = events.first().map(|e| e.seq).filter(|&s| s > seen + 1);
-            seen = events.last().map_or(seen, |e| e.seq);
-            events
-                .into_iter()
-                .filter(|e| filter.wants(e, &tasks))
-                .collect()
+        let (newest, events) = match since {
+            None => db.newest_events(20, wants)?,
+            Some(seen) => {
+                let mut events = db.events_after(seen)?;
+                // Events older than the oldest kept one were pruned: say so.
+                gap = events.first().map(|e| e.seq).filter(|&s| s > seen + 1);
+                let newest = events.last().map_or(seen, |e| e.seq);
+                events.retain(wants);
+                (newest, events)
+            }
         };
+        since = Some(newest);
         drop(db);
-        if let (Some(oldest), true) = (gap, json) {
-            println!("{}", json!({"gap": true, "oldest": oldest}));
-        } else if let Some(oldest) = gap {
-            println!("gap: events before #{oldest} were pruned");
+        match gap {
+            Some(oldest) if json => println!("{}", json!({"gap": true, "oldest": oldest})),
+            Some(oldest) => println!("gap: events before #{oldest} were pruned"),
+            None => {}
         }
-        for e in &wanted {
+        for e in &events {
             if json {
                 println!("{}", serde_json::to_string(e)?);
             } else {
@@ -97,19 +93,17 @@ pub(super) fn cmd_events(engine: Engine, args: &EventsArgs) -> Result<()> {
             }
         }
         if !args.follow {
-            return Ok(());
+            return Ok(Reply::default());
         }
-        // Every 10th poll the database is read anyway, in case a publish failed.
-        let mut polls = 0u32;
-        while Db::published_seq(&db_path) == published {
-            if args.exit_with.is_some_and(|pid| !alive(pid)) {
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_secs(1));
-            polls += 1;
-            if polls.is_multiple_of(10) {
+        // After 10 polls the database is read anyway, in case a publish failed.
+        for _ in 0..10 {
+            if Db::published_seq(&db_path) != published {
                 break;
             }
+            if args.exit_with.is_some_and(|pid| !alive(pid)) {
+                return Ok(Reply::default());
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
 }
@@ -166,58 +160,47 @@ fn end_state(
 /// Wait until the watched workspaces are in review, approved, failed, merged or gone.
 ///
 /// Holds no database between polls, so other commands run meanwhile.
-pub(super) fn cmd_wait(engine: Engine, args: &WaitArgs) -> Result<()> {
-    let only = args.state.as_deref().and_then(|state| {
-        [TaskState::Review, TaskState::Approved, TaskState::Failed]
-            .into_iter()
-            .find(|t| t.as_str() == state)
-    });
-    let json = args.json;
-    let root = engine.root().to_path_buf();
+pub(super) fn cmd_wait(engine: Engine, args: &WaitArgs) -> Result<Reply> {
+    let only = [TaskState::Review, TaskState::Approved, TaskState::Failed]
+        .into_iter()
+        .find(|state| args.state.as_deref() == Some(state.as_str()));
     let watched = to_watch(&engine, &args.names, &tag_list(&args.tags)?)?;
+    let (root, db_path) = (engine.root().to_path_buf(), engine.db_path().to_path_buf());
     drop(engine);
 
     let start = Instant::now();
-    let db_path = root.join(".shadow/metadata.redb");
-    let mut published = None;
-    let mut all = Vec::new();
-    let mut polls = 0u32;
+    let (mut published, mut polls, mut all) = (0, 0u32, Vec::new());
     loop {
         // Opened only after a change, or every 10th poll in case one was missed: waiting must
         // not lock out the others.
         let now = Db::published_seq(&db_path);
-        if published != Some(now) || polls.is_multiple_of(10) {
-            published = Some(now);
+        if published != now || polls.is_multiple_of(10) {
+            published = now;
             all = Engine::open(&root)?.list()?;
         }
         polls += 1;
-        let (mut finished, mut lines, mut pending) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut rows, mut lines) = (Vec::new(), Vec::new());
         for (id, name) in &watched {
             let ws = all.iter().find(|w| w.id == *id);
-            match end_state(ws, only) {
-                Some((state, summary)) => {
-                    let about = summary.as_ref().map(|s| format!(" — {s}"));
-                    lines.push(format!("{name}: {state}{}", about.unwrap_or_default()));
-                    finished.push(json!({
-                        "name": name,
-                        "state": state,
-                        "summary": summary,
-                        "changed_files": ws.and_then(changed_files),
-                    }));
-                }
-                None => pending.push(name.clone()),
-            }
+            let Some((state, summary)) = end_state(ws, only) else {
+                continue;
+            };
+            let about = summary.as_ref().map(|s| format!(" — {s}"));
+            lines.push(format!("{name}: {state}{}", about.unwrap_or_default()));
+            rows.push(json!({
+                "name": name,
+                "state": state,
+                "summary": summary,
+                "changed_files": ws.and_then(changed_files),
+            }));
         }
-        if !finished.is_empty() {
-            return Reply::list(&finished, lines)?.print(json);
+        if !rows.is_empty() {
+            return Reply::list(&rows, lines);
         }
         if args.timeout.is_some_and(|t| start.elapsed() >= t) {
-            let still = format!("still working: {}", pending.join(", "));
-            if json {
-                exit_json(&still, 124);
-            }
-            eprintln!("{still}");
-            std::process::exit(124);
+            let names: Vec<&str> = watched.iter().map(|(_, name)| name.as_str()).collect();
+            let still = format!("still working: {}", names.join(", "));
+            give_up(&still, 124, args.json);
         }
         std::thread::sleep(Duration::from_secs(1));
     }

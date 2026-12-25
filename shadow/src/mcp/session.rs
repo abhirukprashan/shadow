@@ -49,47 +49,36 @@ impl Session {
 
     fn lead(&self, name: &str, args: Args) -> Reply {
         let who = &self.who;
+        let call = who.call(name);
         match name {
             "new" => new_task(who, args)?.reply(),
             "new_tasks" => new_tasks(who, args),
-            "status" => {
-                let call = who.call(name);
-                if args.on("full") {
-                    call.arg("--full")
-                } else {
-                    call
-                }
-                .reply()
-            }
-            "task" | "drop" | "revert" => who.call(name).value(args.name("workspace")?).reply(),
-            "wait" => who
-                .call(name)
+            "status" if args.on("full") => call.arg("--full").reply(),
+            "status" | "undo" => call.reply(),
+            "task" | "drop" | "revert" => call.value(args.name("workspace")?).reply(),
+            "wait" => call
                 .set("timeout", args.opt("timeout").unwrap_or("5m"))
                 .set_some("state", args.opt("state"))
                 .values(args.names("workspaces")?)
                 .reply(),
             "diff" => diff(who, args.name("workspace")?, args.opt("path")),
             "merge" => merge(who, args),
-            "conflicts" => who.call(name).values(args.opt_name("workspace")?).reply(),
-            "resolve" => who
-                .call(name)
+            "conflicts" => call.values(args.opt_name("workspace")?).reply(),
+            "resolve" => call
                 .set("take", args.name("take")?)
                 .value(args.name("workspace")?)
                 .value(args.need("path")?)
                 .reply(),
             "sync" => sync(who, args.name("workspace")?),
             "sync_all" => who.call("sync").arg("--all").reply(),
-            "demote" => who
-                .call(name)
+            "demote" => call
                 .set("message", args.need("findings")?)
                 .value(args.name("workspace")?)
                 .reply(),
-            "reassign" => who
-                .call(name)
+            "reassign" => call
                 .value(args.name("workspace")?)
                 .value(args.name("agent")?)
                 .reply(),
-            "undo" => who.call(name).reply(),
             "events" => who.events(args.0["since"].as_u64()).reply(),
             "assign_lead" => assign_lead(who, args),
             _ => Err(no_tool(name)),
@@ -97,19 +86,18 @@ impl Session {
     }
 
     fn worker(&mut self, name: &str, args: Args) -> Reply {
+        let call = self.who.call(name);
         match name {
             "claim" => self.claim(args),
             "next" => self.next(),
             "switch" => self.switch(args.name("workspace")?),
-            "task" | "diff" => self.who.call(name).value(self.current()?).reply(),
+            "task" | "diff" => call.value(self.current()?).reply(),
             "exec" => exec(&self.who, self.current()?, args),
-            "commit" => self
-                .who
-                .call(name)
+            "commit" => call
                 .set("message", args.need("message")?)
                 .value(self.current()?)
                 .reply(),
-            "restore" => self.who.call(name).value(args.name("checkpoint")?).reply(),
+            "restore" => call.value(args.name("checkpoint")?).reply(),
             "sync" => sync(&self.who, self.current()?),
             "promote" => self.finish(name, args.need("summary")?),
             "fail" => self.finish(name, args.need("reason")?),
@@ -403,29 +391,21 @@ fn read(root: &Path, rel: &str) -> Reply {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn changed_list(r: &Run) -> String {
-    r.json()
+fn changed_list(diff: &Run) -> String {
+    let rows = diff.json();
+    let field = |row: &Value, key: &str| row[key].as_str().unwrap_or("?").to_string();
+    let changes: Vec<String> = rows
         .as_array()
-        .map(|rows| {
-            rows.iter()
-                .map(|x| {
-                    format!(
-                        "{} {}",
-                        x["change"].as_str().unwrap_or("?"),
-                        x["path"].as_str().unwrap_or("?")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .map(|row| format!("{} {}", field(row, "change"), field(row, "path")))
+        .collect();
+    changes.join(", ")
 }
 
 fn notes_text(notes: &Value) -> String {
-    let rows: Vec<String> = notes
-        .as_array()
-        .map(|v| v.iter().map(Value::to_string).collect())
-        .unwrap_or_default();
+    let notes = notes.as_array().into_iter().flatten();
+    let rows: Vec<String> = notes.map(Value::to_string).collect();
     if rows.is_empty() {
         "notes: none\n".into()
     } else {

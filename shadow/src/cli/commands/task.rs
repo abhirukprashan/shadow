@@ -152,7 +152,6 @@ pub(super) fn cmd_claim(engine: &Engine, args: &ClaimArgs) -> Result<Reply> {
         .actor()
         .context("claim needs --agent <name> (or SHADOW_AGENT)")?;
     let role = args.role.as_str();
-    let reviewer = args.role == Seat::Reviewer;
     let tags = tag_list(&args.tags)?;
     let only = args.name.as_ref().map(|n| engine.find(n)).transpose()?;
     let Some(ws) = engine.claim(args.role, &tags, only.as_ref().map(|w| w.id))? else {
@@ -164,25 +163,23 @@ pub(super) fn cmd_claim(engine: &Engine, args: &ClaimArgs) -> Result<Reply> {
                 w.name
             );
         }
-        if args.json {
-            exit_json("nothing to claim", 3);
-        }
-        eprintln!("nothing to claim");
-        std::process::exit(3);
+        give_up("nothing to claim", 3, args.json);
     };
-    let copy = reviewer
-        .then(|| engine.find(&review_copy_name(&ws.name, agent)))
-        .transpose()?;
-    let path = copy.as_ref().map_or(ws.path.clone(), |c| c.path.clone());
-    let review = copy.map(|c| c.name);
-    // Catch up with the project; a claim still succeeds when the task cannot sync now.
-    let (synced, needs_sync) = match reviewer {
-        true => Default::default(),
-        false => match conflicts::sync_clean(engine, &ws.name) {
-            Ok(CleanSync::Updated(files)) => (files, Vec::new()),
-            Ok(CleanSync::Conflicts(paths)) => (Vec::new(), paths),
-            Err(e) => (Vec::new(), vec![format!("{e:#}")]),
-        },
+    let (path, review, sync) = match args.role {
+        Seat::Reviewer => {
+            let copy = engine.find(&review_copy_name(&ws.name, agent))?;
+            (copy.path, Some(copy.name), CleanSync::Updated(Vec::new()))
+        }
+        // Catch up with the project; a claim still succeeds when the task cannot sync now.
+        Seat::Worker => {
+            let sync = conflicts::sync_clean(engine, &ws.name)
+                .unwrap_or_else(|e| CleanSync::Conflicts(vec![format!("{e:#}")]));
+            (ws.path, None, sync)
+        }
+    };
+    let (synced, needs_sync) = match sync {
+        CleanSync::Updated(files) => (files, Vec::new()),
+        CleanSync::Conflicts(paths) => (Vec::new(), paths),
     };
 
     let mut lines = vec![format!("claimed '{}' as {role}", ws.name)];

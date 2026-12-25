@@ -5,7 +5,7 @@
 
 use super::*;
 
-pub(super) fn cmd_checkout(engine: Engine, args: &CheckoutArgs) -> Result<()> {
+pub(super) fn cmd_checkout(engine: Engine, args: &CheckoutArgs) -> Result<Reply> {
     let ws = engine.find(&args.name)?;
     check_unfrozen(&ws)?;
     let ws_path = Path::new(&ws.path);
@@ -20,7 +20,7 @@ pub(super) fn cmd_checkout(engine: Engine, args: &CheckoutArgs) -> Result<()> {
             "!".yellow(),
             args.name
         );
-        return Ok(());
+        return Ok(Reply::default());
     }
 
     // Let other commands have the database while the shell runs.
@@ -42,7 +42,7 @@ pub(super) fn cmd_checkout(engine: Engine, args: &CheckoutArgs) -> Result<()> {
     if !status.success() {
         eprintln!("{} shell exited with status {status}", "!".yellow());
     }
-    Ok(())
+    Ok(Reply::default())
 }
 
 pub(super) fn cmd_path(engine: &Engine, args: &PathArgs) -> Result<Reply> {
@@ -55,11 +55,11 @@ pub(super) fn cmd_path(engine: &Engine, args: &PathArgs) -> Result<Reply> {
     ))
 }
 
-pub(super) fn cmd_exec(engine: Engine, args: &ExecArgs) -> Result<()> {
-    let cmd = &args.cmd;
-    if cmd.is_empty() {
-        anyhow::bail!("no command specified; usage: shadow exec <name> -- <cmd...>");
-    }
+pub(super) fn cmd_exec(engine: Engine, args: &ExecArgs) -> Result<Reply> {
+    let (program, rest) = args
+        .cmd
+        .split_first()
+        .context("no command specified; usage: shadow exec <name> -- <cmd...>")?;
     let ws = engine
         .find(&args.name)
         .and_then(|ws| engine.for_caller(ws))?;
@@ -78,8 +78,8 @@ pub(super) fn cmd_exec(engine: Engine, args: &ExecArgs) -> Result<()> {
     std::fs::create_dir_all(&artifacts)?;
 
     let target = artifacts.join("target");
-    if Path::new(&cmd[0]).file_stem() == Some("cargo".as_ref()) {
-        match reuse_dependencies(&root, ws_path, &target, &cmd[1..]) {
+    if Path::new(program).file_stem() == Some("cargo".as_ref()) {
+        match reuse_dependencies(&root, ws_path, &target, rest) {
             Ok(true) => eprintln!("reusing the dependencies compiled in the project"),
             Ok(false) => {}
             Err(e) => eprintln!(
@@ -89,18 +89,18 @@ pub(super) fn cmd_exec(engine: Engine, args: &ExecArgs) -> Result<()> {
         }
     }
 
-    let program = if cfg!(windows) {
-        find_program(&cmd[0], ws_path)
-    } else {
-        None
+    let found = match cfg!(windows) {
+        true => find_program(program, ws_path),
+        false => None,
     };
-    let mut command = std::process::Command::new(program.unwrap_or_else(|| (&cmd[0]).into()));
-    command.args(&cmd[1..]);
-    command.current_dir(ws_path);
-    command.env("CARGO_TARGET_DIR", target);
-    command.env("NODE_PATH", ws_path.join("node_modules"));
-    command.env("SHADOW_WORKSPACE", &ws.name);
-    command.env("SHADOW_WORKSPACE_PATH", ws_path);
+    let mut command = std::process::Command::new(found.unwrap_or_else(|| program.into()));
+    command
+        .args(rest)
+        .current_dir(ws_path)
+        .env("CARGO_TARGET_DIR", target)
+        .env("NODE_PATH", ws_path.join("node_modules"))
+        .env("SHADOW_WORKSPACE", &ws.name)
+        .env("SHADOW_WORKSPACE_PATH", ws_path);
 
     let _guard = Heartbeat::new(ws_path).start_refresher();
 
@@ -110,8 +110,8 @@ pub(super) fn cmd_exec(engine: Engine, args: &ExecArgs) -> Result<()> {
         keep: args.json.then_some(20_000),
         watch: args.exit_with,
     };
-    let done = run_command(&mut command, &cmd[0], &limits)
-        .with_context(|| format!("failed to spawn '{}'", cmd[0]))?;
+    let done = run_command(&mut command, program, &limits)
+        .with_context(|| format!("failed to spawn '{program}'"))?;
     let code = done.code();
     if args.json {
         println!(
@@ -122,10 +122,10 @@ pub(super) fn cmd_exec(engine: Engine, args: &ExecArgs) -> Result<()> {
     if code != 0 {
         std::process::exit(code);
     }
-    Ok(())
+    Ok(Reply::default())
 }
 
-pub(super) fn cmd_diff(engine: Engine, args: &DiffArgs) -> Result<()> {
+pub(super) fn cmd_diff(engine: Engine, args: &DiffArgs) -> Result<Reply> {
     let ws = engine.find(&args.name)?;
     // Only files are read from here on, so release the database for other commands.
     let _reading = engine.reading_lock()?;
@@ -134,16 +134,13 @@ pub(super) fn cmd_diff(engine: Engine, args: &DiffArgs) -> Result<()> {
 
     let mut changes = workspace_changes(ws_path)?;
     changes.retain(|c| args.path.as_ref().is_none_or(|p| c.path.starts_with(p)));
-    if args.json {
+    if args.json || changes.is_empty() {
         let rows: Vec<_> = changes
             .iter()
             .map(|c| json!({"path": c.path, "change": format!("{:?}", c.kind).to_lowercase()}))
             .collect();
-        return Reply::list(&rows, Vec::new())?.print(true);
-    }
-    if changes.is_empty() {
-        println!("No changes in '{}' relative to base.", args.name);
-        return Ok(());
+        let none = format!("No changes in '{}' relative to base.", args.name);
+        return Reply::list(&rows, vec![none]);
     }
 
     let base_dir = ws_path.join(BASELINE_DIR);
@@ -172,7 +169,7 @@ pub(super) fn cmd_diff(engine: Engine, args: &DiffArgs) -> Result<()> {
             _ => {}
         }
     }
-    Ok(())
+    Ok(Reply::default())
 }
 
 /// Print the changed lines in colour, with 3 lines around them.

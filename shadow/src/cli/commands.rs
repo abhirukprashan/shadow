@@ -57,7 +57,7 @@ use task::*;
 use watch::*;
 use work::*;
 
-/// What a command answers: `json` for programs, `text` for people.
+/// What a command answers: `json` for programs, `text` for people. The default prints nothing.
 #[derive(Default)]
 pub(super) struct Reply {
     json: String,
@@ -111,6 +111,7 @@ impl Reply {
 }
 
 pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Result<()> {
+    let json = cmd.json();
     let agent = acting_agent(agent)?;
     let chief = chief || env::var("SHADOW_CHIEF").is_ok_and(|v| v == "1");
     let cwd = env::current_dir()?;
@@ -124,8 +125,8 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
              are as they were before it",
             "!".yellow()
         );
-        if let Commands::Undo(args) = &cmd {
-            return Reply::new(json!({"recovered": name}), "").print(args.json);
+        if matches!(cmd, Commands::Undo(_)) {
+            return Reply::new(json!({"recovered": name}), "").print(json);
         }
     }
     let here = |name: &Option<String>| match name {
@@ -133,7 +134,6 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
         None => engine.find_by_path(&cwd),
     };
 
-    let json = cmd.json();
     let reply = match cmd {
         Commands::Init(args) => cmd_init(&engine, &args),
         Commands::New(args) => cmd_new(&engine, args),
@@ -146,14 +146,14 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
         Commands::Reassign(args) => cmd_reassign(&engine, &args),
         Commands::Task(args) => cmd_task(&engine, &args),
         Commands::Tag(args) => cmd_tag(&engine, &args),
-        Commands::Events(args) => return cmd_events(engine, &args),
-        Commands::Wait(args) => return cmd_wait(engine, &args),
+        Commands::Events(args) => cmd_events(engine, &args),
+        Commands::Wait(args) => cmd_wait(engine, &args),
         Commands::Status(args) => cmd_status(engine, &args),
-        Commands::Checkout(args) => return cmd_checkout(engine, &args),
+        Commands::Checkout(args) => cmd_checkout(engine, &args),
         Commands::Path(args) => cmd_path(&engine, &args),
-        Commands::Touch(args) => return engine.touch(&args.name).map(drop),
-        Commands::Diff(args) => return cmd_diff(engine, &args),
-        Commands::Exec(args) => return cmd_exec(engine, &args),
+        Commands::Touch(args) => engine.touch(&args.name).map(|()| Reply::default()),
+        Commands::Diff(args) => cmd_diff(engine, &args),
+        Commands::Exec(args) => cmd_exec(engine, &args),
         Commands::Commit(args) => cmd_commit(&engine, &here(&args.name)?, &args),
         Commands::Log(args) => cmd_log(&engine, &args),
         Commands::Restore(args) => cmd_restore(&engine, &args),
@@ -191,9 +191,12 @@ fn open_project(cmd: &Commands, cwd: &Path) -> Result<Engine> {
     Engine::open(&root)
 }
 
-/// Print a failure as the JSON object `--json` promises, then exit with `code`.
-fn exit_json(message: &str, code: i32) -> ! {
-    println!("{}", json!({"error": message, "code": code}));
+/// Say why there is no answer, then exit with a `code` of its own.
+fn give_up(why: &str, code: i32, json: bool) -> ! {
+    match json {
+        true => println!("{}", json!({"error": why, "code": code})),
+        false => eprintln!("{why}"),
+    }
     std::process::exit(code)
 }
 
@@ -212,6 +215,11 @@ fn tag_list(tags: &[String]) -> Result<Vec<String>> {
         "a workspace can have at most {MAX_TAGS} tags"
     );
     Ok(out)
+}
+
+/// Whether a task was handed to review and not sent back: its files are frozen.
+pub(super) fn promoted(ws: &Workspace) -> bool {
+    matches!(ws.state, Some(TaskState::Review | TaskState::Approved))
 }
 
 pub(super) fn shorten(text: &str, max: usize) -> String {
