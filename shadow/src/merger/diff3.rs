@@ -49,12 +49,6 @@ pub enum MergeOutcome<'a> {
     },
 }
 
-impl<'a> MergeOutcome<'a> {
-    pub fn is_clean(&self) -> bool {
-        matches!(self, MergeOutcome::Clean(_))
-    }
-}
-
 /// A contiguous run of changes from `base` to a derived version.
 #[derive(Debug, Clone)]
 struct Hunk<'a> {
@@ -285,30 +279,14 @@ pub fn as_text(bytes: &[u8]) -> Option<&str> {
         .filter(|text| !text.contains('\0'))
 }
 
-/// Split file content into lines in a way that round-trips exactly through
-/// [`join_lines`]. Borrows from `content` — no allocations.
+/// Split file content into lines in a way that round-trips exactly when
+/// joined with `\n`. Borrows from `content` — no allocations.
 pub fn split_lines(content: &str) -> Vec<&str> {
     if content.is_empty() {
         Vec::new()
     } else {
         content.split('\n').collect()
     }
-}
-
-/// Join merged lines back into file content with a single allocation.
-pub fn join_lines(lines: &[Cow<'_, str>]) -> String {
-    let mut total = 0usize;
-    for l in lines {
-        total += l.len() + 1;
-    }
-    let mut out = String::with_capacity(total.saturating_sub(1));
-    for (i, l) in lines.iter().enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        out.push_str(l);
-    }
-    out
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 //! like a conflict marker. A marker in a clean merge is therefore a real bug.
 
 use shadow::engine::workspace::validate_workspace_name;
-use shadow::merger::diff3::{MergeOutcome, as_text, join_lines, merge_lines, split_lines};
+use shadow::merger::diff3::{MergeOutcome, as_text, merge_lines, split_lines};
 use shadow::merger::merger::sanitize_rel;
 
 /// Tiny xorshift64* PRNG so we don't need a fuzz crate.
@@ -49,7 +49,7 @@ fn fuzz_merge_lines_never_panics_and_invariants_hold() {
 
         match merge_lines(&bl, &ol, &tl, "ours", "theirs") {
             MergeOutcome::Clean(lines) => {
-                let out = join_lines(&lines);
+                let out = lines.join("\n");
                 // The alphabet can't produce markers, so any here is a leak.
                 for m in markers {
                     assert!(
@@ -59,7 +59,7 @@ fn fuzz_merge_lines_never_panics_and_invariants_hold() {
                 }
             }
             MergeOutcome::Conflicted { lines, conflicts } => {
-                let out = join_lines(&lines);
+                let out = lines.join("\n");
                 assert!(!conflicts.is_empty());
                 assert!(out.contains("<<<<<<<"));
                 assert!(out.contains(">>>>>>>"));
@@ -78,7 +78,7 @@ fn fuzz_split_join_roundtrips_content() {
             .into_iter()
             .map(std::borrow::Cow::Borrowed)
             .collect();
-        let rejoined = join_lines(&parts);
+        let rejoined = parts.join("\n");
         assert_eq!(rejoined, s, "split/join must be lossless");
     }
 }

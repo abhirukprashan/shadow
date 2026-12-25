@@ -1040,7 +1040,6 @@ fn limit_arg(a: &Value) -> Result<Option<Duration>, String> {
     }
 }
 
-/// Runs a tool on its own thread so ping and other requests still answer.
 /// The calls running now, by request id, each with its stop flag.
 type Calls = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 
@@ -1056,6 +1055,7 @@ fn stop_call(stop: &Arc<AtomicBool>, kids: &Mutex<Kids>) {
     }
 }
 
+/// Runs a tool on its own thread so ping and other requests still answer.
 fn call_async(
     session: Arc<Mutex<Session>>,
     kids: Arc<Mutex<Kids>>,

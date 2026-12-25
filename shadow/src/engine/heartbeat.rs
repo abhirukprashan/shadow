@@ -56,7 +56,7 @@ impl Heartbeat {
     ///
     /// The parent directory is expected to exist (it is created with the
     /// workspace); resurrecting a deleted directory here would defeat the
-    /// reconciler, so no `create_dir_all` is performed.
+    /// `Engine::reconcile`, so no `create_dir_all` is performed.
     pub fn write(&self) -> Result<()> {
         let data = HeartbeatData {
             timestamp: Utc::now(),

@@ -1116,12 +1116,12 @@ fn cmd_status(
     tags: &[String],
     leader: Option<&str>,
 ) -> Result<()> {
-    let report = engine.reconcile()?;
-    if report.pruned > 0 {
+    let pruned = engine.reconcile()?;
+    if pruned > 0 {
         eprintln!(
             "{} pruned {} ghost workspace record(s) with missing directories",
             "!".yellow(),
-            report.pruned
+            pruned
         );
     }
 

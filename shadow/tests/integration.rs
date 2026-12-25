@@ -127,8 +127,8 @@ fn reconcile_keeps_merged_records() {
 
     // A merged record has no directory by design; reconciliation must not
     // mistake it for a ghost and prune it.
-    let report = engine.reconcile().unwrap();
-    assert_eq!(report.pruned, 0);
+    let pruned = engine.reconcile().unwrap();
+    assert_eq!(pruned, 0);
     let all = engine.list().unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].status, WorkspaceStatus::Merged);
@@ -145,7 +145,7 @@ fn merge_aborts_on_conflict_and_preserves_root() {
     fs::write(proj.path().join("f.txt"), "root").unwrap();
 
     let report = conflicts::promote(&engine, "dev", false).unwrap();
-    assert!(report.has_conflicts());
+    assert!(!report.conflicts.is_empty());
     assert_eq!(report.conflicts.len(), 1);
     assert_eq!(report.conflicts[0].path, "f.txt");
     // A machine-readable manifest is emitted for agents/IDEs.
@@ -193,7 +193,7 @@ fn promotion_writes_git_conflict_markers_on_overlap() {
     fs::write(proj.path().join("f.txt"), "one\nTHEIRS\nthree\n").unwrap();
 
     let report = conflicts::promote(&engine, "dev", false).unwrap();
-    assert!(report.has_conflicts());
+    assert!(!report.conflicts.is_empty());
     let staged = fs::read_to_string(&report.conflicts[0].staged_path).unwrap();
     assert!(staged.contains("<<<<<<<"));
     assert!(staged.contains("======="));
@@ -247,8 +247,8 @@ fn reconcile_prunes_ghost_metadata() {
     // Simulate a user running `rm -rf` on the workspace directory.
     fs::remove_dir_all(&ws.path).unwrap();
 
-    let report = engine.reconcile().unwrap();
-    assert_eq!(report.pruned, 1);
+    let pruned = engine.reconcile().unwrap();
+    assert_eq!(pruned, 1);
     assert!(engine.find("ghost").is_err());
 }
 

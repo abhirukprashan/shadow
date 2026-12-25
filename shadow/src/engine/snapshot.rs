@@ -441,6 +441,12 @@ pub fn recorded_baseline(ws_dir: &Path) -> Result<Manifest> {
     Ok(serde_json::from_slice(&raw)?)
 }
 
+/// Record `manifest` as the baseline of the workspace at `ws_dir`.
+pub fn write_baseline(ws_dir: &Path, manifest: &Manifest) -> Result<()> {
+    let json = serde_json::to_vec(manifest)?;
+    Ok(fs_utils::write_atomic(&ws_dir.join(BASELINE_FILE), &json)?)
+}
+
 /// Load the baseline manifest recorded when the workspace was created.
 ///
 /// Leaves out folders that are no longer tracked in the workspace, or their

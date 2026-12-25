@@ -4,7 +4,7 @@
 use super::*;
 
 fn joined(lines: &[Cow<'_, str>]) -> String {
-    join_lines(lines)
+    lines.join("\n")
 }
 
 #[test]
@@ -44,7 +44,10 @@ fn identical_changes_do_not_conflict() {
     let base = ["a", "b"];
     let ours = ["a", "X"];
     let theirs = ["a", "X"];
-    assert!(merge_lines(&base, &ours, &theirs, "o", "t").is_clean());
+    assert!(matches!(
+        merge_lines(&base, &ours, &theirs, "o", "t"),
+        MergeOutcome::Clean(_)
+    ));
 }
 
 #[test]
@@ -94,9 +97,6 @@ fn empty_side_hunk_reports_an_empty_range() {
 fn split_and_join_round_trip() {
     let content = "a\nb\n\n";
     let lines = split_lines(content);
-    assert_eq!(
-        join_lines(&lines.iter().map(|s| Cow::Borrowed(*s)).collect::<Vec<_>>()),
-        content
-    );
+    assert_eq!(lines.join("\n"), content);
     assert!(split_lines("").is_empty());
 }

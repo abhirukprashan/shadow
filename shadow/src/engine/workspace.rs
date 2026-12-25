@@ -489,10 +489,7 @@ impl Engine {
             ws_path.join(".git"),
             "gitdir: shadow-workspace-has-no-repository\n",
         )?;
-        crate::co_w::fs_utils::write_atomic(
-            &ws_path.join(BASELINE_FILE),
-            &serde_json::to_vec(&manifest)?,
-        )?;
+        snapshot::write_baseline(ws_path, &manifest)?;
         Heartbeat::new(ws_path).write()
     }
 
@@ -780,7 +777,6 @@ impl Engine {
         Ok(done)
     }
 
-    /// Record the final note of a promotion, on the merged record of `name`.
     /// The newest merged record of the workspace called `name`.
     pub fn merged_record(&self, name: &str) -> Result<Option<Workspace>> {
         Ok(self
@@ -790,6 +786,7 @@ impl Engine {
             .max_by_key(|w| w.created_at))
     }
 
+    /// Add the final note of a promotion to the merged record of `name`.
     pub fn note_merged(&self, name: &str, agent: Option<&str>, text: &str) -> Result<()> {
         if let Some(ws) = self.merged_record(name)? {
             self.edit(&ws, |w| {
@@ -1477,10 +1474,7 @@ impl Engine {
             put_back(&dir.join("ws"), &ws_dir, rel)?;
             put_back(&dir.join("base"), &ws_dir.join(BASELINE_DIR), rel)?;
         }
-        crate::co_w::fs_utils::write_atomic(
-            &ws_dir.join(BASELINE_FILE),
-            &serde_json::to_vec(baseline)?,
-        )?;
+        snapshot::write_baseline(&ws_dir, baseline)?;
         let mut current = self
             .list()?
             .into_iter()
@@ -1737,9 +1731,23 @@ impl Engine {
         Ok(op)
     }
 
-    /// Reconcile metadata against the physical workspace directory.
-    pub fn reconcile(&self) -> Result<crate::engine::reconciler::ReconcileReport> {
-        crate::engine::reconciler::reconcile(&self.db, &self.workspaces_dir)
+    /// Remove the records whose folder is gone, and say how many there were.
+    pub fn reconcile(&self) -> Result<usize> {
+        fs::create_dir_all(&self.workspaces_dir)?;
+        let mut pruned = 0;
+        for ws in self.db.workspaces()? {
+            // A merged record has no folder on purpose: it is kept as history.
+            if ws.status == WorkspaceStatus::Merged {
+                continue;
+            }
+            // The directory is named after the record, wherever the project now lives.
+            let dir = self.workspaces_dir.join(Self::dir_name(&ws.name, ws.id));
+            if !dir.exists() {
+                self.db.remove_workspace(&ws.id.to_string())?;
+                pruned += 1;
+            }
+        }
+        Ok(pruned)
     }
 
     /// Apply staged merge results to the project root and retire the workspace.
@@ -1782,18 +1790,7 @@ impl Engine {
         }
         merger::check_not_open(&self.root, &[writes, deletes].concat())?;
         // Something saved since the merge read the project would be lost.
-        for rel in writes.iter().chain(deletes) {
-            let now = match merger::occupied(&self.root, rel) {
-                true => snapshot::entry(&self.root.join(snapshot::rel_path(rel)), rel)?,
-                false => None,
-            };
-            if root_seen.get(rel).is_some_and(|seen| *seen != now) {
-                anyhow::bail!(
-                    "'{rel}' changed in the project during the merge; nothing was merged, \
-                     try again"
-                );
-            }
-        }
+        merger::check_unchanged(&self.root, writes.iter().chain(deletes), root_seen)?;
         let mut written = Manifest::new();
         for rel in writes {
             if let Some(entry) = snapshot::entry(&staging.join(snapshot::rel_path(rel)), rel)? {
@@ -1874,13 +1871,9 @@ impl Engine {
         deleted: &[String],
     ) -> Result<()> {
         let backup = self.undo_dir(op).join("root");
-        let current = |dir: &Path, rel: &str| match merger::occupied(dir, rel) {
-            true => snapshot::entry(&dir.join(snapshot::rel_path(rel)), rel),
-            false => Ok(None),
-        };
         for rel in written.keys().chain(deleted) {
-            let now = current(&self.root, rel)?;
-            if now.as_ref() != written.get(rel) && now != current(&backup, rel)? {
+            let now = merger::current(&self.root, rel)?;
+            if now.as_ref() != written.get(rel) && now != merger::current(&backup, rel)? {
                 anyhow::bail!(
                     "cannot undo the merge: '{rel}' has been changed since; `shadow revert {}` takes the merge back without undoing later work",
                     ws.name
@@ -1890,7 +1883,7 @@ impl Engine {
         // Only what differs from the backup: a rollback must not stop at a file it never changed.
         let mut changed = Vec::new();
         for rel in written.keys().chain(deleted) {
-            if current(&self.root, rel)? != current(&backup, rel)? {
+            if merger::current(&self.root, rel)? != merger::current(&backup, rel)? {
                 changed.push(rel.clone());
             }
         }
@@ -1983,8 +1976,7 @@ impl Engine {
             anyhow::bail!("operation {op} is not a sync");
         };
         let ws_dir = PathBuf::from(&self.locate(ws.clone()).path);
-        let file = ws_dir.join(BASELINE_FILE);
-        let mut current: Manifest = serde_json::from_slice(&fs::read(&file)?)?;
+        let mut current = snapshot::recorded_baseline(&ws_dir)?;
         for rel in paths {
             put_back(
                 &self.undo_dir(op).join("base"),
@@ -1996,10 +1988,7 @@ impl Engine {
                 None => current.remove(rel),
             };
         }
-        Ok(crate::co_w::fs_utils::write_atomic(
-            &file,
-            &serde_json::to_vec(&current)?,
-        )?)
+        snapshot::write_baseline(&ws_dir, &current)
     }
 
     /// The filesystem name for this project's root (cached at open).

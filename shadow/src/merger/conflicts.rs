@@ -33,7 +33,7 @@ use uuid::Uuid;
 use crate::co_w::{cow, fs_utils};
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{self, Blob, FileEntry, Kind, Manifest, sha256};
-use crate::engine::workspace::{BASELINE_DIR, BASELINE_FILE, Engine, check_unfrozen};
+use crate::engine::workspace::{BASELINE_DIR, Engine, check_unfrozen};
 use crate::merger::diff3::{self, ConflictHunk, MergeOutcome};
 use crate::merger::merger;
 use crate::storage::models::{Details, OperationLog, Undo, Workspace};
@@ -125,8 +125,20 @@ pub struct CheckResult {
 }
 
 impl MergeReport {
-    pub fn has_conflicts(&self) -> bool {
-        !self.conflicts.is_empty()
+    /// A clean merge that wrote nothing: callers set what differs.
+    fn new(kind: MergeKind) -> Self {
+        Self {
+            kind,
+            clean: true,
+            written: Vec::new(),
+            deleted: Vec::new(),
+            conflicts: Vec::new(),
+            output_workspace: None,
+            conflicts_json: None,
+            dry_run: false,
+            conflict_workspace: None,
+            check: None,
+        }
     }
 }
 
@@ -372,7 +384,7 @@ fn merge_path(
                 diff3::split_lines(&ts),
             );
             let finish = |lines: &[Cow<str>]| {
-                let text = diff3::join_lines(lines);
+                let text = lines.join("\n");
                 let text = match unify && styles[2] == Some(true) {
                     true => text.replace('\n', "\r\n"),
                     false => text,
@@ -512,13 +524,7 @@ fn merge_onto(
                     (Some(entry.clone()), prior_label)
                 }
                 Some(_) => (None, prior_label),
-                None => {
-                    let entry = match merger::occupied(root, &path) {
-                        true => snapshot::entry(&root.join(snapshot::rel_path(&path)), &path)?,
-                        false => None,
-                    };
-                    (entry, "root")
-                }
+                None => (merger::current(root, &path)?, "root"),
             };
             let from_root = (!prior.contains_key(&path)).then(|| te.clone());
 
@@ -888,16 +894,8 @@ fn in_place(
         engine.restore_baseline(id, &ws, paths)?;
     }
     Ok(MergeReport {
-        kind: MergeKind::Promotion,
-        clean: true,
         written: paths.to_vec(),
-        deleted: Vec::new(),
-        conflicts: Vec::new(),
-        output_workspace: None,
-        conflicts_json: None,
-        dry_run: false,
-        check: None,
-        conflict_workspace: None,
+        ..MergeReport::new(MergeKind::Promotion)
     })
 }
 
@@ -1045,8 +1043,7 @@ fn keep_merge_files(engine: &Engine, op: Uuid, merged: &Path, writes: &[String])
 /// Make the revert copy at `path` a three-way input: its files are those from before the merge
 /// (`backup`), and its baseline the files the merge wrote (`merged`).
 fn three_way_inputs(path: &Path, backup: &Path, merged: &Path, touched: &[String]) -> Result<()> {
-    let base_file = path.join(BASELINE_FILE);
-    let mut base: snapshot::Manifest = serde_json::from_slice(&fs::read(&base_file)?)?;
+    let mut base = snapshot::recorded_baseline(path)?;
     let base_dir = path.join(BASELINE_DIR);
     // Remove all first: on Windows `Foo` and `foo` are one file, and an add must survive a later remove.
     for rel in touched {
@@ -1068,10 +1065,7 @@ fn three_way_inputs(path: &Path, backup: &Path, merged: &Path, touched: &[String
             base.insert(rel.clone(), entry);
         }
     }
-    Ok(fs_utils::write_atomic(
-        &base_file,
-        &serde_json::to_vec(&base)?,
-    )?)
+    snapshot::write_baseline(path, &base)
 }
 
 /// Shared finalisation: either abort with markers + JSON, or apply atomically.
@@ -1161,24 +1155,17 @@ fn finalize(
             })?;
         }
         return Ok(MergeReport {
-            kind,
             clean: false,
-            written: Vec::new(),
-            deleted: Vec::new(),
             conflicts,
-            output_workspace: None,
             conflicts_json: (!dry_run).then_some(json_path),
             dry_run,
-            check: None,
-            conflict_workspace: None,
+            ..MergeReport::new(kind)
         });
     }
 
     if dry_run {
         let _ = std::fs::remove_dir_all(&staging);
         return Ok(MergeReport {
-            kind,
-            clean: true,
             written: writes.iter().map(|p| p.to_string()).collect(),
             deleted: decisions
                 .values()
@@ -1187,12 +1174,9 @@ fn finalize(
                     _ => None,
                 })
                 .collect(),
-            conflicts: Vec::new(),
-            output_workspace: output_workspace.map(|s| s.to_string()),
-            conflicts_json: None,
+            output_workspace: output_workspace.map(str::to_string),
             dry_run,
-            check: None,
-            conflict_workspace: None,
+            ..MergeReport::new(kind)
         });
     }
 
@@ -1240,16 +1224,9 @@ fn finalize(
         if !result.passed {
             let _ = std::fs::remove_dir_all(&staging);
             return Ok(MergeReport {
-                kind,
                 clean: false,
-                written: Vec::new(),
-                deleted: Vec::new(),
-                conflicts: Vec::new(),
-                output_workspace: None,
-                conflicts_json: None,
-                dry_run,
                 check: Some(result),
-                conflict_workspace: None,
+                ..MergeReport::new(kind)
             });
         }
         for (s, was) in sources.iter().zip(&seen_ws) {
@@ -1284,19 +1261,11 @@ fn finalize(
             // Applied before the workspace is recorded, so a failure leaves no half-merged workspace.
             let out = engine.create_with(out_name, None, &Details::default(), |path| {
                 // An edit the merge did not see is in this copy, and would be overwritten here.
-                let copied = path.join(BASELINE_DIR);
-                for rel in write_paths.iter().chain(&delete_paths) {
-                    let now = match merger::occupied(&copied, rel) {
-                        true => snapshot::entry(&copied.join(snapshot::rel_path(rel)), rel)?,
-                        false => None,
-                    };
-                    if used.root.get(rel).is_some_and(|seen| *seen != now) {
-                        anyhow::bail!(
-                            "'{rel}' changed in the project during the merge; nothing was merged, \
-                             try again"
-                        );
-                    }
-                }
+                merger::check_unchanged(
+                    &path.join(BASELINE_DIR),
+                    write_paths.iter().chain(&delete_paths),
+                    &used.root,
+                )?;
                 merger::apply(&staging, path, &write_paths, &delete_paths)
             })?;
             keep_merge_files(engine, op, Path::new(&out.path), &write_paths)?;
@@ -1325,16 +1294,11 @@ fn finalize(
     prune_resolutions(engine);
 
     Ok(MergeReport {
-        kind,
-        clean: true,
         written: write_paths,
         deleted: delete_paths,
-        conflicts: Vec::new(),
-        output_workspace: output_workspace.map(|s| s.to_string()),
-        conflicts_json: None,
-        dry_run,
+        output_workspace: output_workspace.map(str::to_string),
         check: passed,
-        conflict_workspace: None,
+        ..MergeReport::new(kind)
     })
 }
 
@@ -2031,10 +1995,7 @@ fn apply_sync(
             }
         }
 
-        crate::co_w::fs_utils::write_atomic(
-            &ws_dir.join(crate::engine::workspace::BASELINE_FILE),
-            &serde_json::to_vec(&baseline)?,
-        )?;
+        snapshot::write_baseline(&ws_dir, &baseline)?;
         let listing = ws_dir.join(SYNC_CONFLICTS);
         if report.conflicts.is_empty() {
             let _ = fs::remove_file(&listing);

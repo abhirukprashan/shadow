@@ -4,14 +4,14 @@
 //! Staging and atomic application of workspace changes into the project root.
 
 use anyhow::{Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::co_w::cow::{is_reserved, short_alias};
 use crate::co_w::fs_utils::retry_busy;
-use crate::engine::snapshot::{self, rel_path};
+use crate::engine::snapshot::{self, FileEntry, rel_path};
 
 /// Manifest keys come from a plain JSON file on disk, so treat them as
 /// hostile until they pass this check.
@@ -114,6 +114,30 @@ pub fn occupied(root: &Path, rel: &str) -> bool {
             .join(rel_path(rel))
             .symlink_metadata()
             .is_ok_and(|md| !md.is_dir())
+}
+
+/// The file at `rel` below `root` as it is now, if there is one.
+pub fn current(root: &Path, rel: &str) -> Result<Option<FileEntry>> {
+    match occupied(root, rel) {
+        true => snapshot::entry(&root.join(rel_path(rel)), rel),
+        false => Ok(None),
+    }
+}
+
+/// Refuse when a path below `root` is no longer as the merge `seen` it: that edit would be lost.
+pub fn check_unchanged<'a>(
+    root: &Path,
+    rels: impl IntoIterator<Item = &'a String>,
+    seen: &BTreeMap<String, Option<FileEntry>>,
+) -> Result<()> {
+    for rel in rels {
+        let now = current(root, rel)?;
+        anyhow::ensure!(
+            seen.get(rel).is_none_or(|was| *was == now),
+            "'{rel}' changed in the project during the merge; nothing was merged, try again"
+        );
+    }
+    Ok(())
 }
 
 /// Check that [`apply`] can go through, before anything is touched.

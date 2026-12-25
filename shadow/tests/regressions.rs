@@ -1230,7 +1230,7 @@ fn a_moved_project_keeps_its_workspaces() {
     fs::rename(&proj, &moved).unwrap();
 
     let engine = Engine::open(&moved).unwrap();
-    assert_eq!(engine.reconcile().unwrap().pruned, 0);
+    assert_eq!(engine.reconcile().unwrap(), 0);
     assert!(engine.find("dev").is_ok());
     assert!(conflicts::promote(&engine, "dev", false).unwrap().clean);
     assert_eq!(read(moved.join("f.txt")), "edited\n");
