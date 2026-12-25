@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-use super::first_marker_line;
-use super::humanize_bytes;
+use super::merge::first_marker_line;
+use super::task::humanize_bytes;
 
 #[test]
 fn editor_jumps_to_the_first_marker_in_the_staged_file() {
