@@ -89,6 +89,45 @@ impl Engine {
         self
     }
 
+    /// The agent running this command; none for a person at the terminal.
+    pub fn actor(&self) -> Option<&str> {
+        self.actor.as_deref()
+    }
+
+    /// A task with a leader is in that leader's hands: only it, or the chief, may act on it.
+    pub fn check_lead(&self, ws: &Workspace) -> Result<()> {
+        // A person at the terminal acts as the chief.
+        if let (Some(lead), Some(agent)) = (ws.leader.as_deref(), self.actor()) {
+            anyhow::ensure!(
+                self.chief || same(Some(lead), agent),
+                "'{}' is led by '{lead}'; only {lead} or the chief (--chief) can do that",
+                ws.name
+            );
+        }
+        Ok(())
+    }
+
+    /// `check_lead`, but the task's owner (its worker) may also act on its own task.
+    pub fn check_lead_or_owner(&self, ws: &Workspace) -> Result<()> {
+        match self.actor() {
+            Some(agent) if same(ws.owner.as_deref(), agent) => Ok(()),
+            _ => self.check_lead(ws),
+        }
+    }
+
+    /// Only the owner of a task may act on it, when it has one.
+    fn check_owner(&self, ws: &Workspace) -> Result<()> {
+        match ws.owner.as_deref() {
+            Some(owner) if !self.actor().is_some_and(|a| same(Some(owner), a)) => {
+                anyhow::bail!(
+                    "'{}' is owned by '{owner}'; act as it with --agent {owner}",
+                    ws.name
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Open the engine rooted at `root`, creating engine directories and the
     /// metadata store if they do not yet exist.
     pub fn open(root: &Path) -> Result<Self> {
@@ -621,10 +660,11 @@ impl Engine {
     }
 
     /// Hand a working task to review. Only its owner may, when it has one.
-    pub fn promote(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
+    pub fn promote(&self, ws: &Workspace, text: &str) -> Result<Workspace> {
+        let agent = self.actor();
         check_line("summary", text)?;
         check_not_copy(ws)?;
-        check_owner(ws, agent)?;
+        self.check_owner(ws)?;
         anyhow::ensure!(
             ws.state == Some(TaskState::Working),
             "'{}' is not a working task; only one can be promoted",
@@ -672,10 +712,10 @@ impl Engine {
         })
     }
 
-    /// Approve a promoted task as `agent`, who is not its owner. Enough approvals approve it.
-    pub fn approve(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
+    /// Approve a promoted task; its owner may not. Enough approvals approve it.
+    pub fn approve(&self, ws: &Workspace, text: &str) -> Result<Workspace> {
         check_line("summary", text)?;
-        let agent = agent.context("approve needs --agent <name>")?;
+        let agent = self.actor().context("approve needs --agent <name>")?;
         anyhow::ensure!(
             !same(ws.owner.as_deref(), agent),
             "'{}' is owned by '{agent}'; an owner cannot approve its own work",
@@ -721,8 +761,8 @@ impl Engine {
     }
 
     /// Send a promoted task back to work with the reviewer's findings.
-    pub fn demote(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
-        self.send_back(ws, agent, text, "demoted")
+    pub fn demote(&self, ws: &Workspace, text: &str) -> Result<Workspace> {
+        self.send_back(ws, self.actor(), text, "demoted")
     }
 
     /// Demote a promoted task, writing the event `kind` (the merge queue writes `sent_back` only).
@@ -758,10 +798,11 @@ impl Engine {
     }
 
     /// Mark the task as failed. Only its owner may, when it has one.
-    pub fn fail(&self, ws: &Workspace, agent: Option<&str>, text: &str) -> Result<Workspace> {
+    pub fn fail(&self, ws: &Workspace, text: &str) -> Result<Workspace> {
+        let agent = self.actor();
         check_line("summary", text)?;
         check_not_copy(ws)?;
-        check_owner(ws, agent)?;
+        self.check_owner(ws)?;
         anyhow::ensure!(
             ws.state == Some(TaskState::Working),
             "'{}' is not a working task",
@@ -786,29 +827,29 @@ impl Engine {
             .max_by_key(|w| w.created_at))
     }
 
-    /// Add the final note of a promotion to the merged record of `name`.
-    pub fn note_merged(&self, name: &str, agent: Option<&str>, text: &str) -> Result<()> {
+    /// Note in the merged record of `name` who merged it.
+    pub fn note_merged(&self, name: &str) -> Result<()> {
         if let Some(ws) = self.merged_record(name)? {
             self.edit(&ws, |w| {
-                w.log(agent, "merge", text);
+                w.log(self.actor(), "merge", "merged into the project");
                 Ok(())
             })?;
         }
         Ok(())
     }
 
-    /// Hand the oldest task that needs an owner (or, as `reviewer`, a review) to `agent`.
+    /// Hand the oldest task that needs an owner (or, as `reviewer`, a review) to the acting agent.
     /// A reviewer also gets a copy of the task to test in.
     /// `only` limits the claim to that one workspace.
     pub fn claim(
         &self,
-        agent: &str,
         reviewer: bool,
         tags: &[String],
         only: Option<Uuid>,
     ) -> Result<Option<Workspace>> {
-        let agent = agent_name(agent)?;
-        let agent = agent.as_str();
+        let agent = self
+            .actor()
+            .context("claim needs --agent <name> (or SHADOW_AGENT)")?;
         if reviewer {
             // Fails before the task is claimed if the name cannot make a copy.
             validate_workspace_name(&review_copy_name("x", agent))?;
@@ -868,8 +909,9 @@ impl Engine {
         Ok(Some(self.locate(ws)))
     }
 
-    /// Give back a task `agent` owns, or the review it is reserved for, to the queue.
-    pub fn release(&self, ws: &Workspace, agent: &str, text: &str) -> Result<Workspace> {
+    /// Give back a task the acting agent owns, or the review it holds, to the queue.
+    pub fn release(&self, ws: &Workspace, text: &str) -> Result<Workspace> {
+        let agent = self.actor().context("release needs --agent <name>")?;
         check_line("note", text)?;
         let is_reviewer = same(ws.reviewer.as_deref(), agent);
         anyhow::ensure!(
@@ -899,13 +941,7 @@ impl Engine {
     }
 
     /// Tag a workspace: `add` is checked, the result is capped at [`MAX_TAGS`].
-    pub fn tag(
-        &self,
-        ws: &Workspace,
-        by: Option<&str>,
-        add: &[String],
-        remove: &[String],
-    ) -> Result<Workspace> {
+    pub fn tag(&self, ws: &Workspace, add: &[String], remove: &[String]) -> Result<Workspace> {
         check_not_copy(ws)?;
         let add: Vec<String> = add.iter().map(|t| validate_tag(t)).collect::<Result<_>>()?;
         let remove: Vec<String> = remove.iter().map(|t| t.to_ascii_lowercase()).collect();
@@ -926,20 +962,14 @@ impl Engine {
             ws.name
         );
         let text = tags.join(" ");
-        self.edit_logged(ws, "tagged", by, &text, |w| {
+        self.edit_logged(ws, "tagged", self.actor(), &text, |w| {
             w.tags = tags;
             Ok(())
         })
     }
 
     /// Give the task to `agent`, which takes over as its owner; `lead` hands it to another leader.
-    pub fn reassign(
-        &self,
-        ws: &Workspace,
-        by: Option<&str>,
-        agent: &str,
-        lead: Option<&str>,
-    ) -> Result<Workspace> {
+    pub fn reassign(&self, ws: &Workspace, agent: &str, lead: Option<&str>) -> Result<Workspace> {
         let agent = agent_name(agent)?;
         let lead = lead.map(agent_name).transpose()?;
         check_not_copy(ws)?;
@@ -948,12 +978,12 @@ impl Engine {
             Some(lead) => format!("owner is now {agent}, led by {lead}"),
             None => format!("owner is now {agent}"),
         };
-        self.edit_logged(ws, "reassigned", by, &text, |w| {
+        self.edit_logged(ws, "reassigned", self.actor(), &text, |w| {
             w.owner = Some(agent.clone());
             if let Some(lead) = &lead {
                 w.leader = Some(lead.clone());
             }
-            w.log(by, "reassign", &text);
+            w.log(self.actor(), "reassign", &text);
             Ok(())
         })
     }
@@ -1101,9 +1131,9 @@ impl Engine {
         self.checkpoint_of(&ws, message)
     }
 
-    /// Like `commit`, for a named workspace; `agent` must own it.
-    pub fn commit_as(&self, ws: &Workspace, agent: Option<&str>, message: &str) -> Result<Commit> {
-        check_owner(ws, agent)?;
+    /// Like `commit`, for a named workspace, which only its owner may commit.
+    pub fn commit_as(&self, ws: &Workspace, message: &str) -> Result<Commit> {
+        self.check_owner(ws)?;
         self.checkpoint_of(ws, message)
     }
 
@@ -1624,7 +1654,7 @@ impl Engine {
             _ => current.clone(),
         };
         if let Some(ws) = &named {
-            check_lead(ws, self.actor.as_deref(), self.chief)?;
+            self.check_lead(ws)?;
         }
         let details = format!("undid: {}", op.details.as_deref().unwrap_or_default());
         match undo {
@@ -2054,19 +2084,6 @@ pub fn same(name: Option<&str>, agent: &str) -> bool {
     name.is_some_and(|n| n.eq_ignore_ascii_case(agent))
 }
 
-/// Only the owner of a task may act on it, when it has one.
-fn check_owner(ws: &Workspace, agent: Option<&str>) -> Result<()> {
-    match &ws.owner {
-        Some(owner) if !agent.is_some_and(|a| a.eq_ignore_ascii_case(owner)) => {
-            anyhow::bail!(
-                "'{}' is owned by '{owner}'; act as it with --agent {owner}",
-                ws.name
-            )
-        }
-        _ => Ok(()),
-    }
-}
-
 /// A task under review is frozen: its files are what the reviewers look at.
 pub fn check_unfrozen(ws: &Workspace) -> Result<()> {
     anyhow::ensure!(
@@ -2122,28 +2139,6 @@ pub fn validate_tag(tag: &str) -> Result<String> {
         "tags are letters, digits, '-' and '_' (up to 30 characters): '{tag}'"
     );
     Ok(tag.to_ascii_lowercase())
-}
-
-/// A task with a leader is in that leader's hands: only it, or the chief, may act on it.
-pub fn check_lead(ws: &Workspace, agent: Option<&str>, chief: bool) -> Result<()> {
-    let Some(lead) = ws.leader.as_deref() else {
-        return Ok(());
-    };
-    // A caller with no agent name is a person at the terminal, who acts as the chief.
-    anyhow::ensure!(
-        chief || agent.is_none() || same(Some(lead), agent.unwrap_or_default()),
-        "'{}' is led by '{lead}'; only {lead} or the chief (--chief) can do that",
-        ws.name
-    );
-    Ok(())
-}
-
-/// `check_lead`, but the task's owner (its worker) may also act on its own task.
-pub fn check_lead_or_owner(ws: &Workspace, agent: Option<&str>, chief: bool) -> Result<()> {
-    if agent.is_some() && same(ws.owner.as_deref(), agent.unwrap_or_default()) {
-        return Ok(());
-    }
-    check_lead(ws, agent, chief)
 }
 
 /// Workspace names become directory names and DB keys, so a name like

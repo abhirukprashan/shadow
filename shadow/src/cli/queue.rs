@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Abhiruk Perera
 
 use crate::cli::commands::shorten;
-use crate::engine::workspace::{Engine, check_lead, check_not_copy, same};
+use crate::engine::workspace::{Engine, check_not_copy};
 use crate::merger::conflicts;
 use crate::storage::models::{TaskState, Workspace, WorkspaceStatus};
 use anyhow::{Context, Result};
@@ -64,15 +64,10 @@ pub(super) struct SentBack {
 }
 
 /// The lead gate for each of `names` that is a workspace (names not found are left to the command).
-pub(super) fn check_leads(
-    engine: &Engine,
-    names: &[String],
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<()> {
+pub(super) fn check_leads(engine: &Engine, names: &[String]) -> Result<()> {
     for name in names {
         if let Ok(ws) = engine.find(name) {
-            check_lead(&ws, agent, chief)?;
+            engine.check_lead(&ws)?;
         }
     }
     Ok(())
@@ -120,17 +115,11 @@ pub(super) fn save_queue(engine: &Engine, queue: &Queue) -> Result<()> {
 }
 
 /// Refuse names that cannot merge: unknown, a review copy, or not ready (unless `force`).
-pub(super) fn check_merge_names(
-    engine: &Engine,
-    names: &[String],
-    force: bool,
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<()> {
+pub(super) fn check_merge_names(engine: &Engine, names: &[String], force: bool) -> Result<()> {
     for name in names {
         let ws = engine.find(name)?;
         check_not_copy(&ws)?;
-        check_lead(&ws, agent, chief)?;
+        engine.check_lead(&ws)?;
         if force {
             continue;
         }
@@ -160,11 +149,7 @@ pub(super) fn changed_after_approval(engine: &Engine, name: &str) -> bool {
 }
 
 /// Approved tasks, in the order they were approved (ties by when they were made).
-pub(super) fn approved_queue(
-    engine: &Engine,
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<Vec<String>> {
+pub(super) fn approved_queue(engine: &Engine) -> Result<Vec<String>> {
     let mut tasks: Vec<Workspace> = engine
         .list()?
         .into_iter()
@@ -172,8 +157,7 @@ pub(super) fn approved_queue(
             w.status == WorkspaceStatus::Active
                 && w.review_of.is_none()
                 && w.state == Some(TaskState::Approved)
-                && (chief
-                    || agent.is_none_or(|a| w.leader.is_none() || same(w.leader.as_deref(), a)))
+                && engine.check_lead(w).is_ok()
         })
         .collect();
     tasks.sort_by_key(|w| (w.state_at, w.created_at));
@@ -235,13 +219,7 @@ pub(super) fn queue_running(engine: &Engine) -> Result<bool> {
 }
 
 /// Merge the queue in order. A task that conflicts is sent back; a plain workspace stops the queue.
-pub(super) fn run_queue(
-    engine: &Engine,
-    mut queue: Queue,
-    json: bool,
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<()> {
+pub(super) fn run_queue(engine: &Engine, mut queue: Queue, json: bool) -> Result<()> {
     let _running = std::fs::File::create(running_lock(engine))?;
     _running.lock()?;
     let mut sent_back = Vec::new();
@@ -263,8 +241,6 @@ pub(super) fn run_queue(
             stop: &mut stop,
         },
         check.as_ref(),
-        agent,
-        chief,
     );
     // A stopped queue keeps only what can still merge, so that --continue does not trip over the rest.
     queue.remaining.retain(|name| engine.find(name).is_ok());
@@ -338,8 +314,6 @@ pub(super) fn drive_queue(
     queue: &mut Queue,
     run: &mut Run,
     check: Option<&conflicts::Check>,
-    agent: Option<&str>,
-    chief: bool,
 ) -> Result<()> {
     while let Some(name) = queue.remaining.first().cloned() {
         if !queue.force && changed_after_approval(engine, &name) {
@@ -354,13 +328,8 @@ pub(super) fn drive_queue(
             continue;
         }
         // Checked again now: a reviewer may have demoted or dropped it since the queue was made.
-        if let Err(e) = check_merge_names(
-            engine,
-            std::slice::from_ref(&name),
-            queue.force,
-            agent,
-            chief,
-        ) {
+        let mergeable = || check_merge_names(engine, std::slice::from_ref(&name), queue.force);
+        if let Err(e) = mergeable() {
             run.skipped.push(SentBack {
                 workspace: name,
                 reason: note_text(&format!("{e:#}")),
@@ -368,15 +337,7 @@ pub(super) fn drive_queue(
             pop(engine, queue)?;
             continue;
         }
-        let result = conflicts::promote_checked(engine, &name, false, check, &|| {
-            check_merge_names(
-                engine,
-                std::slice::from_ref(&name),
-                queue.force,
-                agent,
-                chief,
-            )
-        });
+        let result = conflicts::promote_checked(engine, &name, false, check, &mergeable);
         // Only its worker can move or undo the files, so the tasks behind it go on.
         if let Err(e) = &result
             && e.is::<conflicts::LeftOut>()
@@ -415,7 +376,7 @@ pub(super) fn drive_queue(
             continue;
         }
         if report.clean {
-            engine.note_merged(&name, agent, "merged into the project")?;
+            engine.note_merged(&name)?;
             queue.merged.push(name);
             pop(engine, queue)?;
             continue;

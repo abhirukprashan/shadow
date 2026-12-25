@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 /// A duration such as `90`, `30s`, `5m` or `2h`; a bare number is seconds.
 pub fn parse_duration(text: &str) -> Result<Duration, String> {
@@ -38,6 +38,41 @@ pub struct App {
     pub chief: bool,
     #[command(subcommand)]
     pub command: Commands,
+}
+
+// The options of `shadow merge`. A doc comment here would replace its help text.
+#[derive(Args, Debug)]
+pub struct MergeArgs {
+    /// One workspace promotes into the root; several promote in the order
+    /// given; two with `--out` integrate into a new workspace.
+    pub workspaces: Vec<String>,
+    /// Name of the new workspace that two merged workspaces make.
+    #[arg(long)]
+    pub out: Option<String>,
+    /// Show what the merge would do; change nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Merge a workspace that is still marked `working`.
+    #[arg(long)]
+    pub force: bool,
+    /// Forget the pending conflicts of this merge and its staged files.
+    #[arg(long)]
+    pub abort: bool,
+    /// Merge every approved task, first come, first served.
+    #[arg(long)]
+    pub approved: bool,
+    /// Go on with the merge of several workspaces that stopped at a conflict.
+    #[arg(long = "continue")]
+    pub resume: bool,
+    /// Run this shell command on the merged result first; a failure merges nothing.
+    #[arg(long)]
+    pub check: Option<String>,
+    /// Stop the check after this long: a number with s, m or h (default 10m).
+    #[arg(long, value_parser = parse_duration)]
+    pub check_timeout: Option<Duration>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -343,38 +378,7 @@ pub enum Commands {
     ///
     /// On conflicts nothing is merged. Edit the staged files it names until no
     /// conflict markers are left, then run the same command again.
-    Merge {
-        /// One workspace promotes into the root; several promote in the order
-        /// given; two with `--out` integrate into a new workspace.
-        workspaces: Vec<String>,
-        /// Name of the new workspace that two merged workspaces make.
-        #[arg(long)]
-        out: Option<String>,
-        /// Show what the merge would do; change nothing.
-        #[arg(long)]
-        dry_run: bool,
-        /// Merge a workspace that is still marked `working`.
-        #[arg(long)]
-        force: bool,
-        /// Forget the pending conflicts of this merge and its staged files.
-        #[arg(long)]
-        abort: bool,
-        /// Merge every approved task, first come, first served.
-        #[arg(long)]
-        approved: bool,
-        /// Go on with the merge of several workspaces that stopped at a conflict.
-        #[arg(long = "continue")]
-        resume: bool,
-        /// Run this shell command on the merged result first; a failure merges nothing.
-        #[arg(long)]
-        check: Option<String>,
-        /// Stop the check after this long: a number with s, m or h (default 10m).
-        #[arg(long, value_parser = parse_duration)]
-        check_timeout: Option<Duration>,
-        /// Print the result as JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    Merge(MergeArgs),
     /// List the conflicts of pending merges (`<a>+<b>` names an integration) and the
     /// sync conflicts of workspaces (kind `sync`).
     Conflicts {
@@ -499,7 +503,7 @@ impl Commands {
             | Commands::Commit { json, .. }
             | Commands::Log { json, .. }
             | Commands::Restore { json, .. }
-            | Commands::Merge { json, .. }
+            | Commands::Merge(MergeArgs { json, .. })
             | Commands::Conflicts { json, .. }
             | Commands::Resolve { json, .. }
             | Commands::Sync { json, .. }

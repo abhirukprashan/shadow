@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-use crate::cli::app::Commands;
+use crate::cli::app::{Commands, MergeArgs};
 use crate::cli::queue::*;
 use crate::co_w::cargo::reuse_dependencies;
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes, workspace_changes_quick};
 use crate::engine::workspace::{
-    BASELINE_DIR, Engine, MAX_TAGS, agent_name, check_lead, check_lead_or_owner, check_unfrozen,
-    review_copy_name, same, validate_tag,
+    BASELINE_DIR, Engine, MAX_TAGS, agent_name, check_unfrozen, review_copy_name, same,
+    validate_tag,
 };
-use crate::merger::conflicts::{self, CleanSync};
+use crate::merger::conflicts::{self, CleanSync, FileConflict, MergeReport};
 use crate::merger::diff3::{as_text, compare};
 use crate::storage::db::Db;
 use crate::storage::models::{Commit, Details, Event, TaskState, Workspace, WorkspaceStatus};
@@ -50,6 +50,9 @@ const WARN_TREE_BYTES: u64 = 1 << 30; // 1 GiB
 /// Tiny-file trees (e.g. huge `src/` checkouts) are slow to walk and copy
 /// even when their byte size looks modest.
 const WARN_TREE_FILES: u64 = 50_000;
+
+/// How long a merge check may run when no `--check-timeout` is given.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Result<()> {
     // A missing flag or variable means no agent; an empty one is a mistake.
@@ -141,7 +144,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             json,
         } => {
             let ws = named_or_here(&engine, &cwd, name.as_deref())?;
-            let ws = engine.promote(&ws, agent, &message)?;
+            let ws = engine.promote(&ws, &message)?;
             if json {
                 print_step(&ws, &message, json);
                 return Ok(());
@@ -168,7 +171,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             json,
         } => {
             let ws = engine.find(&name)?;
-            let ws = engine.approve(&ws, agent, &message)?;
+            let ws = engine.approve(&ws, &message)?;
             print_step(&ws, &message, json);
             Ok(())
         }
@@ -179,9 +182,9 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
         } => {
             let ws = engine.find(&name)?;
             if !same(ws.reviewer.as_deref(), agent.unwrap_or_default()) {
-                check_lead(&ws, agent, chief)?;
+                engine.check_lead(&ws)?;
             }
-            let ws = engine.demote(&ws, agent, &message)?;
+            let ws = engine.demote(&ws, &message)?;
             print_step(&ws, &message, json);
             Ok(())
         }
@@ -191,7 +194,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             json,
         } => {
             let ws = named_or_here(&engine, &cwd, name.as_deref())?;
-            let ws = engine.fail(&ws, agent, &message)?;
+            let ws = engine.fail(&ws, &message)?;
             print_step(&ws, &message, json);
             Ok(())
         }
@@ -200,22 +203,14 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             role,
             tags,
             json,
-        } => cmd_claim(
-            &engine,
-            agent,
-            name.as_deref(),
-            &role,
-            &tag_list(&tags)?,
-            json,
-        ),
+        } => cmd_claim(&engine, name.as_deref(), &role, &tag_list(&tags)?, json),
         Commands::Release {
             name,
             message,
             json,
         } => {
-            let agent = agent.context("release needs --agent <name>")?;
             let ws = engine.find(&name)?;
-            let ws = engine.release(&ws, agent, &message)?;
+            let ws = engine.release(&ws, &message)?;
             if json {
                 println!(
                     "{}",
@@ -233,8 +228,8 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             json,
         } => {
             let ws = engine.find(&name)?;
-            check_lead(&ws, agent, chief)?;
-            let ws = engine.reassign(&ws, agent, &to, lead.as_deref())?;
+            engine.check_lead(&ws)?;
+            let ws = engine.reassign(&ws, &to, lead.as_deref())?;
             if json {
                 println!("{}", json!({"name": ws.name, "owner": to}));
             } else {
@@ -279,7 +274,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             add,
             remove,
             json,
-        } => cmd_tag(&engine, &name, &add, &remove, agent, chief, json),
+        } => cmd_tag(&engine, &name, &add, &remove, json),
         Commands::Checkout { name } => cmd_checkout(engine, &name),
         Commands::Path { name, json } => cmd_path(&engine, &name, json),
         Commands::Touch { name } => cmd_touch(&engine, &name),
@@ -303,51 +298,18 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             json,
         } => {
             let ws = named_or_here(&engine, &cwd, name.as_deref())?;
-            cmd_commit(&engine, &ws, agent, &message, json)
+            cmd_commit(&engine, &ws, &message, json)
         }
         Commands::Log { json, ops } => cmd_log(&engine, json, ops),
         Commands::Restore { checkpoint, json } => cmd_restore(&engine, &checkpoint, json),
-        Commands::Merge {
-            workspaces,
-            out,
-            dry_run,
-            force,
-            abort,
-            approved,
-            resume,
-            check,
-            check_timeout,
-            json,
-        } => cmd_merge(
-            &engine,
-            &workspaces,
-            out.as_deref(),
-            dry_run,
-            force,
-            abort,
-            approved,
-            resume,
-            check.as_deref(),
-            check_timeout.unwrap_or(Duration::from_secs(600)),
-            json,
-            agent,
-            chief,
-        ),
+        Commands::Merge(args) => cmd_merge(&engine, &args),
         Commands::Conflicts { name, json } => cmd_conflicts(&engine, name.as_deref(), json),
         Commands::Sync {
             name,
             clean_only,
             all,
             json,
-        } => cmd_sync(
-            &engine,
-            name.as_deref(),
-            clean_only,
-            all,
-            json,
-            agent,
-            chief,
-        ),
+        } => cmd_sync(&engine, name.as_deref(), clean_only, all, json),
         Commands::Revert {
             name,
             op,
@@ -363,7 +325,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             };
             // A revert copy is internal and has no lead: only a listed workspace has one to check.
             if let Ok(ws) = latest_record(&engine, &target) {
-                check_lead(&ws, agent, chief)?;
+                engine.check_lead(&ws)?;
             }
             let opts = RevertArgs {
                 name: name.as_deref(),
@@ -383,7 +345,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
         } => {
             // A merge of two workspaces is keyed `a+b`.
             for part in name.split('+') {
-                check_lead_or_owner(&engine.find(part)?, agent, chief)?;
+                engine.check_lead_or_owner(&engine.find(part)?)?;
             }
             crate::merger::conflicts::take_side(&engine, &name, &path, &take)?;
             if json {
@@ -396,7 +358,7 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             Ok(())
         }
         Commands::Drop { name, json } => {
-            check_lead(&engine.find(&name)?, agent, chief)?;
+            engine.check_lead(&engine.find(&name)?)?;
             cmd_drop(&engine, &name, json)
         }
         Commands::Undo { json } => cmd_undo(&engine, json),
@@ -524,16 +486,17 @@ fn print_step(ws: &Workspace, text: &str, json: bool) {
 
 fn cmd_claim(
     engine: &Engine,
-    agent: Option<&str>,
     name: Option<&str>,
     role: &str,
     tags: &[String],
     json: bool,
 ) -> Result<()> {
-    let agent = agent.context("claim needs --agent <name> (or SHADOW_AGENT)")?;
+    let agent = engine
+        .actor()
+        .context("claim needs --agent <name> (or SHADOW_AGENT)")?;
     let reviewer = role == "reviewer";
     let only = name.map(|n| engine.find(n)).transpose()?;
-    let Some(ws) = engine.claim(agent, reviewer, tags, only.as_ref().map(|w| w.id))? else {
+    let Some(ws) = engine.claim(reviewer, tags, only.as_ref().map(|w| w.id))? else {
         if let Some(w) = only {
             anyhow::bail!(
                 "'{}' cannot be claimed as {role} by {agent}: it must be a task open for that role \
@@ -736,14 +699,12 @@ fn cmd_tag(
     name: &str,
     add: &[String],
     remove: &[String],
-    agent: Option<&str>,
-    chief: bool,
     json: bool,
 ) -> Result<()> {
     let ws = engine.find(name)?;
-    check_lead(&ws, agent, chief)?;
+    engine.check_lead(&ws)?;
     let add = tag_list(add)?;
-    let ws = engine.tag(&ws, agent, &add, remove)?;
+    let ws = engine.tag(&ws, &add, remove)?;
     if json {
         println!("{}", json!({"name": ws.name, "tags": ws.tags}));
     } else {
@@ -1404,14 +1365,8 @@ fn cmd_exec(
     Ok(())
 }
 
-fn cmd_commit(
-    engine: &Engine,
-    ws: &Workspace,
-    agent: Option<&str>,
-    message: &str,
-    json: bool,
-) -> Result<()> {
-    let commit = engine.commit_as(ws, agent, message)?;
+fn cmd_commit(engine: &Engine, ws: &Workspace, message: &str, json: bool) -> Result<()> {
+    let commit = engine.commit_as(ws, message)?;
     if json {
         println!("{}", json!({"id": commit.id, "message": message}));
         return Ok(());
@@ -1506,223 +1461,217 @@ fn cmd_conflicts(engine: &Engine, name: Option<&str>, json: bool) -> Result<()> 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // one flag per merge option; a struct would only rename them
-fn cmd_merge(
-    engine: &Engine,
-    workspaces: &[String],
-    out: Option<&str>,
-    dry_run: bool,
-    force: bool,
-    abort: bool,
-    approved: bool,
-    resume: bool,
-    check: Option<&str>,
-    check_timeout: Duration,
-    json: bool,
-    agent: Option<&str>,
-    chief: bool,
-) -> Result<()> {
+fn cmd_merge(engine: &Engine, args: &MergeArgs) -> Result<()> {
     anyhow::ensure!(
-        check.is_none() || out.is_none(),
+        args.check.is_none() || args.out.is_none(),
         "--check works with merges into the project, not with --out"
     );
     anyhow::ensure!(
-        !(dry_run && check.is_some()),
+        !(args.dry_run && args.check.is_some()),
         "--check does not run in a dry run"
     );
-    if resume {
+    if args.resume {
         let queue = load_queue(engine)?.context("no merge to continue")?;
-        check_leads(engine, &queue.remaining, agent, chief)?;
-        return run_queue(engine, queue, json, agent, chief);
+        check_leads(engine, &queue.remaining)?;
+        return run_queue(engine, queue, args.json);
     }
-    let queued = approved || (workspaces.len() > 1 && out.is_none());
-    if abort && queued {
-        return match load_queue(engine)? {
-            Some(queue) => {
-                check_leads(engine, &queue.remaining, agent, chief)?;
-                abort_queue(engine, queue, json)
+    let queued = args.approved || (args.workspaces.len() > 1 && args.out.is_none());
+    if args.abort && (queued || args.workspaces.is_empty()) {
+        if let Some(queue) = load_queue(engine)? {
+            // shortcut: a bare --abort skips the lead check; add it when a lead needs that.
+            if queued {
+                check_leads(engine, &queue.remaining)?;
             }
-            None => {
-                anyhow::bail!("nothing to abort: no merge of several workspaces is in progress")
-            }
-        };
-    }
-    if abort
-        && workspaces.is_empty()
-        && let Some(queue) = load_queue(engine)?
-    {
-        return abort_queue(engine, queue, json);
+            return abort_queue(engine, queue, args.json);
+        }
+        anyhow::ensure!(
+            !queued,
+            "nothing to abort: no merge of several workspaces is in progress"
+        );
     }
     // A single merge may run beside a running queue: it takes the merge turn like any merge.
-    if !dry_run && queue_path(engine).exists() && (queued || !queue_running(engine)?) {
+    if !args.dry_run && queue_path(engine).exists() && (queued || !queue_running(engine)?) {
         anyhow::bail!(
             "a merge of several workspaces is in progress; --continue or --abort it first"
         );
     }
     if queued {
-        anyhow::ensure!(
-            out.is_none(),
-            "several workspaces merge one after another; --out is for two"
-        );
-        let names = match approved {
-            true => {
-                anyhow::ensure!(workspaces.is_empty(), "--approved takes no workspace names");
-                approved_queue(engine, agent, chief)?
-            }
-            false => workspaces.to_vec(),
-        };
-        if names.is_empty() {
-            if json {
-                println!(
-                    "{}",
-                    json!({"merged": [], "sent_back": [], "conflict": null, "remaining": []})
-                );
-            } else {
-                println!("nothing approved to merge");
-            }
-            return Ok(());
-        }
-        for (i, name) in names.iter().enumerate() {
-            anyhow::ensure!(!names[..i].contains(name), "'{name}' is listed twice");
-        }
-        if dry_run {
-            return preview_queue(engine, &names, json);
-        }
-        check_merge_names(engine, &names, force, agent, chief)?;
-        let queue = Queue {
-            remaining: names,
-            force,
-            merged: Vec::new(),
-            check: check.map(str::to_string),
-            check_timeout: check_timeout.as_secs(),
-        };
-        create_queue(engine, &queue)?;
-        return run_queue(engine, queue, json, agent, chief);
+        merge_queue(engine, args)
+    } else if args.abort {
+        abort_merge(engine, args)
+    } else {
+        merge_now(engine, args)
     }
-    if abort {
-        let key = match (workspaces, out) {
-            ([one], None) => one.clone(),
-            ([a, b], Some(_)) => format!("{a}+{b}"),
-            _ => anyhow::bail!(
-                "usage: shadow merge <ws> --abort | shadow merge <ws1> <ws2> --out <new> --abort"
-            ),
-        };
-        check_leads(engine, workspaces, agent, chief)?;
-        let aborted = crate::merger::conflicts::abort(engine, &key)?;
-        // A revert copy with conflicts is only for settling them: drop it with them.
-        let dropped = key.starts_with("revert-") && engine.find(&key).is_ok();
-        if dropped {
-            engine.drop(&key)?;
-        }
-        if json {
+}
+
+/// Merge several workspaces, one after another.
+fn merge_queue(engine: &Engine, args: &MergeArgs) -> Result<()> {
+    anyhow::ensure!(
+        args.out.is_none(),
+        "several workspaces merge one after another; --out is for two"
+    );
+    let names = if args.approved {
+        anyhow::ensure!(
+            args.workspaces.is_empty(),
+            "--approved takes no workspace names"
+        );
+        approved_queue(engine)?
+    } else {
+        args.workspaces.clone()
+    };
+    if names.is_empty() {
+        if args.json {
             println!(
                 "{}",
-                json!({"merge": key, "aborted": aborted, "dropped": dropped})
-            );
-        } else if aborted {
-            let copy = if dropped { " and dropped its copy" } else { "" };
-            println!(
-                "{} aborted the merge of '{key}'{copy}; nothing was changed",
-                "✓".green()
+                json!({"merged": [], "sent_back": [], "conflict": null, "remaining": []})
             );
         } else {
-            println!("No conflicts pending for '{key}'.");
+            println!("nothing approved to merge");
         }
         return Ok(());
     }
-    if !dry_run {
-        check_merge_names(engine, workspaces, force, agent, chief)?;
+    for (i, name) in names.iter().enumerate() {
+        anyhow::ensure!(!names[..i].contains(name), "'{name}' is listed twice");
     }
-    let report = match (workspaces.len(), out) {
-        (1, None) => {
-            let check = check.map(|command| conflicts::Check {
+    if args.dry_run {
+        return preview_queue(engine, &names, args.json);
+    }
+    check_merge_names(engine, &names, args.force)?;
+    let queue = Queue {
+        remaining: names,
+        force: args.force,
+        merged: Vec::new(),
+        check: args.check.clone(),
+        check_timeout: args.check_timeout.unwrap_or(CHECK_TIMEOUT).as_secs(),
+    };
+    create_queue(engine, &queue)?;
+    run_queue(engine, queue, args.json)
+}
+
+/// Forget the pending conflicts of a merge.
+fn abort_merge(engine: &Engine, args: &MergeArgs) -> Result<()> {
+    let key = match (&args.workspaces[..], &args.out) {
+        ([one], None) => one.clone(),
+        ([a, b], Some(_)) => format!("{a}+{b}"),
+        _ => anyhow::bail!(
+            "usage: shadow merge <ws> --abort | shadow merge <ws1> <ws2> --out <new> --abort"
+        ),
+    };
+    check_leads(engine, &args.workspaces)?;
+    let aborted = conflicts::abort(engine, &key)?;
+    // A revert copy with conflicts is only for settling them: drop it with them.
+    let dropped = key.starts_with("revert-") && engine.find(&key).is_ok();
+    if dropped {
+        engine.drop(&key)?;
+    }
+    if args.json {
+        println!(
+            "{}",
+            json!({"merge": key, "aborted": aborted, "dropped": dropped})
+        );
+    } else if aborted {
+        let copy = if dropped { " and dropped its copy" } else { "" };
+        println!(
+            "{} aborted the merge of '{key}'{copy}; nothing was changed",
+            "✓".green()
+        );
+    } else {
+        println!("No conflicts pending for '{key}'.");
+    }
+    Ok(())
+}
+
+/// Merge one workspace into the project, or two into a new one.
+fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<()> {
+    let mergeable = || check_merge_names(engine, &args.workspaces, args.force);
+    if !args.dry_run {
+        mergeable()?;
+    }
+    let report = match (&args.workspaces[..], args.out.as_deref()) {
+        ([name], None) => {
+            let check = args.check.as_deref().map(|command| conflicts::Check {
                 command,
-                timeout: check_timeout,
+                timeout: args.check_timeout.unwrap_or(CHECK_TIMEOUT),
             });
-            conflicts::promote_checked(engine, &workspaces[0], dry_run, check.as_ref(), &|| {
-                check_merge_names(engine, workspaces, force, agent, chief)
-            })
-            .map_err(|e| again(e, "merge"))?
+            conflicts::promote_checked(engine, name, args.dry_run, check.as_ref(), &mergeable)
+                .map_err(|e| again(e, "merge"))?
         }
-        (2, Some(out)) => {
+        ([a, b], Some(out)) => {
             warn_if_large(engine);
-            crate::merger::conflicts::integrate(
-                engine,
-                &workspaces[0],
-                &workspaces[1],
-                out,
-                dry_run,
-            )?
+            conflicts::integrate(engine, a, b, out, args.dry_run)?
         }
-        (1, Some(_)) => anyhow::bail!("--out requires two source workspaces"),
-        (2, None) => anyhow::bail!("integration merge requires --out <new-workspace>"),
+        ([_], Some(_)) => anyhow::bail!("--out requires two source workspaces"),
         _ => anyhow::bail!("usage: shadow merge <ws> | shadow merge <ws1> <ws2> --out <new>"),
     };
     if let Some(result) = report.check.as_ref().filter(|c| !c.passed) {
         let note = check_note(result);
-        let ws = engine.find(&workspaces[0])?;
+        let ws = engine.find(&args.workspaces[0])?;
         if matches!(ws.state, Some(TaskState::Review | TaskState::Approved)) {
-            engine.demote(&ws, None, &note)?;
+            engine.send_back(&ws, None, &note, "demoted")?;
         }
-        if json {
+        if args.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
             std::process::exit(1);
         }
         print_check_output(result);
         anyhow::bail!("{note}; nothing was merged");
     }
-    if !dry_run && report.clean && out.is_none() {
-        engine.note_merged(&workspaces[0], agent, "merged into the project")?;
+    if !args.dry_run && report.clean && args.out.is_none() {
+        engine.note_merged(&args.workspaces[0])?;
     }
 
-    if json {
+    if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         // The report already says what conflicted; a second error object would not be one value.
         if !report.clean {
             std::process::exit(1);
         }
+        return Ok(());
     }
-    let verb = report.kind.as_str();
-    if dry_run {
-        if !json {
-            if report.clean {
-                println!(
-                    "would apply {} file(s), {} deletion(s)",
-                    report.written.len(),
-                    report.deleted.len(),
-                );
-                for p in &report.written {
-                    println!("  + {p}");
-                }
-                for p in &report.deleted {
-                    println!("  - {p}");
-                }
-            } else {
-                for c in &report.conflicts {
-                    println!("  ! {} would conflict", c.path);
-                }
-            }
-            println!("nothing was changed");
-        }
-        if report.clean {
-            return Ok(());
-        }
-        anyhow::bail!(
-            "{verb} would conflict in {} file(s)",
-            report.conflicts.len()
-        );
+    if args.dry_run {
+        return print_preview(&report);
     }
+    print_merge(&report)
+}
+
+/// Say what a dry run found; an error if the merge would conflict.
+fn print_preview(report: &MergeReport) -> Result<()> {
     if report.clean {
-        if json {
-            return Ok(());
-        }
-        let dest = report
-            .output_workspace
-            .as_deref()
-            .map(|w| format!(" into new workspace '{w}'"))
-            .unwrap_or_else(|| " into the project root".to_string());
         println!(
-            "{} {verb}: applied {} file(s), {} deletion(s){dest}",
+            "would apply {} file(s), {} deletion(s)",
+            report.written.len(),
+            report.deleted.len(),
+        );
+        for path in &report.written {
+            println!("  + {path}");
+        }
+        for path in &report.deleted {
+            println!("  - {path}");
+        }
+    }
+    for conflict in &report.conflicts {
+        println!("  ! {} would conflict", conflict.path);
+    }
+    println!("nothing was changed");
+    anyhow::ensure!(
+        report.clean,
+        "{} would conflict in {} file(s)",
+        report.kind.as_str(),
+        report.conflicts.len()
+    );
+    Ok(())
+}
+
+/// Say what a merge did; an error if it stopped at conflicts, so that scripts notice.
+fn print_merge(report: &MergeReport) -> Result<()> {
+    let verb = report.kind.as_str();
+    if report.clean {
+        let dest = match &report.output_workspace {
+            Some(name) => format!("new workspace '{name}'"),
+            None => "the project root".to_string(),
+        };
+        println!(
+            "{} {verb}: applied {} file(s), {} deletion(s) into {dest}",
             "✓".green(),
             report.written.len(),
             report.deleted.len(),
@@ -1730,39 +1679,38 @@ fn cmd_merge(
         return Ok(());
     }
 
-    let headless =
-        json || env::var_os("SHADOW_HEADLESS").is_some() || !std::io::stdout().is_terminal();
-    if headless {
-        if let Some(json) = &report.conflicts_json {
-            eprintln!("  conflicts manifest: {}", json.display());
-        }
-    } else {
-        for c in &report.conflicts {
-            eprintln!("  {} {}", "!".yellow(), c.path.bold());
-            for h in &c.hunks {
-                eprintln!(
-                    "      conflict at ours lines {}-{} vs theirs lines {}-{}",
-                    h.ours_start, h.ours_end, h.theirs_start, h.theirs_end
-                );
-            }
-            eprintln!("      staged with markers: {}", c.staged_path.display());
-            if let Some(cmd) = editor_suggestion(c) {
-                eprintln!("      resolve with: {cmd}");
-            }
-        }
-        if let Some(json) = &report.conflicts_json {
-            eprintln!("  conflicts manifest: {}", json.display());
-        }
+    let headless = env::var_os("SHADOW_HEADLESS").is_some() || !std::io::stdout().is_terminal();
+    if !headless {
+        report.conflicts.iter().for_each(print_conflict);
     }
-    // An error, so that scripts and agents see a non-zero exit status.
+    if let Some(path) = &report.conflicts_json {
+        eprintln!("  conflicts manifest: {}", path.display());
+    }
     anyhow::bail!(
         "{verb} aborted: {} conflicted file(s); target left untouched",
         report.conflicts.len()
     )
 }
 
+fn print_conflict(conflict: &FileConflict) {
+    eprintln!("  {} {}", "!".yellow(), conflict.path.bold());
+    for h in &conflict.hunks {
+        eprintln!(
+            "      conflict at ours lines {}-{} vs theirs lines {}-{}",
+            h.ours_start, h.ours_end, h.theirs_start, h.theirs_end
+        );
+    }
+    eprintln!(
+        "      staged with markers: {}",
+        conflict.staged_path.display()
+    );
+    if let Some(command) = editor_suggestion(conflict) {
+        eprintln!("      resolve with: {command}");
+    }
+}
+
 /// Build an editor invocation that jumps to the first conflicted hunk.
-fn editor_suggestion(conflict: &crate::merger::conflicts::FileConflict) -> Option<String> {
+fn editor_suggestion(conflict: &FileConflict) -> Option<String> {
     let editor = env::var("SHADOW_EDITOR")
         .or_else(|_| env::var("EDITOR"))
         .ok()?;
@@ -1789,15 +1737,13 @@ fn cmd_sync(
     clean_only: bool,
     all: bool,
     json: bool,
-    agent: Option<&str>,
-    chief: bool,
 ) -> Result<()> {
     if all {
-        return cmd_sync_all(engine, json, agent, chief);
+        return cmd_sync_all(engine, json);
     }
     let name = name.context("sync needs a workspace name, or --all")?;
     let ws = engine.find(name)?;
-    check_lead_or_owner(&ws, agent, chief)?;
+    engine.check_lead_or_owner(&ws)?;
     if clean_only {
         return cmd_sync_clean(engine, name, json);
     }
@@ -1857,7 +1803,7 @@ struct RevertArgs<'a> {
 fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<()> {
     let check = args.check.map(|command| conflicts::Check {
         command,
-        timeout: args.timeout.unwrap_or(Duration::from_secs(600)),
+        timeout: args.timeout.unwrap_or(CHECK_TIMEOUT),
     });
     let report = match (args.op, args.sync, args.name) {
         (Some(op), _, _) => {
@@ -1962,7 +1908,7 @@ fn cmd_sync_clean(engine: &Engine, name: &str, json: bool) -> Result<()> {
 }
 
 /// Clean-sync every idle active task; the ones that cannot sync cleanly are reported, not touched.
-fn cmd_sync_all(engine: &Engine, json: bool, agent: Option<&str>, chief: bool) -> Result<()> {
+fn cmd_sync_all(engine: &Engine, json: bool) -> Result<()> {
     let mut synced: Vec<(String, Vec<String>)> = Vec::new();
     let mut needs_sync: Vec<(String, Vec<String>)> = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
@@ -1971,7 +1917,7 @@ fn cmd_sync_all(engine: &Engine, json: bool, agent: Option<&str>, chief: bool) -
             continue;
         }
         // Stacked, frozen and busy tasks are refused by sync_clean, which reports them as skipped.
-        if let Err(e) = check_lead(&ws, agent, chief) {
+        if let Err(e) = engine.check_lead(&ws) {
             skipped.push((ws.name, e.to_string()));
             continue;
         }
