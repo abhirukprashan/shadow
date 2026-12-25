@@ -105,6 +105,11 @@ impl Workspace {
         self.reviews.max(1)
     }
 
+    /// Whether it was handed in and not sent back: its files are frozen for the reviewers.
+    pub fn in_review(&self) -> bool {
+        matches!(self.state, Some(TaskState::Review | TaskState::Approved))
+    }
+
     /// Append a note about a step taken by `by` (`None` for the leader).
     pub fn log(&mut self, by: Option<&str>, action: &str, text: &str) {
         self.notes.push(Note {

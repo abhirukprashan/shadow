@@ -165,21 +165,17 @@ pub(super) fn cmd_claim(engine: &Engine, args: &ClaimArgs) -> Result<Reply> {
         }
         give_up("nothing to claim", 3, args.json);
     };
-    let (path, review, sync) = match args.role {
+    let (path, review, synced, needs_sync) = match args.role {
         Seat::Reviewer => {
             let copy = engine.find(&review_copy_name(&ws.name, agent))?;
-            (copy.path, Some(copy.name), CleanSync::Updated(Vec::new()))
+            (copy.path, Some(copy.name), Vec::new(), Vec::new())
         }
         // Catch up with the project; a claim still succeeds when the task cannot sync now.
-        Seat::Worker => {
-            let sync = conflicts::sync_clean(engine, &ws.name)
-                .unwrap_or_else(|e| CleanSync::Conflicts(vec![format!("{e:#}")]));
-            (ws.path, None, sync)
-        }
-    };
-    let (synced, needs_sync) = match sync {
-        CleanSync::Updated(files) => (files, Vec::new()),
-        CleanSync::Conflicts(paths) => (Vec::new(), paths),
+        Seat::Worker => match conflicts::sync_clean(engine, &ws.name) {
+            Ok(CleanSync::Updated(files)) => (ws.path, None, files, Vec::new()),
+            Ok(CleanSync::Conflicts(paths)) => (ws.path, None, Vec::new(), paths),
+            Err(e) => (ws.path, None, Vec::new(), vec![format!("{e:#}")]),
+        },
     };
 
     let mut lines = vec![format!("claimed '{}' as {role}", ws.name)];

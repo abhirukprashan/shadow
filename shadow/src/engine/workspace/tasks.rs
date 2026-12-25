@@ -272,7 +272,7 @@ impl Engine {
     ) -> Result<Workspace> {
         check_line("summary", text)?;
         anyhow::ensure!(
-            matches!(ws.state, Some(TaskState::Review | TaskState::Approved)),
+            ws.in_review(),
             "'{}' is not in review; only a promoted task can be demoted",
             ws.name
         );
@@ -436,7 +436,7 @@ pub fn same(name: Option<&str>, agent: &str) -> bool {
 /// A task under review is frozen: its files are what the reviewers look at.
 pub fn check_unfrozen(ws: &Workspace) -> Result<()> {
     anyhow::ensure!(
-        !matches!(ws.state, Some(TaskState::Review | TaskState::Approved)),
+        !ws.in_review(),
         "'{}' is in review; it was promoted, wait for approve or demote",
         ws.name
     );

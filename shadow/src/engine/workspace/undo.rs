@@ -58,7 +58,9 @@ impl Engine {
 
         match undo {
             Undo::Create { name, merged } => self.undo_create(name, merged.clone())?,
-            Undo::Restore(before) => drop(self.restore(&before.id.to_string())?),
+            Undo::Restore(before) => {
+                self.restore(&before.id.to_string())?;
+            }
             Undo::Drop {
                 workspace,
                 children,

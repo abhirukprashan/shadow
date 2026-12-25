@@ -11,8 +11,8 @@ pub(super) enum Decision {
     Delete,
     Conflict {
         hunks: Vec<ConflictHunk>,
-        /// The file to resolve, when there is one to stage.
-        staged: Option<Blob>,
+        /// The file to resolve, when there is one.
+        file: Option<Blob>,
         fingerprint: String,
     },
 }
@@ -148,6 +148,18 @@ pub(super) struct Labels<'a> {
     pub theirs: &'a str,
 }
 
+impl Labels<'_> {
+    /// Whether `bytes` still has a marker line that shadow wrote for these names.
+    pub fn marked(self, bytes: &[u8]) -> bool {
+        let start = format!("<<<<<<< {}", self.ours);
+        let end = format!(">>>>>>> {}", self.theirs);
+        bytes.split(|b| *b == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            line == start.as_bytes() || line == end.as_bytes()
+        })
+    }
+}
+
 /// The three versions of a path; none where it does not exist.
 pub(super) struct Versions {
     pub base: Option<Blob>,
@@ -171,7 +183,7 @@ impl Versions {
 
     /// Both sides changed it, differently.
     fn combine(self, labels: Labels, fingerprint: String) -> Decision {
-        let (staged, hunks) = match self.merge_content(labels) {
+        let (file, hunks) = match self.merge_content(labels) {
             Some((blob, hunks)) if hunks.is_empty() => {
                 return Decision::Write(Content::Bytes(blob));
             }
@@ -181,7 +193,7 @@ impl Versions {
         };
         Decision::Conflict {
             hunks,
-            staged,
+            file,
             fingerprint,
         }
     }
@@ -212,7 +224,10 @@ impl Versions {
             self.ours.as_ref()?,
             self.theirs.as_ref()?,
         );
-        (base.bytes == theirs.bytes).then(|| restyle(&ours.bytes, &base.bytes, &theirs.bytes))?
+        if base.bytes != theirs.bytes {
+            return None;
+        }
+        restyle(&ours.bytes, &base.bytes, &theirs.bytes)
     }
 
     /// The merged file. An existing project file keeps its own permissions, e.g. a private 0600.

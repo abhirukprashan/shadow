@@ -149,7 +149,7 @@ fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<Reply> {
     if let Some(result) = report.check.as_ref().filter(|c| !c.passed) {
         let note = check_note(result);
         let ws = engine.find(&args.workspaces[0])?;
-        if promoted(&ws) {
+        if ws.in_review() {
             engine.send_back(&ws, None, &note, "demoted")?;
         }
         if !args.json {
@@ -397,13 +397,12 @@ fn cmd_sync_all(engine: &Engine) -> Result<Reply> {
             )),
         }
     }
-    let rows = |entries: &[(serde_json::Value, String)]| -> serde_json::Value {
-        entries.iter().map(|(row, _)| row.clone()).collect()
-    };
-    let json = json!({"synced": rows(&synced), "needs_sync": rows(&needs_sync), "skipped": rows(&skipped)});
-    let entries = [synced, needs_sync, skipped].concat();
-    let lines: Vec<String> = entries.into_iter().map(|(_, line)| line).collect();
-    Ok(Reply::new(json, lines.join("\n")))
+    let [synced, needs_sync, skipped]: [(Vec<_>, Vec<_>); 3] =
+        [synced, needs_sync, skipped].map(|entries| entries.into_iter().unzip());
+    Ok(Reply::new(
+        json!({"synced": synced.0, "needs_sync": needs_sync.0, "skipped": skipped.0}),
+        [synced.1, needs_sync.1, skipped.1].concat().join("\n"),
+    ))
 }
 
 /// Name the command to repeat after a check stopped a merge or a revert.
@@ -432,7 +431,9 @@ pub(super) fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<Reply> {
         None => conflicts::revert(engine, what, check.as_ref()),
     }
     .map_err(|e| again(e, "revert"))?;
-    if let (false, Some(copy)) = (report.clean, &report.conflict_workspace) {
+    if let Some(copy) = &report.conflict_workspace
+        && !report.clean
+    {
         let files: Vec<&str> = report.conflicts.iter().map(|c| c.path.as_str()).collect();
         return Ok(Reply::list(&report, Vec::new())?.failed(format!(
             "the revert conflicts with the project in {}; nothing was reverted. Resolve them with \

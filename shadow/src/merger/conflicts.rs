@@ -164,18 +164,6 @@ fn fingerprint(
     sha256(format!("{path}\0{inputs:?}").as_bytes())
 }
 
-/// Whether `bytes` still has the marker lines shadow wrote for these two labels.
-fn has_conflict_markers(bytes: &[u8], ours_label: &str, theirs_label: &str) -> bool {
-    let (start, end) = (
-        format!("<<<<<<< {ours_label}"),
-        format!(">>>>>>> {theirs_label}"),
-    );
-    bytes.split(|b| *b == b'\n').any(|line| {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        line == start.as_bytes() || line == end.as_bytes()
-    })
-}
-
 /// The project's rules leave out files that the workspace changed.
 #[derive(Debug)]
 pub struct LeftOut(String);
@@ -280,13 +268,7 @@ struct Side<'a> {
 }
 
 impl Side<'_> {
-    fn decide(
-        &self,
-        root: &Path,
-        path: &str,
-        theirs: &Theirs,
-        theirs_label: &str,
-    ) -> Result<Decision> {
+    fn decide(&self, root: &Path, path: &str, theirs: &Theirs, labels: Labels) -> Result<Decision> {
         let dir = Path::new(&self.ws.path);
         let (base, ours) = (self.base.get(path), self.files.get(path));
         let is_theirs = |entry| identity(theirs.entry.as_ref()) == identity(entry);
@@ -305,10 +287,6 @@ impl Side<'_> {
             base: read_listed(&self.base_dir, path, base)?,
             ours: read_listed(dir, path, ours)?,
             theirs: theirs.read(root, path)?,
-        };
-        let labels = Labels {
-            ours: &self.ws.name,
-            theirs: theirs_label,
         };
         Ok(versions.merge(labels, fingerprint(path, base, ours, theirs.entry.as_ref())))
     }
@@ -337,21 +315,24 @@ fn merge_onto(
         merger::sanitize_rel(path)?;
     }
 
-    let label = |prior: Option<&Decision>| prior.map_or("root", |_| prior_label);
+    let labels = |prior: Option<&Decision>| Labels {
+        ours: &ws.name,
+        theirs: prior.map_or("root", |_| prior_label),
+    };
     let merged = paths
         .into_par_iter()
         // An unresolved conflict has no content to merge onto yet.
         .filter(|path| !matches!(prior.get(path), Some(Decision::Conflict { .. })))
         .map(|path| {
             let theirs = Theirs::new(engine.root(), &path, prior.get(&path))?;
-            let decision = side.decide(engine.root(), &path, &theirs, label(theirs.prior))?;
+            let decision = side.decide(engine.root(), &path, &theirs, labels(theirs.prior))?;
             Ok((path, decision, theirs.entry))
         })
         .collect::<Result<Vec<_>>>()?;
 
     for (path, decision, entry) in merged {
         let before = prior.get(&path);
-        let decision = apply_saved_edit(engine, &path, decision, &ws.name, label(before), used)?;
+        let decision = apply_saved_edit(engine, &path, decision, labels(before), used)?;
         if before.is_none() {
             used.root.insert(path.clone(), entry);
         }
@@ -384,12 +365,12 @@ pub fn promote_checked(
     let mut attempt = 1;
     loop {
         let result = merge_held(engine, &ws, mode);
-        let stop = match result
-            .as_ref()
-            .map_err(|e| e.downcast_ref::<CheckStopped>())
-        {
-            Err(Some(stop)) if stop.changed => stop,
-            _ => return result,
+        let stop = match &result {
+            Err(e) => e.downcast_ref::<CheckStopped>().filter(|s| s.changed),
+            Ok(_) => None,
+        };
+        let Some(stop) = stop else {
+            return result;
         };
         if attempt == CHECK_ATTEMPTS {
             return Err(CheckStopped::stop(format!(
@@ -549,9 +530,9 @@ impl Plan<'_> {
             let (hunks, file, fingerprint) = match decision {
                 Decision::Conflict {
                     hunks,
-                    staged,
+                    file,
                     fingerprint,
-                } => (hunks.clone(), staged.as_ref(), fingerprint.clone()),
+                } => (hunks.clone(), file.as_ref(), fingerprint.clone()),
                 Decision::Write(_) if clashes.contains(path.as_str()) => {
                     let mut hunks = binary_hunks();
                     hunks[0].ours_snippet = "<a file and a folder have the same name>".into();

@@ -66,8 +66,8 @@ pub struct SyncReport {
     pub conflicts: Vec<String>,
 }
 
-/// Refuse while files of `ws`, which the caller calls `name`, still have conflict markers.
-fn check_sync_resolved(ws: &Workspace, name: &str) -> Result<()> {
+/// Refuse while files of `ws` still have conflict markers from a sync.
+fn check_sync_resolved(ws: &Workspace) -> Result<()> {
     let mut left = Vec::new();
     for rel in sync_listing(ws)? {
         merger::sanitize_rel(&rel)?;
@@ -78,7 +78,8 @@ fn check_sync_resolved(ws: &Workspace, name: &str) -> Result<()> {
     }
     anyhow::ensure!(
         left.is_empty(),
-        "'{name}' has sync conflicts; resolve the sync conflicts in {} first",
+        "'{}' has sync conflicts; resolve the sync conflicts in {} first",
+        ws.name,
         left.join(", ")
     );
     Ok(())
@@ -86,7 +87,7 @@ fn check_sync_resolved(ws: &Workspace, name: &str) -> Result<()> {
 
 /// Refuse a merge while sync conflicts of `ws` are unresolved; once none are, forget them.
 pub(super) fn sync_guard(ws: &Workspace) -> Result<()> {
-    check_sync_resolved(ws, &ws.name)?;
+    check_sync_resolved(ws)?;
     let _ = fs::remove_file(Path::new(&ws.path).join(SYNC_CONFLICTS));
     Ok(())
 }
@@ -139,7 +140,7 @@ fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
              started from the project"
         );
     }
-    check_sync_resolved(&ws, name)?;
+    check_sync_resolved(&ws)?;
     let (root, ws_dir) = (engine.root(), PathBuf::from(&ws.path));
     let base_dir = engine.baseline_dir(&ws);
     let before = engine.baseline(&ws)?;
@@ -163,7 +164,7 @@ fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
         let decision = if blocked(&ws_dir, &path) {
             Decision::Conflict {
                 hunks: binary_hunks(),
-                staged: None,
+                file: None,
                 fingerprint,
             }
         } else {
@@ -259,14 +260,13 @@ impl SyncPlan {
                 Decision::Delete => remove_entry(ws_dir, path)?,
                 // A file with markers replaces the workspace file.
                 Decision::Conflict {
-                    staged: Some(staged),
-                    ..
-                } if has_marker_line(&staged.bytes) => {
+                    file: Some(marked), ..
+                } if has_marker_line(&marked.bytes) => {
                     // Kept for `resolve --take workspace`, before the markers replace it.
                     if let Some(own) = Blob::read(ws_dir, path)? {
                         own.write(&ws_dir.join(SYNC_SIDES), path)?;
                     }
-                    staged.write(ws_dir, path)?;
+                    marked.write(ws_dir, path)?;
                 }
                 // Anything else (binary, link) stays, with its old baseline, so that a merge
                 // conflicts again.

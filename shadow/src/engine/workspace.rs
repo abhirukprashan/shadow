@@ -166,8 +166,12 @@ impl Engine {
                 continue;
             }
             let id = dir.file_name().to_string_lossy().into_owned();
-            let op = self.latest_op(|op| op.id.to_string() == id)?;
-            let Some((op, undo)) = op.and_then(|op| Some((op.id, op.undo?))) else {
+            let Some(OperationLog {
+                id: op,
+                undo: Some(undo),
+                ..
+            }) = self.latest_op(|op| op.id.to_string() == id)?
+            else {
                 // Killed before anything was changed.
                 fs::remove_file(&marker)?;
                 continue;

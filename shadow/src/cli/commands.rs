@@ -217,11 +217,6 @@ fn tag_list(tags: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Whether a task was handed to review and not sent back: its files are frozen.
-pub(super) fn promoted(ws: &Workspace) -> bool {
-    matches!(ws.state, Some(TaskState::Review | TaskState::Approved))
-}
-
 pub(super) fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();

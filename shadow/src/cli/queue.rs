@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-use crate::cli::commands::{Reply, promoted, shorten};
+use crate::cli::commands::{Reply, shorten};
 use crate::engine::workspace::{Engine, check_not_copy};
 use crate::merger::conflicts;
 use crate::storage::models::{TaskState, Workspace, WorkspaceStatus};
@@ -341,7 +341,7 @@ fn merge_next(
     let mode = conflicts::Mode::Apply(check.as_ref());
     let report = match conflicts::promote_checked(engine, name, mode, &mergeable) {
         // Only its worker can move or undo the files, so the tasks behind it go on.
-        Err(e) if e.is::<conflicts::LeftOut>() && promoted(&engine.find(name)?) => {
+        Err(e) if e.is::<conflicts::LeftOut>() && engine.find(name)?.in_review() => {
             return Ok(Outcome::SentBack(note_text(&format!("{e:#}"))));
         }
         result => result?,
@@ -353,7 +353,7 @@ fn merge_next(
             let ws = engine.find(name)?;
             let text = format!("`{}` exited {}", result.command, result.exit_code);
             engine.log_event("check_failed", &ws, None, &text);
-            if promoted(&ws) {
+            if ws.in_review() {
                 return Ok(Outcome::SentBack(note));
             }
             print_check_output(result);

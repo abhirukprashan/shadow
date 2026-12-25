@@ -38,13 +38,19 @@ pub struct CheckStopped {
 
 impl CheckStopped {
     pub fn stop(message: String) -> anyhow::Error {
-        let changed = false;
-        Self { message, changed }.into()
+        Self {
+            message,
+            changed: false,
+        }
+        .into()
     }
 
     pub(super) fn changed(message: String) -> anyhow::Error {
-        let changed = true;
-        Self { message, changed }.into()
+        Self {
+            message,
+            changed: true,
+        }
+        .into()
     }
 }
 
@@ -61,21 +67,21 @@ impl std::error::Error for CheckStopped {}
 struct Inputs {
     sources: Vec<Manifest>,
     root: Manifest,
-    states: Vec<Option<Option<TaskState>>>,
+    states: Vec<(Uuid, Option<TaskState>)>,
 }
 
 impl Inputs {
     fn read(engine: &Engine, sources: &[&Workspace]) -> Result<Self> {
         // By id: a revert copy is internal, so `find` would not see it.
-        let all = engine.db().workspaces()?;
-        let state = |ws: &&Workspace| all.iter().find(|w| w.id == ws.id).map(|w| w.state);
+        let mut all = engine.db().workspaces()?;
+        all.retain(|w| sources.iter().any(|source| source.id == w.id));
         Ok(Self {
             root: snapshot::compute(engine.root())?,
             sources: sources
                 .iter()
                 .map(|ws| snapshot::compute(Path::new(&ws.path)))
                 .collect::<Result<_>>()?,
-            states: sources.iter().map(state).collect(),
+            states: all.iter().map(|w| (w.id, w.state)).collect(),
         })
     }
 }

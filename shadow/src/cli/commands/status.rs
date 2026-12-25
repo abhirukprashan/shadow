@@ -133,7 +133,7 @@ fn about(ws: &Workspace) -> Vec<String> {
     about.extend(ws.description.as_ref().map(|d| shorten(d, 60)));
     if let Some(state) = ws.state {
         let mut note = state.as_str().to_string();
-        if promoted(ws) {
+        if ws.in_review() {
             note += &format!(" approvals {}/{}", ws.approvals.len(), ws.reviews_needed());
         }
         if let Some(at) = ws.state_at {

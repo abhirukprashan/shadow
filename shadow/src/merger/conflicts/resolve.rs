@@ -278,14 +278,11 @@ pub(super) fn apply_saved_edit(
     engine: &Engine,
     path: &str,
     mut decision: Decision,
-    ours_label: &str,
-    theirs_label: &str,
+    labels: Labels,
     used: &mut Used,
 ) -> Result<Decision> {
     let Decision::Conflict {
-        staged,
-        fingerprint,
-        ..
+        file, fingerprint, ..
     } = &mut decision
     else {
         return Ok(decision);
@@ -293,8 +290,8 @@ pub(super) fn apply_saved_edit(
     let Some(saved) = Blob::read(&engine.resolutions_dir().join(&*fingerprint), path)? else {
         return Ok(decision);
     };
-    if has_conflict_markers(&saved.bytes, ours_label, theirs_label) {
-        *staged = Some(saved);
+    if labels.marked(&saved.bytes) {
+        *file = Some(saved);
         return Ok(decision);
     }
     used.resolutions.push(fingerprint.clone());

@@ -78,7 +78,8 @@ fn take_back(
             merged: Some(_), ..
         }) => {
             let merged = snapshot::compute(&engine.undo_dir(op.id).join("merged"))?;
-            in_place(engine, op.id, name, merged.into_keys().collect(), "root")
+            let ws = engine.find(name)?;
+            in_place(engine, op.id, &ws, merged.into_keys().collect(), "root")
         }
         Some(Undo::Sync {
             workspace,
@@ -92,7 +93,7 @@ fn take_back(
                 "that sync was of an earlier workspace named '{}'",
                 workspace.name
             );
-            let report = in_place(engine, op.id, name, paths, "ws")?;
+            let report = in_place(engine, op.id, &ws, paths, "ws")?;
             // The baseline goes back too, or the next merge would write the old files over the project.
             engine.restore_baseline(op.id, &ws, &report.written, &baseline)?;
             Ok(report)
@@ -101,19 +102,18 @@ fn take_back(
     }
 }
 
-/// Revert `paths` in workspace `name`: base is what operation `id` wrote, ours the workspace
+/// Revert `paths` in `ws`: base is what operation `id` wrote, ours the workspace
 /// now, theirs what it found, in the folder `found` of its undo data. Changes nothing if a
 /// path overlaps.
 fn in_place(
     engine: &Engine,
     id: Uuid,
-    name: &str,
+    ws: &Workspace,
     paths: Vec<String>,
     found: &str,
 ) -> Result<MergeReport> {
-    let ws = engine.find(name)?;
-    check_unfrozen(&ws)?;
-    engine.check_idle(&ws)?;
+    check_unfrozen(ws)?;
+    engine.check_idle(ws)?;
     let undo = engine.undo_dir(id);
     let stage = undo.join("stage");
     let _ = fs::remove_dir_all(&stage);
@@ -122,7 +122,8 @@ fn in_place(
     let overlaps = overlaps?;
     anyhow::ensure!(
         overlaps.is_empty(),
-        "cannot revert in '{name}': {} changed since; nothing was changed",
+        "cannot revert in '{}': {} changed since; nothing was changed",
+        ws.name,
         overlaps.join(", ")
     );
     Ok(MergeReport {
