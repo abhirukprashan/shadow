@@ -144,18 +144,10 @@ fn merge_in_place(
             Blob::read(dir, rel)?,
             Blob::read(theirs, rel)?,
         );
-        match merge_path(
-            rel,
-            b,
-            o,
-            t,
-            "workspace",
-            "before",
-            Uuid::new_v4().to_string(),
-        ) {
-            Decision::Write(path, content) => writes.push((path, content)),
-            Decision::Delete(path) => deletes.push(path),
-            Decision::Conflict(..) => overlaps.push(rel.clone()),
+        match merge_path(b, o, t, "workspace", "before", Uuid::new_v4().to_string()) {
+            Decision::Write(content) => writes.push((rel.clone(), content)),
+            Decision::Delete => deletes.push(rel.clone()),
+            Decision::Conflict { .. } => overlaps.push(rel.clone()),
         }
     }
     if !overlaps.is_empty() {

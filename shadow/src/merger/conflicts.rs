@@ -140,10 +140,14 @@ impl MergeReport {
 
 /// What to do with a single path.
 enum Decision {
-    Write(String, Content),
-    Delete(String),
-    /// Path, hunks, content to stage, fingerprint.
-    Conflict(String, Vec<ConflictHunk>, Option<Blob>, String),
+    Write(Content),
+    Delete,
+    Conflict {
+        hunks: Vec<ConflictHunk>,
+        /// The file to resolve, when there is one to stage.
+        staged: Option<Blob>,
+        fingerprint: String,
+    },
 }
 
 /// What a merge writes: bytes it built, or a file to copy without loading it.
@@ -301,13 +305,12 @@ fn as_lf(text: &str, unify: bool) -> Cow<'_, str> {
 }
 
 fn merge_path(
-    path: &str,
     base: Option<Blob>,
     ours: Option<Blob>,
     theirs: Option<Blob>,
     ours_label: &str,
     theirs_label: &str,
-    id: String,
+    fingerprint: String,
 ) -> Decision {
     // An existing project file keeps its own permissions, e.g. a private 0600.
     let mode = [&theirs, &ours]
@@ -332,9 +335,9 @@ fn merge_path(
                     _ => None,
                 };
                 let bytes = restyled.unwrap_or_else(|| b.bytes.clone());
-                Decision::Write(path.to_string(), Content::Bytes(with_mode(b.kind, bytes)))
+                Decision::Write(Content::Bytes(with_mode(b.kind, bytes)))
             }
-            None => Decision::Delete(path.to_string()),
+            None => Decision::Delete,
         };
     }
 
@@ -358,14 +361,22 @@ fn merge_path(
             let kind = pick(base_kind, o.kind, t.kind).unwrap_or(o.kind);
             let blob = with_mode(kind, bytes);
             return match conflicts.is_empty() {
-                true => Decision::Write(path.to_string(), Content::Bytes(blob)),
-                false => Decision::Conflict(path.to_string(), conflicts, Some(blob), id),
+                true => Decision::Write(Content::Bytes(blob)),
+                false => Decision::Conflict {
+                    hunks: conflicts,
+                    staged: Some(blob),
+                    fingerprint,
+                },
             };
         }
     }
 
     // Nothing to combine line by line: keep our version for inspection.
-    Decision::Conflict(path.to_string(), binary_hunks(), ours, id)
+    Decision::Conflict {
+        hunks: binary_hunks(),
+        staged: ours,
+        fingerprint,
+    }
 }
 
 /// Merge base, ours and theirs line by line; none if one of them is not text.
@@ -474,7 +485,7 @@ fn take_ours(
     root: &Path,
 ) -> Result<Decision> {
     let Some(entry) = ours else {
-        return Ok(Decision::Delete(path.to_string()));
+        return Ok(Decision::Delete);
     };
     let rel = snapshot::rel_path(path);
     let source = ours_dir.join(&rel);
@@ -497,7 +508,88 @@ fn take_ours(
             mode,
         },
     };
-    Ok(Decision::Write(path.to_string(), content))
+    Ok(Decision::Write(content))
+}
+
+/// What a workspace's version of a path is merged with: the project's file, or what an
+/// earlier workspace of the same merge made of it.
+struct Theirs<'a> {
+    entry: Option<FileEntry>,
+    prior: Option<&'a Decision>,
+}
+
+impl<'a> Theirs<'a> {
+    fn new(root: &Path, path: &str, prior: Option<&'a Decision>) -> Result<Self> {
+        let entry = match prior {
+            None => merger::current(root, path)?,
+            Some(Decision::Write(Content::File { entry, .. })) => Some(entry.clone()),
+            Some(Decision::Write(Content::Bytes(blob))) => Some(FileEntry {
+                size: blob.bytes.len() as u64,
+                hash: sha256(&blob.bytes),
+                kind: blob.kind,
+                mtime: None,
+            }),
+            Some(_) => None,
+        };
+        Ok(Self { entry, prior })
+    }
+
+    fn read(&self, root: &Path, path: &str) -> Result<Option<Blob>> {
+        match self.prior {
+            None => read_listed(root, path, self.entry.as_ref()),
+            Some(Decision::Write(content)) => content.read().map(Some),
+            Some(_) => Ok(None),
+        }
+    }
+}
+
+/// A path the manifest does not list is absent, even if a link out of the project is there.
+fn read_listed(dir: &Path, path: &str, entry: Option<&FileEntry>) -> Result<Option<Blob>> {
+    match entry {
+        Some(_) => Blob::read(dir, path),
+        None => Ok(None),
+    }
+}
+
+/// A workspace being merged: its files, and the ones it started from.
+struct Side<'a> {
+    ws: &'a Workspace,
+    files: Manifest,
+    base_dir: PathBuf,
+    base: Manifest,
+}
+
+impl Side<'_> {
+    fn decide(
+        &self,
+        root: &Path,
+        path: &str,
+        theirs: &Theirs,
+        theirs_label: &str,
+    ) -> Result<Decision> {
+        let dir = Path::new(&self.ws.path);
+        let (base, ours) = (self.base.get(path), self.files.get(path));
+        let is_theirs = |entry| identity(theirs.entry.as_ref()) == identity(entry);
+
+        // Only the workspace changed the path (or both made the same change), so its file
+        // is the result.
+        if theirs.prior.is_none()
+            && (is_theirs(base) || is_theirs(ours))
+            && ours.is_none_or(|e| e.kind != Kind::Symlink)
+        {
+            // The project still has the workspace's base, so its line endings win.
+            let base_dir = (base.is_some() && is_theirs(base)).then_some(self.base_dir.as_path());
+            return take_ours(path, ours, dir, base_dir, root);
+        }
+        Ok(merge_path(
+            read_listed(&self.base_dir, path, base)?,
+            read_listed(dir, path, ours)?,
+            theirs.read(root, path)?,
+            &self.ws.name,
+            theirs_label,
+            fingerprint(path, base, ours, theirs.entry.as_ref()),
+        ))
+    }
 }
 
 /// Decide every path that `ws` changed since its baseline.
@@ -511,79 +603,36 @@ fn merge_onto(
     prior_label: &str,
     used: &mut Used,
 ) -> Result<BTreeMap<String, Decision>> {
-    let base_dir = engine.baseline_dir(ws);
-    let ours_dir = Path::new(&ws.path);
-    let base = engine.baseline(ws)?;
-    let ours = engine.workspace_manifest(ws)?;
-    let paths = changed_paths(engine, ws, &base, &ours)?;
-
+    let side = Side {
+        ws,
+        files: engine.workspace_manifest(ws)?,
+        base_dir: engine.baseline_dir(ws),
+        base: engine.baseline(ws)?,
+    };
+    let paths = changed_paths(engine, ws, &side.base, &side.files)?;
     // The manifest is a plain file: check its paths before using them.
-    for p in &paths {
-        merger::sanitize_rel(p)?;
+    for path in &paths {
+        merger::sanitize_rel(path)?;
     }
 
+    let label = |prior: Option<&Decision>| prior.map_or("root", |_| prior_label);
     let merged = paths
         .into_par_iter()
         // An unresolved conflict has no content to merge onto yet.
-        .filter(|path| !matches!(prior.get(path), Some(Decision::Conflict(..))))
+        .filter(|path| !matches!(prior.get(path), Some(Decision::Conflict { .. })))
         .map(|path| {
-            let root = engine.root();
-            let (be, oe) = (base.get(&path), ours.get(&path));
-            let (te, theirs_label) = match prior.get(&path) {
-                Some(Decision::Write(_, Content::Bytes(blob))) => {
-                    let entry = FileEntry {
-                        size: blob.bytes.len() as u64,
-                        hash: sha256(&blob.bytes),
-                        kind: blob.kind,
-                        mtime: None,
-                    };
-                    (Some(entry), prior_label)
-                }
-                Some(Decision::Write(_, Content::File { entry, .. })) => {
-                    (Some(entry.clone()), prior_label)
-                }
-                Some(_) => (None, prior_label),
-                None => (merger::current(root, &path)?, "root"),
-            };
-            let from_root = (!prior.contains_key(&path)).then(|| te.clone());
-
-            // Only the workspace changed the path (or both made the same change), so its file is the result.
-            let theirs_unchanged =
-                identity(te.as_ref()) == identity(be) || identity(te.as_ref()) == identity(oe);
-            if !prior.contains_key(&path)
-                && theirs_unchanged
-                && oe.is_none_or(|e| e.kind != Kind::Symlink)
-            {
-                // The project still has the workspace's base, so its line endings win.
-                let base_dir = (be.is_some() && identity(te.as_ref()) == identity(be))
-                    .then_some(base_dir.as_path());
-                let decision = take_ours(&path, oe, ours_dir, base_dir, root)?;
-                return Ok((path, decision, from_root, theirs_label));
-            }
-
-            // A path the manifest does not list is absent, even if a link out of the project is there.
-            let read = |dir: &Path, entry: Option<&FileEntry>| match entry {
-                Some(_) => Blob::read(dir, &path),
-                None => Ok(None),
-            };
-            let b = read(&base_dir, be)?;
-            let o = read(ours_dir, oe)?;
-            let t = match prior.get(&path) {
-                Some(Decision::Write(_, content)) => Some(content.read()?),
-                Some(_) => None,
-                None => read(root, te.as_ref())?,
-            };
-            let id = fingerprint(&path, be, oe, te.as_ref());
-            let decision = merge_path(&path, b, o, t, &ws.name, theirs_label, id);
-            Ok((path, decision, from_root, theirs_label))
+            let theirs = Theirs::new(engine.root(), &path, prior.get(&path))?;
+            let decision = side.decide(engine.root(), &path, &theirs, label(theirs.prior))?;
+            Ok((path, decision, theirs.entry))
         })
         .collect::<Result<Vec<_>>>()?;
 
-    for (path, decision, from_root, theirs_label) in merged {
-        if let Some(entry) = from_root {
+    for (path, decision, entry) in merged {
+        let before = prior.get(&path);
+        let decision = apply_saved_edit(engine, &path, decision, &ws.name, label(before), used)?;
+        if before.is_none() {
             used.root.insert(path.clone(), entry);
         }
-        let decision = apply_saved_edit(engine, decision, &ws.name, theirs_label, used)?;
         prior.insert(path, decision);
     }
     Ok(prior)
@@ -726,11 +775,11 @@ impl Plan<'_> {
     /// The paths it writes and the paths it deletes.
     fn paths(&self) -> (Vec<String>, Vec<String>) {
         let (mut writes, mut deletes) = (Vec::new(), Vec::new());
-        for decision in self.decisions.values() {
+        for (path, decision) in &self.decisions {
             match decision {
-                Decision::Write(path, _) => writes.push(path.clone()),
-                Decision::Delete(path) => deletes.push(path.clone()),
-                Decision::Conflict(..) => {}
+                Decision::Write(_) => writes.push(path.clone()),
+                Decision::Delete => deletes.push(path.clone()),
+                Decision::Conflict { .. } => {}
             }
         }
         (writes, deletes)
@@ -782,8 +831,8 @@ fn finalize(
         });
     }
 
-    for decision in plan.decisions.values() {
-        if let Decision::Write(path, content) = decision {
+    for (path, decision) in &plan.decisions {
+        if let Decision::Write(content) = decision {
             content.write(&staging, path)?;
         }
     }
@@ -829,9 +878,9 @@ fn stage_conflicts(plan: &Plan, writes: &[String], staging: &Path) -> Result<Vec
         .collect();
 
     let mut conflicts = Vec::new();
-    for decision in plan.decisions.values() {
+    for (path, decision) in &plan.decisions {
         match decision {
-            Decision::Write(path, _) if clashes.contains(path.as_str()) => {
+            Decision::Write(_) if clashes.contains(path.as_str()) => {
                 let mut hunks = binary_hunks();
                 hunks[0].ours_snippet = "<a file and a folder have the same name>".into();
                 conflicts.push(FileConflict {
@@ -842,7 +891,11 @@ fn stage_conflicts(plan: &Plan, writes: &[String], staging: &Path) -> Result<Vec
                     staged_hash: None,
                 });
             }
-            Decision::Conflict(path, hunks, staged, fingerprint) => {
+            Decision::Conflict {
+                hunks,
+                staged,
+                fingerprint,
+            } => {
                 if let Some(blob) = staged {
                     blob.write(staging, path)?;
                 }

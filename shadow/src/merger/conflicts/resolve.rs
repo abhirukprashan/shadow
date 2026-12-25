@@ -279,23 +279,33 @@ pub(super) fn save_staged_edits(engine: &Engine, key: &str) -> Result<()> {
 /// is staged again as it was left.
 pub(super) fn apply_saved_edit(
     engine: &Engine,
+    path: &str,
     decision: Decision,
     ours_label: &str,
     theirs_label: &str,
     used: &mut Used,
 ) -> Result<Decision> {
-    let Decision::Conflict(path, hunks, staged, fp) = decision else {
+    let Decision::Conflict {
+        hunks,
+        staged,
+        fingerprint,
+    } = decision
+    else {
         return Ok(decision);
     };
-    let saved = Blob::read(&engine.resolutions_dir().join(&fp), &path)?;
-    Ok(match saved {
-        Some(saved) if has_conflict_markers(&saved.bytes, ours_label, theirs_label) => {
-            Decision::Conflict(path, hunks, Some(saved), fp)
+    let saved = Blob::read(&engine.resolutions_dir().join(&fingerprint), path)?;
+    let staged = match saved {
+        Some(saved) if !has_conflict_markers(&saved.bytes, ours_label, theirs_label) => {
+            used.resolutions.push(fingerprint);
+            return Ok(Decision::Write(Content::Bytes(saved)));
         }
-        Some(saved) => {
-            used.resolutions.push(fp);
-            Decision::Write(path, Content::Bytes(saved))
-        }
-        None => Decision::Conflict(path, hunks, staged, fp),
+        // Edited, but not finished.
+        Some(saved) => Some(saved),
+        None => staged,
+    };
+    Ok(Decision::Conflict {
+        hunks,
+        staged,
+        fingerprint,
     })
 }

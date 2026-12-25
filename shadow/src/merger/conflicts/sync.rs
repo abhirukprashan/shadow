@@ -40,24 +40,27 @@ pub(super) fn take_sync_side(
         blob.write(&dir, path)?;
     }
     let _ = fs::remove_file(dir.join(SYNC_SIDES).join(snapshot::rel_path(path)));
-    let left: Vec<String> = sync_listing(ws)?
-        .into_iter()
-        .filter(|p| p != path)
-        .collect();
-    if left.is_empty() {
-        let _ = fs::remove_file(dir.join(SYNC_CONFLICTS));
+    let mut left = sync_listing(ws)?;
+    left.retain(|p| p != path);
+    list_conflicts(&dir, &left)
+}
+
+/// Write down the conflicts a sync left in the workspace at `dir`, or forget them when none are.
+fn list_conflicts(dir: &Path, conflicts: &[String]) -> Result<()> {
+    let listing = dir.join(SYNC_CONFLICTS);
+    if conflicts.is_empty() {
+        let _ = fs::remove_file(listing);
         let _ = fs::remove_dir_all(dir.join(SYNC_SIDES));
-    } else {
-        crate::co_w::fs_utils::write_atomic(
-            &dir.join(SYNC_CONFLICTS),
-            &serde_json::to_vec(&left)?,
-        )?;
+        return Ok(());
     }
-    Ok(())
+    Ok(fs_utils::write_atomic(
+        &listing,
+        &serde_json::to_vec(conflicts)?,
+    )?)
 }
 
 /// What a sync did: the paths it updated and the ones it left in conflict.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct SyncReport {
     pub updated: Vec<String>,
     pub conflicts: Vec<String>,
@@ -110,13 +113,20 @@ pub(super) fn remove_entry(dir: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
-/// What a sync would do, decided per path.
+/// What a sync will do.
 struct SyncPlan {
     ws: Workspace,
+    /// The baseline before it, without the paths ignored since.
     before: Manifest,
-    project: Manifest,
-    paths: Vec<String>,
-    plan: Vec<(String, Decision, Option<Blob>)>,
+    steps: Vec<Step>,
+}
+
+/// One path of a sync.
+struct Step {
+    path: String,
+    decision: Decision,
+    /// The project's file, which becomes the workspace's baseline.
+    theirs: Option<(Blob, FileEntry)>,
 }
 
 fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
@@ -148,62 +158,45 @@ fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
 
     // Untouched files that the project only hides keep their baseline, or they would look added.
     let (rules, mut seen) = (cow::ignore_rules(root), Default::default());
-    let paths: Vec<String> = snapshot::diff(&before, &project)
-        .into_iter()
-        .map(|c| c.path)
-        .filter(|rel| !cow::in_generated(root, &rules, rel, &mut seen))
-        .collect();
-    let mut plan = Vec::new();
-    for rel in &paths {
-        merger::sanitize_rel(rel)?;
-        let theirs = Blob::read(root, rel)?;
-        let id = fingerprint(rel, before.get(rel), ours.get(rel), project.get(rel));
-        if blocked(&ws_dir, rel) {
-            plan.push((
-                rel.clone(),
-                Decision::Conflict(rel.clone(), binary_hunks(), None, id),
-                theirs,
-            ));
+    let mut steps = Vec::new();
+    for change in snapshot::diff(&before, &project) {
+        let path = change.path;
+        if cow::in_generated(root, &rules, &path, &mut seen) {
             continue;
         }
-        let decision = merge_path(
-            rel,
-            Blob::read(&base_dir, rel)?,
-            Blob::read(&ws_dir, rel)?,
-            theirs.clone(),
-            "workspace",
-            "project",
-            id,
-        );
-        plan.push((rel.clone(), decision, theirs));
+        merger::sanitize_rel(&path)?;
+        let entry = project.get(&path);
+        let theirs = Blob::read(root, &path)?;
+        let fingerprint = fingerprint(&path, before.get(&path), ours.get(&path), entry);
+        let decision = if blocked(&ws_dir, &path) {
+            Decision::Conflict {
+                hunks: binary_hunks(),
+                staged: None,
+                fingerprint,
+            }
+        } else {
+            merge_path(
+                Blob::read(&base_dir, &path)?,
+                Blob::read(&ws_dir, &path)?,
+                theirs.clone(),
+                "workspace",
+                "project",
+                fingerprint,
+            )
+        };
+        steps.push(Step {
+            path,
+            decision,
+            theirs: theirs.zip(entry.cloned()),
+        });
     }
-    Ok(SyncPlan {
-        ws,
-        before,
-        project,
-        paths,
-        plan,
-    })
+    Ok(SyncPlan { ws, before, steps })
 }
 
 /// Bring the project's changes into a workspace. Its baseline moves along, so a later merge
 /// carries only the workspace's own work.
 pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
-    let SyncPlan {
-        ws,
-        before,
-        project,
-        paths,
-        plan,
-    } = plan_sync(engine, name)?;
-    if paths.is_empty() {
-        engine.mark_synced(&ws)?;
-        return Ok(SyncReport {
-            updated: Vec::new(),
-            conflicts: Vec::new(),
-        });
-    }
-    apply_sync(engine, &ws, before, &project, paths, plan)
+    plan_sync(engine, name)?.apply(engine)
 }
 
 /// What `sync_clean` did: the paths it brought in, or the paths that conflict (nothing changed).
@@ -214,112 +207,93 @@ pub enum CleanSync {
 
 /// Sync only when no path conflicts; otherwise change nothing and name the conflicting paths.
 pub fn sync_clean(engine: &Engine, name: &str) -> Result<CleanSync> {
-    let SyncPlan {
-        ws,
-        before,
-        project,
-        paths,
-        plan,
-    } = plan_sync(engine, name)?;
+    let plan = plan_sync(engine, name)?;
     let conflicts: Vec<String> = plan
+        .steps
         .iter()
-        .filter(|(_, d, _)| matches!(d, Decision::Conflict(..)))
-        .map(|(rel, _, _)| rel.clone())
+        .filter(|step| matches!(step.decision, Decision::Conflict { .. }))
+        .map(|step| step.path.clone())
         .collect();
-    if !conflicts.is_empty() {
-        return Ok(CleanSync::Conflicts(conflicts));
-    }
-    if paths.is_empty() {
-        engine.mark_synced(&ws)?;
-        return Ok(CleanSync::Updated(Vec::new()));
-    }
-    let report = apply_sync(engine, &ws, before, &project, paths, plan)?;
-    Ok(CleanSync::Updated(report.updated))
+    Ok(match conflicts.is_empty() {
+        true => CleanSync::Updated(plan.apply(engine)?.updated),
+        false => CleanSync::Conflicts(conflicts),
+    })
 }
 
-fn apply_sync(
-    engine: &Engine,
-    ws: &Workspace,
-    before: Manifest,
-    project: &Manifest,
-    paths: Vec<String>,
-    plan: Vec<(String, Decision, Option<Blob>)>,
-) -> Result<SyncReport> {
-    let ws_dir = PathBuf::from(&ws.path);
-    let base_dir = engine.baseline_dir(ws);
-    // Undo puts back the whole baseline; `before` lacks the paths ignored since.
-    let recorded = snapshot::recorded_baseline(&ws_dir)?;
-    let op = Uuid::new_v4();
-    let mut touched = paths.clone();
-    touched.push(SYNC_CONFLICTS.to_string());
-    engine.keep_for_sync(op, ws, &touched)?;
+impl SyncPlan {
+    /// Carry it out, or put everything back if a step fails.
+    fn apply(self, engine: &Engine) -> Result<SyncReport> {
+        if self.steps.is_empty() {
+            engine.mark_synced(&self.ws)?;
+            return Ok(SyncReport::default());
+        }
+        let ws = &self.ws;
+        // Undo puts back the whole baseline; `before` lacks the paths ignored since.
+        let recorded = snapshot::recorded_baseline(Path::new(&ws.path))?;
+        let op = Uuid::new_v4();
+        let mut touched: Vec<String> = self.steps.iter().map(|s| s.path.clone()).collect();
+        touched.push(SYNC_CONFLICTS.to_string());
+        engine.keep_for_sync(op, ws, &touched)?;
 
-    let applied = (|| -> Result<SyncReport> {
-        let mut baseline = before.clone();
-        let mut report = SyncReport {
-            updated: Vec::new(),
-            conflicts: Vec::new(),
-        };
-        for (rel, decision, theirs) in plan {
-            let advance = match decision {
-                Decision::Write(_, content) => {
-                    content.write(&ws_dir, &rel)?;
-                    report.updated.push(rel.clone());
-                    true
+        let report = self.write(engine).inspect_err(|_| {
+            // Nothing is recorded yet: put back what was written so far.
+            let _ = engine.unsync(op, ws, &touched, &recorded);
+        })?;
+        engine.finish_sync(op, ws, touched, recorded)?;
+        Ok(report)
+    }
+
+    fn write(&self, engine: &Engine) -> Result<SyncReport> {
+        let (ws_dir, base_dir) = (Path::new(&self.ws.path), engine.baseline_dir(&self.ws));
+        let mut baseline = self.before.clone();
+        let mut report = SyncReport::default();
+        for Step {
+            path,
+            decision,
+            theirs,
+        } in &self.steps
+        {
+            match decision {
+                Decision::Write(content) => {
+                    content.write(ws_dir, path)?;
+                    report.updated.push(path.clone());
                 }
-                Decision::Delete(_) => {
-                    remove_entry(&ws_dir, &rel)?;
-                    report.updated.push(rel.clone());
-                    true
+                Decision::Delete => {
+                    remove_entry(ws_dir, path)?;
+                    report.updated.push(path.clone());
                 }
-                // A file with markers replaces the workspace file. Anything else (binary, link) keeps
-                // it and its baseline, so that a merge conflicts again.
-                Decision::Conflict(_, _, Some(staged), _) if has_marker_line(&staged.bytes) => {
+                // A file with markers replaces the workspace file.
+                Decision::Conflict {
+                    staged: Some(staged),
+                    ..
+                } if has_marker_line(&staged.bytes) => {
                     // Kept for `resolve --take workspace`, before the markers replace it.
-                    if let Some(own) = Blob::read(&ws_dir, &rel)? {
-                        own.write(&ws_dir.join(SYNC_SIDES), &rel)?;
+                    if let Some(own) = Blob::read(ws_dir, path)? {
+                        own.write(&ws_dir.join(SYNC_SIDES), path)?;
                     }
-                    staged.write(&ws_dir, &rel)?;
-                    report.conflicts.push(rel.clone());
-                    true
+                    staged.write(ws_dir, path)?;
+                    report.conflicts.push(path.clone());
                 }
-                Decision::Conflict(..) => {
-                    report.conflicts.push(rel.clone());
-                    false
+                // Anything else (binary, link) stays, with its old baseline, so that a merge
+                // conflicts again.
+                Decision::Conflict { .. } => {
+                    report.conflicts.push(path.clone());
+                    continue;
                 }
-            };
-            if advance {
-                match (theirs, project.get(&rel)) {
-                    (Some(blob), Some(entry)) => {
-                        blob.write(&base_dir, &rel)?;
-                        baseline.insert(rel.clone(), entry.clone());
-                    }
-                    _ => {
-                        remove_entry(&base_dir, &rel)?;
-                        baseline.remove(&rel);
-                    }
+            }
+            match theirs {
+                Some((blob, entry)) => {
+                    blob.write(&base_dir, path)?;
+                    baseline.insert(path.clone(), entry.clone());
+                }
+                None => {
+                    remove_entry(&base_dir, path)?;
+                    baseline.remove(path);
                 }
             }
         }
-
-        snapshot::write_baseline(&ws_dir, &baseline)?;
-        let listing = ws_dir.join(SYNC_CONFLICTS);
-        if report.conflicts.is_empty() {
-            let _ = fs::remove_file(&listing);
-            let _ = fs::remove_dir_all(ws_dir.join(SYNC_SIDES));
-        } else {
-            crate::co_w::fs_utils::write_atomic(&listing, &serde_json::to_vec(&report.conflicts)?)?;
-        }
+        snapshot::write_baseline(ws_dir, &baseline)?;
+        list_conflicts(ws_dir, &report.conflicts)?;
         Ok(report)
-    })();
-    let report = match applied {
-        Ok(report) => report,
-        Err(e) => {
-            // Nothing is recorded yet: put back what was written so far.
-            let _ = engine.unsync(op, ws, &touched, &recorded);
-            return Err(e);
-        }
-    };
-    engine.finish_sync(op, ws, touched, recorded)?;
-    Ok(report)
+    }
 }
