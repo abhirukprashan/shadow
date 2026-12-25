@@ -6149,6 +6149,25 @@ fn ws_folder(p: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
+fn revert_of_a_merge_out_brings_deleted_files_back() {
+    let proj = project(&[("a.txt", "a\n"), ("gone.txt", "keep me\n")]);
+    let p = proj.path();
+    fs::remove_file(new_ws(p, "x").join("gone.txt")).unwrap();
+    fs::write(new_ws(p, "y").join("a.txt"), "Y\n").unwrap();
+    assert!(
+        shadow(p, &["merge", "x", "y", "--out", "z"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let z = ws_folder(p, "z");
+    assert!(!z.join("gone.txt").exists());
+    assert!(shadow(p, &["revert", "z"]).status().unwrap().success());
+    assert_eq!(read(z.join("gone.txt")), "keep me\n");
+    assert_eq!(read(z.join("a.txt")), "a\n");
+}
+
+#[test]
 fn revert_of_a_merge_out_works_inside_the_target_and_refuses_overlaps() {
     let proj = project(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
     let p = proj.path();

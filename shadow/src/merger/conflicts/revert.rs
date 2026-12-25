@@ -77,9 +77,12 @@ fn take_back(
         Some(Undo::Create {
             merged: Some(_), ..
         }) => {
-            let merged = snapshot::compute(&engine.undo_dir(op.id).join("merged"))?;
+            let dir = engine.undo_dir(op.id);
+            let mut touched = snapshot::compute(&dir.join("merged"))?;
+            // What the merge deleted is only among the files it found.
+            touched.extend(snapshot::compute(&dir.join("root"))?);
             let ws = engine.find(name)?;
-            in_place(engine, op.id, &ws, merged.into_keys().collect(), "root")
+            in_place(engine, op.id, &ws, touched.into_keys().collect(), "root")
         }
         Some(Undo::Sync {
             workspace,

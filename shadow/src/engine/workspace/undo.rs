@@ -289,7 +289,7 @@ impl Engine {
     ) -> Result<Undo> {
         self.check_idle(ws)?;
         staged.check_links(&self.root)?;
-        self.keep_for_revert(op, staged)?;
+        self.keep_for_revert(op, &staged.dir, staged)?;
         staged.check_not_open(&self.root)?;
         // Something saved since the merge read the project would be lost.
         staged.check_unchanged(&self.root, root_seen)?;
@@ -334,8 +334,9 @@ impl Engine {
         Ok(undo)
     }
 
-    /// Keep the merged files, for a later revert to merge against, and those they replace.
-    pub fn keep_for_revert(&self, op: Uuid, staged: &Staged) -> Result<()> {
+    /// Keep the project files that a merge replaces or deletes, and the merged ones from
+    /// `dir`, for a later revert to merge against.
+    pub fn keep_for_revert(&self, op: Uuid, dir: &Path, staged: &Staged) -> Result<()> {
         let backup = self.undo_dir(op).join("root");
         for rel in staged.paths() {
             if merger::occupied(&self.root, rel) {
@@ -346,9 +347,8 @@ impl Engine {
         let merged = self.undo_dir(op).join("merged");
         fs::create_dir_all(&merged)?;
         for rel in &staged.writes {
-            let file = staged.dir.join(snapshot::rel_path(rel));
-            if file.symlink_metadata().is_ok() {
-                snapshot::copy_path(&staged.dir, &merged, rel)
+            if merger::occupied(dir, rel) {
+                snapshot::copy_path(dir, &merged, rel)
                     .with_context(|| format!("saving the merged '{rel}'"))?;
             }
         }

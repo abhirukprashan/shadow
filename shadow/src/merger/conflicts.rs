@@ -568,14 +568,7 @@ impl Plan<'_> {
                     staged.check_unchanged(&path.join(BASELINE_DIR), seen)?;
                     staged.apply(path)
                 })?;
-                engine.keep_for_revert(
-                    op,
-                    &Staged {
-                        dir: PathBuf::from(&out.path),
-                        writes: staged.writes.clone(),
-                        deletes: Vec::new(),
-                    },
-                )?;
+                engine.keep_for_revert(op, Path::new(&out.path), staged)?;
                 Undo::Create {
                     merged: Some(engine.workspace_manifest(&out)?),
                     name: out.name,
