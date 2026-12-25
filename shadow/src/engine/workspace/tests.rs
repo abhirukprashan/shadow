@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
+use super::undo::records_to_drop;
 use super::validate_workspace_name;
 use super::*;
 use chrono::TimeZone;
