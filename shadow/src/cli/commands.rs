@@ -41,6 +41,20 @@ macro_rules! println {
     }};
 }
 
+/// Print a result: `value` with `--json`, else `text`.
+pub(super) fn show(json: bool, value: serde_json::Value, text: String) {
+    match json {
+        true => println!("{value}"),
+        false => println!("{text}"),
+    }
+}
+
+/// Print a list or report as indented JSON.
+fn print_json(value: &impl serde::Serialize) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
 /// Warn when creating a workspace would clone more than this many bytes.
 /// Reflink filesystems share blocks (cheap), but copy-fallback filesystems
 /// pay the full cost — plus a pristine baseline copy — per workspace.
@@ -211,14 +225,11 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
         } => {
             let ws = engine.find(&name)?;
             let ws = engine.release(&ws, &message)?;
-            if json {
-                println!(
-                    "{}",
-                    json!({"name": ws.name, "state": ws.state.map(TaskState::as_str), "message": message})
-                );
-            } else {
-                println!("{} released '{}': {message}", "✓".green(), ws.name);
-            }
+            show(
+                json,
+                json!({"name": ws.name, "state": ws.state.map(TaskState::as_str), "message": message}),
+                format!("{} released '{}': {message}", "✓".green(), ws.name),
+            );
             Ok(())
         }
         Commands::Reassign {
@@ -230,11 +241,11 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
             let ws = engine.find(&name)?;
             engine.check_lead(&ws)?;
             let ws = engine.reassign(&ws, &to, lead.as_deref())?;
-            if json {
-                println!("{}", json!({"name": ws.name, "owner": to}));
-            } else {
-                println!("{} '{}' is now owned by '{to}'", "✓".green(), ws.name);
-            }
+            show(
+                json,
+                json!({"name": ws.name, "owner": to}),
+                format!("{} '{}' is now owned by '{to}'", "✓".green(), ws.name),
+            );
             Ok(())
         }
         Commands::Events {
@@ -348,13 +359,15 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
                 engine.check_lead_or_owner(&engine.find(part)?)?;
             }
             crate::merger::conflicts::take_side(&engine, &name, &path, &take)?;
-            if json {
-                println!("{}", json!({"name": name, "path": path, "take": take}));
-            } else if take == "edited" {
-                println!("{} kept your edited '{path}'", "✓".green());
-            } else {
-                println!("{} staged '{path}' now holds {take}'s version", "✓".green());
-            }
+            let text = match take.as_str() {
+                "edited" => format!("{} kept your edited '{path}'", "✓".green()),
+                _ => format!("{} staged '{path}' now holds {take}'s version", "✓".green()),
+            };
+            show(
+                json,
+                json!({"name": name, "path": path, "take": take}),
+                text,
+            );
             Ok(())
         }
         Commands::Drop { name, json } => {
@@ -592,7 +605,7 @@ fn cmd_task(engine: &Engine, name: Option<&str>, agent: Option<&str>, json: bool
                 .iter()
                 .map(|(w, role)| json!({"name": w.name, "state": w.state.map(TaskState::as_str), "role": role}))
                 .collect();
-            println!("{}", serde_json::to_string_pretty(&rows)?);
+            print_json(&rows)?;
         } else {
             for (w, role) in &mine {
                 let state = w.state.map_or("no task", TaskState::as_str);
@@ -618,7 +631,7 @@ fn cmd_task(engine: &Engine, name: Option<&str>, agent: Option<&str>, json: bool
             "leader": ws.leader,
             "tags": ws.tags,
         });
-        println!("{}", serde_json::to_string_pretty(&row)?);
+        print_json(&row)?;
         return Ok(());
     }
     println!("{} [{}]", ws.name.bold(), state.unwrap_or("no task"));
@@ -705,11 +718,11 @@ fn cmd_tag(
     engine.check_lead(&ws)?;
     let add = tag_list(add)?;
     let ws = engine.tag(&ws, &add, remove)?;
-    if json {
-        println!("{}", json!({"name": ws.name, "tags": ws.tags}));
-    } else {
-        println!("{} '{}' tags: {}", "✓".green(), ws.name, ws.tags.join(", "));
-    }
+    show(
+        json,
+        json!({"name": ws.name, "tags": ws.tags}),
+        format!("{} '{}' tags: {}", "✓".green(), ws.name, ws.tags.join(", ")),
+    );
     Ok(())
 }
 
@@ -911,7 +924,7 @@ fn cmd_wait(
         }
         if !finished.is_empty() {
             if json {
-                println!("{}", serde_json::to_string_pretty(&finished)?);
+                print_json(&finished)?;
             } else {
                 for f in &finished {
                     let summary = f["summary"]
@@ -1009,11 +1022,11 @@ fn cmd_path(engine: &Engine, name: &str, json: bool) -> Result<()> {
     // Acting as a keep-alive: every path resolution refreshes the heartbeat,
     // so scripts/agents that poll `shadow path` keep the workspace active.
     engine.touch_workspace(&ws)?;
-    if json {
-        println!("{}", json!({"name": ws.name, "path": ws.path}));
-    } else {
-        println!("{}", ws.path);
-    }
+    show(
+        json,
+        json!({"name": ws.name, "path": ws.path}),
+        ws.path.clone(),
+    );
     Ok(())
 }
 
@@ -1123,7 +1136,7 @@ fn cmd_status(
                 row
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        print_json(&rows)?;
         return Ok(());
     }
     if workspaces.is_empty() {
@@ -1248,7 +1261,7 @@ fn cmd_diff(engine: Engine, name: &str, json: bool, path: Option<&str>) -> Resul
             .iter()
             .map(|c| json!({"path": c.path, "change": format!("{:?}", c.kind).to_lowercase()}))
             .collect();
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        print_json(&rows)?;
         return Ok(());
     }
     if changes.is_empty() {
@@ -1367,15 +1380,15 @@ fn cmd_exec(
 
 fn cmd_commit(engine: &Engine, ws: &Workspace, message: &str, json: bool) -> Result<()> {
     let commit = engine.commit_as(ws, message)?;
-    if json {
-        println!("{}", json!({"id": commit.id, "message": message}));
-        return Ok(());
-    }
-    println!(
-        "{} checkpoint {} {}",
-        "✓".green(),
-        &commit.id.to_string()[..8],
-        message
+    show(
+        json,
+        json!({"id": commit.id, "message": message}),
+        format!(
+            "{} checkpoint {} {}",
+            "✓".green(),
+            &commit.id.to_string()[..8],
+            message
+        ),
     );
     Ok(())
 }
@@ -1402,7 +1415,7 @@ fn cmd_log(engine: &Engine, json: bool, ops: bool) -> Result<()> {
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        print_json(&rows)?;
         return Ok(());
     }
     if commits.is_empty() {
@@ -1423,15 +1436,15 @@ fn cmd_log(engine: &Engine, json: bool, ops: bool) -> Result<()> {
 
 fn cmd_restore(engine: &Engine, checkpoint: &str, json: bool) -> Result<()> {
     let commit = engine.restore(checkpoint)?;
-    if json {
-        println!("{}", json!({"id": commit.id, "message": commit.message}));
-        return Ok(());
-    }
-    println!(
-        "{} restored checkpoint {} {}",
-        "✓".green(),
-        &commit.id.to_string()[..8],
-        commit.message
+    show(
+        json,
+        json!({"id": commit.id, "message": commit.message}),
+        format!(
+            "{} restored checkpoint {} {}",
+            "✓".green(),
+            &commit.id.to_string()[..8],
+            commit.message
+        ),
     );
     Ok(())
 }
@@ -1439,7 +1452,7 @@ fn cmd_restore(engine: &Engine, checkpoint: &str, json: bool) -> Result<()> {
 fn cmd_conflicts(engine: &Engine, name: Option<&str>, json: bool) -> Result<()> {
     let rows = crate::merger::conflicts::pending(engine, name)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        print_json(&rows)?;
         return Ok(());
     }
     if rows.is_empty() {
@@ -1520,14 +1533,11 @@ fn merge_queue(engine: &Engine, args: &MergeArgs) -> Result<()> {
         args.workspaces.clone()
     };
     if names.is_empty() {
-        if args.json {
-            println!(
-                "{}",
-                json!({"merged": [], "sent_back": [], "conflict": null, "remaining": []})
-            );
-        } else {
-            println!("nothing approved to merge");
-        }
+        show(
+            args.json,
+            json!({"merged": [], "sent_back": [], "conflict": null, "remaining": []}),
+            "nothing approved to merge".to_string(),
+        );
         return Ok(());
     }
     for (i, name) in names.iter().enumerate() {
@@ -1564,20 +1574,19 @@ fn abort_merge(engine: &Engine, args: &MergeArgs) -> Result<()> {
     if dropped {
         engine.drop(&key)?;
     }
-    if args.json {
-        println!(
-            "{}",
-            json!({"merge": key, "aborted": aborted, "dropped": dropped})
-        );
-    } else if aborted {
-        let copy = if dropped { " and dropped its copy" } else { "" };
-        println!(
+    let copy = if dropped { " and dropped its copy" } else { "" };
+    let text = match aborted {
+        true => format!(
             "{} aborted the merge of '{key}'{copy}; nothing was changed",
             "✓".green()
-        );
-    } else {
-        println!("No conflicts pending for '{key}'.");
-    }
+        ),
+        false => format!("No conflicts pending for '{key}'."),
+    };
+    show(
+        args.json,
+        json!({"merge": key, "aborted": aborted, "dropped": dropped}),
+        text,
+    );
     Ok(())
 }
 
@@ -1610,7 +1619,7 @@ fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<()> {
             engine.send_back(&ws, None, &note, "demoted")?;
         }
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_json(&report)?;
             std::process::exit(1);
         }
         print_check_output(result);
@@ -1621,7 +1630,7 @@ fn merge_now(engine: &Engine, args: &MergeArgs) -> Result<()> {
     }
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        print_json(&report)?;
         // The report already says what conflicted; a second error object would not be one value.
         if !report.clean {
             std::process::exit(1);
@@ -1749,7 +1758,7 @@ fn cmd_sync(
     }
     let report = crate::merger::conflicts::sync(engine, name)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        print_json(&report)?;
     } else {
         println!(
             "{} synced {} file(s) from the project, {} conflict(s)",
@@ -1822,7 +1831,7 @@ fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<()> {
     {
         let files: Vec<&str> = report.conflicts.iter().map(|c| c.path.as_str()).collect();
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_json(&report)?;
             std::process::exit(1);
         }
         anyhow::bail!(
@@ -1844,7 +1853,7 @@ fn cmd_revert(engine: &Engine, args: &RevertArgs) -> Result<()> {
         "the revert conflicts with the project; nothing was reverted"
     );
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        print_json(&report)?;
         return Ok(());
     }
     let what = args.name.or(args.op).unwrap_or_default();
@@ -1866,7 +1875,7 @@ fn cmd_ops(engine: &Engine, json: bool) -> Result<()> {
             .iter()
             .map(|op| json!({"id": op.id, "operation": op.operation, "timestamp": op.timestamp, "details": op.details}))
             .collect();
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        print_json(&rows)?;
         return Ok(());
     }
     for op in &ops {
@@ -1956,27 +1965,24 @@ fn cmd_sync_all(engine: &Engine, json: bool) -> Result<()> {
 
 fn cmd_drop(engine: &Engine, name: &str, json: bool) -> Result<()> {
     engine.drop(name)?;
-    if json {
-        println!("{}", json!({"name": name}));
-    } else {
-        println!("{} dropped '{}'", "✓".green(), name);
-    }
+    show(
+        json,
+        json!({"name": name}),
+        format!("{} dropped '{}'", "✓".green(), name),
+    );
     Ok(())
 }
 
 fn cmd_undo(engine: &Engine, json: bool) -> Result<()> {
     let op = engine.undo()?;
-    if json {
-        println!(
-            "{}",
-            json!({"operation": op.operation, "details": op.details})
-        );
-        return Ok(());
-    }
-    println!(
-        "{} undid: {}",
-        "↶".yellow(),
-        op.details.unwrap_or(op.operation)
+    show(
+        json,
+        json!({"operation": op.operation, "details": op.details}),
+        format!(
+            "{} undid: {}",
+            "↶".yellow(),
+            op.details.unwrap_or(op.operation)
+        ),
     );
     Ok(())
 }
