@@ -480,6 +480,42 @@ fn changed_paths(
     Ok(paths)
 }
 
+/// The workspace's version of a path that only it changed. With `base_dir`, a file
+/// that got other line endings there gets the project's back.
+fn take_ours(
+    path: &str,
+    ours: Option<&FileEntry>,
+    ours_dir: &Path,
+    base_dir: Option<&Path>,
+    root: &Path,
+) -> Result<Decision> {
+    let Some(entry) = ours else {
+        return Ok(Decision::Delete(path.to_string()));
+    };
+    let rel = snapshot::rel_path(path);
+    let source = ours_dir.join(&rel);
+    let mode = snapshot::mode(root, path)?
+        .or(snapshot::mode(ours_dir, path)?)
+        .unwrap_or(0o644);
+    let mode = merged_mode(entry.kind, mode);
+    let restyled = base_dir.and_then(|base_dir| {
+        restyle_files(&source, &entry.hash, &base_dir.join(&rel), &root.join(&rel))
+    });
+    let content = match restyled {
+        Some(bytes) => Content::Bytes(Blob {
+            kind: entry.kind,
+            bytes,
+            mode,
+        }),
+        None => Content::File {
+            source,
+            entry: entry.clone(),
+            mode,
+        },
+    };
+    Ok(Decision::Write(path.to_string(), content))
+}
+
 /// Merge everything `ws` changed since its own baseline onto the project root.
 ///
 /// `prior` (with the label of the workspace it came from) holds decisions
@@ -540,37 +576,10 @@ fn merge_onto(
                 && theirs_unchanged
                 && oe.is_none_or(|e| e.kind != Kind::Symlink)
             {
-                let decision = match oe {
-                    None => Decision::Delete(path.clone()),
-                    Some(oe) => {
-                        let mode = snapshot::mode(root, &path)?
-                            .or(snapshot::mode(ours_dir, &path)?)
-                            .unwrap_or(0o644);
-                        let mode = merged_mode(oe.kind, mode);
-                        let restyled = match be {
-                            Some(_) if identity(te.as_ref()) == identity(be) => restyle_files(
-                                &ours_dir.join(snapshot::rel_path(&path)),
-                                &oe.hash,
-                                &base_dir.join(snapshot::rel_path(&path)),
-                                &root.join(snapshot::rel_path(&path)),
-                            ),
-                            _ => None,
-                        };
-                        let content = match restyled {
-                            Some(bytes) => Content::Bytes(Blob {
-                                kind: oe.kind,
-                                bytes,
-                                mode,
-                            }),
-                            None => Content::File {
-                                source: ours_dir.join(snapshot::rel_path(&path)),
-                                entry: oe.clone(),
-                                mode,
-                            },
-                        };
-                        Decision::Write(path.clone(), content)
-                    }
-                };
+                // The project still has the workspace's base, so its line endings win.
+                let base_dir = (be.is_some() && identity(te.as_ref()) == identity(be))
+                    .then_some(base_dir.as_path());
+                let decision = take_ours(&path, oe, ours_dir, base_dir, root)?;
                 return Ok((path, decision, from_root, theirs_label));
             }
 

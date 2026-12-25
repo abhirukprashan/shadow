@@ -1200,6 +1200,10 @@ fn events_args(who: &Who, since: Option<u64>) -> Vec<String> {
     v
 }
 
+fn send_error(id: &Value, code: i32, message: &str) {
+    send(&json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}));
+}
+
 /// Runs the MCP server on stdin and stdout until stdin closes.
 pub fn serve(
     lead: bool,
@@ -1256,9 +1260,7 @@ pub fn serve(
         }
         if buf.last() != Some(&b'\n') && buf.len() as u64 > MAX_LINE {
             input.skip_until(b'\n')?;
-            send(
-                &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "line over 4 MiB"}}),
-            );
+            send_error(&Value::Null, -32700, "line over 4 MiB");
             continue;
         }
         if buf.iter().all(u8::is_ascii_whitespace) {
@@ -1268,16 +1270,12 @@ pub fn serve(
         let msg: Value = match serde_json::from_slice(&buf) {
             Ok(m) => m,
             Err(_) => {
-                send(
-                    &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}),
-                );
+                send_error(&Value::Null, -32700, "parse error");
                 continue;
             }
         };
         if !msg.is_object() {
-            send(
-                &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "invalid request"}}),
-            );
+            send_error(&Value::Null, -32600, "invalid request");
             continue;
         }
         let method = msg["method"].as_str().unwrap_or_default();
@@ -1304,9 +1302,7 @@ pub fn serve(
             continue;
         };
         if !msg["method"].is_string() {
-            send(
-                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "invalid request: no method"}}),
-            );
+            send_error(&id, -32600, "invalid request: no method");
             continue;
         }
         let bad_call = method == "tools/call"
@@ -1315,9 +1311,7 @@ pub fn serve(
                 || !(msg["params"]["arguments"].is_null()
                     || msg["params"]["arguments"].is_object()));
         if bad_call {
-            send(
-                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": "invalid params"}}),
-            );
+            send_error(&id, -32602, "invalid params");
             continue;
         }
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
@@ -1347,9 +1341,7 @@ pub fn serve(
                         _ => t,
                     }),
                     Err(e) => {
-                        send(
-                            &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": e}}),
-                        );
+                        send_error(&id, -32602, &e);
                         continue;
                     }
                 };
@@ -1365,9 +1357,7 @@ pub fn serve(
                 continue;
             }
             _ => {
-                send(
-                    &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method not found: {method}")}}),
-                );
+                send_error(&id, -32601, &format!("method not found: {method}"));
                 continue;
             }
         };

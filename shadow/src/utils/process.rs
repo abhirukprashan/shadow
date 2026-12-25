@@ -5,7 +5,7 @@
 
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
@@ -193,6 +193,30 @@ fn tail_of(path: &Path, keep: usize) -> Captured {
     }
 }
 
+/// Wait for `child` to end; none if `limit` passed or process `watch` ended first.
+fn wait_for(
+    child: &mut Child,
+    limit: Option<Duration>,
+    watch: Option<u32>,
+) -> io::Result<Option<ExitStatus>> {
+    if limit.is_none() && watch.is_none() {
+        return child.wait().map(Some);
+    }
+    let start = Instant::now();
+    for tick in 1u32.. {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        // Checked once a second: on unix each check starts a process.
+        let gone = watch.is_some_and(|pid| tick.is_multiple_of(10) && !alive(pid));
+        if gone || limit.is_some_and(|limit| start.elapsed() >= limit) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(None)
+}
+
 /// Run `command` and wait for it. Past `limit`, its whole process tree is stopped and the
 /// status is `None`. With `keep`, the last characters of its stdout and stderr are returned
 /// instead of shown.
@@ -238,26 +262,7 @@ pub(crate) fn run_command(
             return Err(e);
         }
     };
-    let mut status = None;
-    if limit.is_some() || watch.is_some() {
-        let start = Instant::now();
-        let mut ticks = 0u32;
-        loop {
-            if let Some(s) = child.try_wait()? {
-                status = Some(s);
-                break;
-            }
-            // Checked once a second: on unix each check starts a process.
-            ticks += 1;
-            let gone = watch.is_some_and(|pid| ticks.is_multiple_of(10) && !alive(pid));
-            if gone || limit.is_some_and(|l| start.elapsed() >= l) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    } else {
-        status = Some(child.wait()?);
-    }
+    let status = wait_for(&mut child, limit, watch)?;
     if status.is_none() {
         kill_tree(child.id(), group);
         child.wait()?;

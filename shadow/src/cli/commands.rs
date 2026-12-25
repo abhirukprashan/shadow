@@ -761,6 +761,23 @@ fn event_wanted(e: &Event, tasks: &[Workspace], f: &EventFilter) -> bool {
         })
 }
 
+fn print_event(e: &Event) {
+    let by =
+        e.by.as_deref()
+            .map_or(String::new(), |b| format!(" by {b}"));
+    let text = match e.text.as_str() {
+        "" => String::new(),
+        text => format!(": {text}"),
+    };
+    println!(
+        "#{:<5} {} {:<10} {}{by}{text}",
+        e.seq,
+        e.at.format("%Y-%m-%d %H:%M:%SZ"),
+        e.kind,
+        e.workspace
+    );
+}
+
 /// Print the events after `since` (default: the last 20). With `follow`, keep printing.
 ///
 /// The database is opened only for each read: between reads it is released, and
@@ -809,22 +826,7 @@ fn cmd_events(
             if json {
                 println!("{}", serde_json::to_string(e)?);
             } else {
-                let by =
-                    e.by.as_deref()
-                        .map(|b| format!(" by {b}"))
-                        .unwrap_or_default();
-                let text = if e.text.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", e.text)
-                };
-                println!(
-                    "#{:<5} {} {:<10} {}{by}{text}",
-                    e.seq,
-                    e.at.format("%Y-%m-%d %H:%M:%SZ"),
-                    e.kind,
-                    e.workspace
-                );
+                print_event(e);
             }
         }
         if !follow {
@@ -845,6 +847,50 @@ fn cmd_events(
     }
 }
 
+/// The workspaces `wait` watches: those named, or every active task with `tags`.
+fn to_watch(engine: &Engine, names: &[String], tags: &[String]) -> Result<Vec<(Uuid, String)>> {
+    if names.is_empty() {
+        let mut tasks = engine.list()?;
+        tasks.retain(|w| {
+            w.status == WorkspaceStatus::Active && w.state.is_some() && selected(w, tags, None)
+        });
+        anyhow::ensure!(
+            !tasks.is_empty(),
+            "no workspace has a task state; start one with `shadow new <name> --task`"
+        );
+        return Ok(tasks.into_iter().map(|w| (w.id, w.name)).collect());
+    }
+    let mut found = Vec::new();
+    for name in names {
+        // A workspace merged before the wait started has finished too.
+        let ws = match engine.find(name) {
+            Ok(ws) => ws,
+            Err(e) => engine.merged_record(name)?.ok_or(e)?,
+        };
+        found.push((ws.id, ws.name));
+    }
+    Ok(found)
+}
+
+/// How a watched workspace ended, with its summary; none while it is still going.
+fn end_state(
+    ws: Option<&Workspace>,
+    only: Option<TaskState>,
+) -> Option<(&'static str, Option<String>)> {
+    let Some(ws) = ws else {
+        return Some(("gone", None));
+    };
+    if ws.status == WorkspaceStatus::Merged {
+        return Some(("merged", None));
+    }
+    if !Path::new(&ws.path).exists() {
+        return Some(("gone", None));
+    }
+    let state = ws.state.filter(|s| *s != TaskState::Working)?;
+    only.is_none_or(|only| reached(state, only))
+        .then(|| (state.as_str(), ws.summary.clone()))
+}
+
 /// Wait until the watched workspaces are in review, approved, failed, merged or gone.
 ///
 /// Holds no database between polls, so other commands run meanwhile.
@@ -857,33 +903,7 @@ fn cmd_wait(
     tags: &[String],
 ) -> Result<()> {
     let root = engine.root().to_path_buf();
-    let watched: Vec<(Uuid, String)> = if names.is_empty() {
-        let found: Vec<_> = engine
-            .list()?
-            .into_iter()
-            .filter(|w| {
-                w.status == WorkspaceStatus::Active && w.state.is_some() && selected(w, tags, None)
-            })
-            .map(|w| (w.id, w.name))
-            .collect();
-        if found.is_empty() {
-            anyhow::bail!(
-                "no workspace has a task state; start one with `shadow new <name> --task`"
-            );
-        }
-        found
-    } else {
-        let mut found = Vec::new();
-        for name in names {
-            // A workspace merged before the wait started has finished too.
-            let ws = match engine.find(name) {
-                Ok(ws) => ws,
-                Err(e) => engine.merged_record(name)?.ok_or(e)?,
-            };
-            found.push((ws.id, ws.name));
-        }
-        found
-    };
+    let watched = to_watch(&engine, names, tags)?;
     drop(engine);
 
     let start = Instant::now();
@@ -903,22 +923,14 @@ fn cmd_wait(
         let mut finished = Vec::new();
         let mut pending = Vec::new();
         for (id, name) in &watched {
-            let state = match all.iter().find(|w| w.id == *id) {
-                None => Some(("gone", None)),
-                Some(ws) if ws.status == WorkspaceStatus::Merged => Some(("merged", None)),
-                Some(ws) if !Path::new(&ws.path).exists() => Some(("gone", None)),
-                Some(ws) => match ws.state {
-                    Some(s) if s != TaskState::Working && only.is_none_or(|o| reached(s, o)) => {
-                        Some((s.as_str(), ws.summary.clone()))
-                    }
-                    _ => None,
-                },
-            };
-            match state {
-                Some((state, summary)) => {
-                    let changed = all.iter().find(|w| w.id == *id).and_then(changed_files);
-                    finished.push(json!({"name": name, "state": state, "summary": summary, "changed_files": changed}));
-                }
+            let ws = all.iter().find(|w| w.id == *id);
+            match end_state(ws, only) {
+                Some((state, summary)) => finished.push(json!({
+                    "name": name,
+                    "state": state,
+                    "summary": summary,
+                    "changed_files": ws.and_then(changed_files),
+                })),
                 None => pending.push(name.clone()),
             }
         }
@@ -1083,6 +1095,94 @@ fn behind(ws: &Workspace, last_merge: Option<DateTime<Utc>>) -> bool {
         && last_merge.is_some_and(|t| t > ws.created_at && ws.synced_at.is_none_or(|s| t > s))
 }
 
+fn status_row(
+    workspaces: &[Workspace],
+    ws: &Workspace,
+    last_merge: Option<DateTime<Utc>>,
+    full: bool,
+) -> serde_json::Value {
+    let mut row = json!({
+        "name": ws.name,
+        "status": status_of(ws),
+        "changed_files": changed_files(ws),
+        "path": ws.path,
+        "parent": workspaces.iter().find(|w| Some(w.id) == ws.parent_id).map(|w| &w.name),
+        "created_at": ws.created_at,
+        "owner": ws.owner,
+        "description": ws.description,
+        "state": ws.state.map(TaskState::as_str),
+        "summary": ws.summary,
+        "state_at": ws.state_at,
+        "approvals": ws.approvals,
+        "reviews": ws.reviews_needed(),
+        "behind": behind(ws, last_merge),
+        "leader": ws.leader,
+        "tags": ws.tags,
+    });
+    if full {
+        row["brief"] = json!(ws.brief);
+        row["notes"] = json!(ws.notes);
+    }
+    row
+}
+
+fn print_status_line(
+    workspaces: &[Workspace],
+    ws: &Workspace,
+    changed: Option<usize>,
+    behind: bool,
+) {
+    // A task is shown by its state; active or idle says nothing about its progress.
+    let status = match ws.state {
+        Some(state) if ws.status != WorkspaceStatus::Merged => state.as_str(),
+        _ => status_of(ws),
+    };
+    let status = match status {
+        "merged" => "merged".blue(),
+        "active" => "active".green(),
+        other => other.yellow(),
+    };
+    let status = if behind {
+        format!("{status} behind").yellow()
+    } else {
+        status
+    };
+    let delta = match changed {
+        Some(n) => format!("{n} files"),
+        None if gone(ws) => "-".to_string(),
+        None => "unreadable".to_string(),
+    };
+    let owner = ws
+        .owner
+        .as_deref()
+        .map(|o| format!(" [owner: {}]", shorten(o, 30)))
+        .unwrap_or_default();
+    println!(
+        "{:<16} {:<12} {:<10} {:<10} {}",
+        format!("{}{owner}", ws.name),
+        status,
+        humanize_age(ws.created_at),
+        delta,
+        describe_lineage(workspaces, ws)
+    );
+    // On their own line, so that the columns above stay aligned.
+    let about: Vec<String> = ws
+        .description
+        .as_deref()
+        .map(|d| shorten(d, 60))
+        .into_iter()
+        .chain(
+            [state_note(ws), lead_note(ws)]
+                .into_iter()
+                .map(|s| s.trim().to_string()),
+        )
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !about.is_empty() {
+        println!("  {}", about.join(" "));
+    }
+}
+
 fn cmd_status(
     engine: Engine,
     json: bool,
@@ -1110,31 +1210,7 @@ fn cmd_status(
             .filter(|w| selected(w, tags, leader))
             .collect::<Vec<_>>()
             .par_iter()
-            .map(|ws| {
-                let mut row = json!({
-                    "name": ws.name,
-                    "status": status_of(ws),
-                    "changed_files": changed_files(ws),
-                    "path": ws.path,
-                    "parent": workspaces.iter().find(|w| Some(w.id) == ws.parent_id).map(|w| &w.name),
-                    "created_at": ws.created_at,
-                    "owner": ws.owner,
-                    "description": ws.description,
-                    "state": ws.state.map(TaskState::as_str),
-                    "summary": ws.summary,
-                    "state_at": ws.state_at,
-                    "approvals": ws.approvals,
-                    "reviews": ws.reviews_needed(),
-                    "behind": behind(ws, last_merge),
-                    "leader": ws.leader,
-                    "tags": ws.tags,
-                });
-                if full {
-                    row["brief"] = json!(ws.brief);
-                    row["notes"] = json!(ws.notes);
-                }
-                row
-            })
+            .map(|ws| status_row(&workspaces, ws, last_merge, full))
             .collect();
         print_json(&rows)?;
         return Ok(());
@@ -1162,55 +1238,7 @@ fn cmd_status(
         "LINEAGE".bold()
     );
     for (ws, count) in shown.into_iter().zip(counts) {
-        // A task is shown by its state; active or idle says nothing about its progress.
-        let status = match ws.state {
-            Some(state) if ws.status != WorkspaceStatus::Merged => state.as_str(),
-            _ => status_of(ws),
-        };
-        let status = match status {
-            "merged" => "merged".blue(),
-            "active" => "active".green(),
-            other => other.yellow(),
-        };
-        let status = if behind(ws, last_merge) {
-            format!("{status} behind").yellow()
-        } else {
-            status
-        };
-        let delta = match count {
-            Some(n) => format!("{n} files"),
-            None if gone(ws) => "-".to_string(),
-            None => "unreadable".to_string(),
-        };
-        let owner = ws
-            .owner
-            .as_deref()
-            .map(|o| format!(" [owner: {}]", shorten(o, 30)))
-            .unwrap_or_default();
-        println!(
-            "{:<16} {:<12} {:<10} {:<10} {}",
-            format!("{}{owner}", ws.name),
-            status,
-            humanize_age(ws.created_at),
-            delta,
-            describe_lineage(&workspaces, ws)
-        );
-        // On their own line, so that the columns above stay aligned.
-        let about: Vec<String> = ws
-            .description
-            .as_deref()
-            .map(|d| shorten(d, 60))
-            .into_iter()
-            .chain(
-                [state_note(ws), lead_note(ws)]
-                    .into_iter()
-                    .map(|s| s.trim().to_string()),
-            )
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !about.is_empty() {
-            println!("  {}", about.join(" "));
-        }
+        print_status_line(&workspaces, ws, count, behind(ws, last_merge));
     }
     if hidden > 0 {
         println!("{hidden} older merged workspaces not shown");
