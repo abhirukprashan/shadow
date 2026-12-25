@@ -11,14 +11,12 @@
 //!   materialised, written using standard `<<<<<<<` / `=======` / `>>>>>>>`
 //!   markers so that native IDE merge UIs light up.
 //!
-//! Lines are represented as `&str` slices borrowed from the three input
-//! buffers (output lines are `Cow<str>`), so merging a file performs no
-//! per-line heap allocations — only the final joined output and any conflict
-//! marker lines are ever allocated.
+//! Lines are borrowed from the inputs. Only marker lines are allocated.
 
 use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffOp, DiffTag, capture_diff_slices_deadline};
 use std::borrow::Cow;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// A conflicting region, expressed as 1-based inclusive line ranges in each of
@@ -49,15 +47,11 @@ pub enum MergeOutcome<'a> {
     },
 }
 
-/// A contiguous run of changes from `base` to a derived version.
+/// A run of changed lines: where it is in the base, and in the changed side.
 #[derive(Debug, Clone)]
-struct Hunk<'a> {
-    /// Inclusive start index in `base`.
-    base_start: usize,
-    /// Exclusive end index in `base` (equals `base_start` for pure insertions).
-    base_end: usize,
-    /// Replacement lines contributed by the derived version.
-    lines: Vec<Cow<'a, str>>,
+struct Hunk {
+    base: Range<usize>,
+    side: Range<usize>,
 }
 
 /// The differences between two texts, equal parts included.
@@ -67,112 +61,72 @@ pub fn compare(old: &[&str], new: &[&str]) -> Vec<DiffOp> {
     capture_diff_slices_deadline(Algorithm::Myers, old, new, deadline)
 }
 
-fn diff_hunks<'a>(base: &[&'a str], other: &[&'a str]) -> Vec<Hunk<'a>> {
-    let mut hunks: Vec<Hunk<'a>> = Vec::new();
-    for op in compare(base, other) {
-        if op.tag() == DiffTag::Equal {
-            continue;
+/// The gaps between the parts that `base` and `side` share.
+fn diff_hunks(base: &[&str], side: &[&str]) -> Vec<Hunk> {
+    let mut hunks = Vec::new();
+    let (mut b, mut s) = (0, 0);
+    let ops = compare(base, side);
+    let shared = ops.iter().filter(|op| op.tag() == DiffTag::Equal);
+    let end = (base.len()..base.len(), side.len()..side.len());
+    for (old, new) in shared
+        .map(|op| (op.old_range(), op.new_range()))
+        .chain([end])
+    {
+        if b < old.start || s < new.start {
+            hunks.push(Hunk {
+                base: b..old.start,
+                side: s..new.start,
+            });
         }
-        let (old, new) = (op.old_range(), op.new_range());
-        let lines = other[new].iter().map(|s| Cow::Borrowed(*s));
-        match hunks.last_mut() {
-            Some(h) if h.base_end == old.start => {
-                h.base_end = old.end;
-                h.lines.extend(lines);
-            }
-            _ => hunks.push(Hunk {
-                base_start: old.start,
-                base_end: old.end,
-                lines: lines.collect(),
-            }),
-        }
+        (b, s) = (old.end, new.end);
     }
     hunks
 }
 
-/// Move the hunks of one side that belong to the cluster `start..end` into
-/// `cluster`, widening it. Says whether there were any.
-fn take_hunks<'h, 'a>(
-    hunks: &mut std::slice::Iter<'h, Hunk<'a>>,
-    start: usize,
-    end: &mut usize,
-    other_side_empty: bool,
-    cluster: &mut Vec<&'h Hunk<'a>>,
-) -> bool {
-    let before = cluster.len();
-    while let Some(h) = hunks.as_slice().first()
-        && in_cluster(h, start, *end, other_side_empty && cluster.is_empty())
-    {
-        *end = (*end).max(h.base_end);
-        cluster.push(h);
-        hunks.next();
-    }
-    cluster.len() > before
+/// Changes of both sides that touch, so they must be merged together.
+struct Cluster<'h> {
+    base: Range<usize>,
+    ours: &'h [Hunk],
+    theirs: &'h [Hunk],
 }
 
-/// Whether `h` belongs to the cluster spanning `[start, end)`.
-fn in_cluster(h: &Hunk, start: usize, end: usize, cluster_empty: bool) -> bool {
-    if cluster_empty {
-        return h.base_start == start;
-    }
-    if h.base_start < end {
-        return true;
-    }
-    // A zero-width insertion exactly at the cluster boundary joins only a
-    // zero-width cluster (i.e. another insertion at the same point).
-    h.base_start == end && h.base_end == end && start == end
+/// Take the next cluster off the front of both lists.
+fn next_cluster<'h>(ours: &mut &'h [Hunk], theirs: &mut &'h [Hunk]) -> Option<Cluster<'h>> {
+    let first = ours.first().into_iter().chain(theirs.first());
+    let mut base = first.min_by_key(|h| h.base.start)?.base.clone();
+
+    let (mut i, mut j) = (0, 0);
+    while grow(&mut base, ours, &mut i) || grow(&mut base, theirs, &mut j) {}
+
+    Some(Cluster {
+        base,
+        ours: ours.split_off(..i)?,
+        theirs: theirs.split_off(..j)?,
+    })
 }
 
-/// Reconstruct the derived lines for the base range `[start, end)` by applying
-/// `hunks` (which must be ordered and non-overlapping among themselves).
-fn reconstruct<'a>(
-    base: &[&'a str],
-    start: usize,
-    end: usize,
-    hunks: &[&Hunk<'a>],
-) -> Vec<Cow<'a, str>> {
-    let mut out = Vec::new();
-    let mut pos = start;
-    for h in hunks {
-        if h.base_start > pos {
-            out.extend(base[pos..h.base_start].iter().map(|s| Cow::Borrowed(*s)));
+/// Widen `base` over the next hunk, if they overlap or insert at the same point.
+fn grow(base: &mut Range<usize>, hunks: &[Hunk], next: &mut usize) -> bool {
+    match hunks.get(*next) {
+        Some(h) if h.base.start < base.end || h.base == *base => {
+            base.end = base.end.max(h.base.end);
+            *next += 1;
+            true
         }
-        out.extend(h.lines.iter().cloned());
-        pos = pos.max(h.base_end);
+        _ => false,
     }
-    if pos < end {
-        out.extend(base[pos..end].iter().map(|s| Cow::Borrowed(*s)));
-    }
-    out
 }
 
-/// Map a base index to the corresponding index in a derived version.
-fn project_index(pos: usize, hunks: &[Hunk]) -> usize {
-    let mut delta: isize = 0;
-    for h in hunks {
-        if h.base_end <= pos {
-            delta += h.lines.len() as isize - (h.base_end - h.base_start) as isize;
-        } else {
-            break;
-        }
-    }
-    (pos as isize + delta).max(0) as usize
+/// The lines of a side that stand for `base`, given its hunks there.
+fn span(hunks: &[Hunk], base: &Range<usize>) -> Range<usize> {
+    let (first, last) = (&hunks[0], &hunks[hunks.len() - 1]);
+    let before = first.base.start - base.start;
+    let after = base.end - last.base.end;
+    first.side.start - before..last.side.end + after
 }
 
-/// Build the Git-style conflict markers for a single conflicting region.
-pub fn conflict_markers<'a>(
-    ours_label: &str,
-    theirs_label: &str,
-    ours: &[Cow<'a, str>],
-    theirs: &[Cow<'a, str>],
-) -> Vec<Cow<'a, str>> {
-    let mut out = Vec::with_capacity(ours.len() + theirs.len() + 3);
-    out.push(Cow::Owned(format!("<<<<<<< {ours_label}")));
-    out.extend_from_slice(ours);
-    out.push(Cow::Owned("=======".to_string()));
-    out.extend_from_slice(theirs);
-    out.push(Cow::Owned(format!(">>>>>>> {theirs_label}")));
-    out
+fn borrowed<'a>(lines: &[&'a str]) -> impl Iterator<Item = Cow<'a, str>> {
+    lines.iter().map(|l| Cow::Borrowed(*l))
 }
 
 pub fn merge_lines<'a>(
@@ -182,93 +136,53 @@ pub fn merge_lines<'a>(
     ours_label: &str,
     theirs_label: &str,
 ) -> MergeOutcome<'a> {
-    let ours_hunks = diff_hunks(base, ours);
-    let theirs_hunks = diff_hunks(base, theirs);
+    let (our_hunks, their_hunks) = (diff_hunks(base, ours), diff_hunks(base, theirs));
+    let (mut our_left, mut their_left) = (&our_hunks[..], &their_hunks[..]);
+    let (mut lines, mut conflicts) = (Vec::new(), Vec::new());
+    let mut pos = 0;
 
-    let mut out: Vec<Cow<'a, str>> = Vec::new();
-    let mut conflicts: Vec<ConflictHunk> = Vec::new();
+    while let Some(c) = next_cluster(&mut our_left, &mut their_left) {
+        lines.extend(borrowed(&base[pos..c.base.start]));
+        pos = c.base.end;
 
-    let (mut ours_left, mut theirs_left) = (ours_hunks.iter(), theirs_hunks.iter());
-    let mut pos = 0usize;
-    let n = base.len();
-
-    loop {
-        let heads = [&ours_left, &theirs_left].map(|left| left.as_slice().first());
-        let Some(next) = heads.into_iter().flatten().map(|h| h.base_start).min() else {
-            break;
-        };
-        out.extend(base[pos..next].iter().map(|s| Cow::Borrowed(*s)));
-
-        let (cluster_start, mut cluster_end) = (next, next);
-        let mut clustered_ours: Vec<&Hunk> = Vec::new();
-        let mut clustered_theirs: Vec<&Hunk> = Vec::new();
-        while take_hunks(
-            &mut ours_left,
-            cluster_start,
-            &mut cluster_end,
-            clustered_theirs.is_empty(),
-            &mut clustered_ours,
-        ) | take_hunks(
-            &mut theirs_left,
-            cluster_start,
-            &mut cluster_end,
-            clustered_ours.is_empty(),
-            &mut clustered_theirs,
-        ) {}
-
-        let ours_lines = reconstruct(base, cluster_start, cluster_end, &clustered_ours);
-        let theirs_lines = reconstruct(base, cluster_start, cluster_end, &clustered_theirs);
-        let ours_changed = !clustered_ours.is_empty();
-        let theirs_changed = !clustered_theirs.is_empty();
-
-        if !ours_changed {
-            out.extend(theirs_lines);
-        } else if !theirs_changed || ours_lines == theirs_lines {
-            out.extend(ours_lines);
-        } else {
-            let base_slice = &base[cluster_start..cluster_end];
-            let ours_start = project_index(cluster_start, &ours_hunks) + 1;
-            // An empty side ends one line before it starts.
-            let ours_end = ours_start + ours_lines.len() - 1;
-            let theirs_start = project_index(cluster_start, &theirs_hunks) + 1;
-            let theirs_end = theirs_start + theirs_lines.len() - 1;
-            conflicts.push(ConflictHunk {
-                base_start: cluster_start + 1,
-                base_end: if cluster_end == cluster_start {
-                    cluster_start
-                } else {
-                    cluster_end
-                },
-                ours_start,
-                ours_end,
-                theirs_start,
-                theirs_end,
-                base_snippet: base_slice.join("\n"),
-                ours_snippet: ours_lines.join("\n"),
-                theirs_snippet: theirs_lines.join("\n"),
-            });
-            out.extend(conflict_markers(
-                ours_label,
-                theirs_label,
-                &ours_lines,
-                &theirs_lines,
-            ));
+        if c.theirs.is_empty() {
+            lines.extend(borrowed(&ours[span(c.ours, &c.base)]));
+            continue;
+        }
+        if c.ours.is_empty() {
+            lines.extend(borrowed(&theirs[span(c.theirs, &c.base)]));
+            continue;
         }
 
-        pos = cluster_end;
-    }
-
-    if pos < n {
-        out.extend(base[pos..].iter().map(|s| Cow::Borrowed(*s)));
-    }
-
-    if conflicts.is_empty() {
-        MergeOutcome::Clean(out)
-    } else {
-        MergeOutcome::Conflicted {
-            lines: out,
-            conflicts,
+        let (o, t) = (span(c.ours, &c.base), span(c.theirs, &c.base));
+        let (our_lines, their_lines) = (&ours[o.clone()], &theirs[t.clone()]);
+        if our_lines == their_lines {
+            lines.extend(borrowed(our_lines));
+            continue;
         }
+        lines.push(format!("<<<<<<< {ours_label}").into());
+        lines.extend(borrowed(our_lines));
+        lines.push("=======".into());
+        lines.extend(borrowed(their_lines));
+        lines.push(format!(">>>>>>> {theirs_label}").into());
+        // 1-based and inclusive: an empty side ends one line before it starts.
+        conflicts.push(ConflictHunk {
+            base_start: c.base.start + 1,
+            base_end: c.base.end,
+            ours_start: o.start + 1,
+            ours_end: o.end,
+            theirs_start: t.start + 1,
+            theirs_end: t.end,
+            base_snippet: base[c.base].join("\n"),
+            ours_snippet: our_lines.join("\n"),
+            theirs_snippet: their_lines.join("\n"),
+        });
+    }
+    lines.extend(borrowed(&base[pos..]));
+
+    match conflicts.is_empty() {
+        true => MergeOutcome::Clean(lines),
+        false => MergeOutcome::Conflicted { lines, conflicts },
     }
 }
 

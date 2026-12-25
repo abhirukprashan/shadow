@@ -64,6 +64,17 @@ fn disjoint_insertions_merge() {
 }
 
 #[test]
+fn moved_lines_keep_their_order() {
+    let base = ["a", "b", "x", "y", "z"];
+    let ours = ["a", "b", "x", "y", "Z"];
+    let theirs = ["b", "b", "", "x", "y", "z"];
+    match merge_lines(&base, &ours, &theirs, "o", "t") {
+        MergeOutcome::Clean(lines) => assert_eq!(joined(&lines), "b\nb\n\nx\ny\nZ"),
+        other => panic!("expected clean merge, got {other:?}"),
+    }
+}
+
+#[test]
 fn large_files_merge() {
     let base: Vec<String> = (0..30_000).map(|i| i.to_string()).collect();
     let base: Vec<&str> = base.iter().map(String::as_str).collect();
@@ -99,4 +110,19 @@ fn split_and_join_round_trip() {
     let lines = split_lines(content);
     assert_eq!(lines.join("\n"), content);
     assert!(split_lines("").is_empty());
+}
+
+#[test]
+fn conflicting_insertions_report_where_they_are() {
+    let base = ["a", "b"];
+    let ours = ["a", "OURS", "b"];
+    let theirs = ["a", "THEIRS", "b"];
+    let MergeOutcome::Conflicted { conflicts, .. } = merge_lines(&base, &ours, &theirs, "o", "t")
+    else {
+        panic!("expected conflict");
+    };
+    let c = &conflicts[0];
+    assert_eq!((c.base_start, c.base_end), (2, 1));
+    assert_eq!((c.ours_start, c.ours_end), (2, 2));
+    assert_eq!((c.theirs_start, c.theirs_end), (2, 2));
 }
