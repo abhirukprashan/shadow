@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Content manifests used for fast diffing, 3-way comparison and conflict
-//! detection.
+//! Manifests: the hash and kind of every file in a tree.
 //!
-//! A manifest is a map of workspace-relative path -> [`FileEntry`] capturing a
-//! file's size and content hash. The manifest taken at workspace creation time
-//! acts as the 3-way merge *base*, while a freshly computed manifest supplies
-//! "ours" (workspace) and "theirs" (project root).
+//! The one taken when a workspace is made is the merge base.
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -33,7 +29,6 @@ pub enum Kind {
     Symlink,
 }
 
-/// Metadata about a single tracked file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub size: u64,
@@ -79,9 +74,8 @@ fn mode_of(_: &Metadata) -> u32 {
 
 /// Whether the link at `rel` below `root` pointing at `target` stays inside `root`.
 ///
-/// Links leading out are never tracked: promoting one could expose or overwrite
-/// files elsewhere. A folder on the way that is itself a link could lead
-/// elsewhere, so none but the last component may be one.
+/// One leading out is never tracked: merging it could expose or overwrite files
+/// elsewhere. So could a folder on the way that is itself a link.
 pub fn link_stays_inside(root: &Path, rel: &Path, target: &Path) -> bool {
     stays_inside(root, rel, target, 8)
 }
@@ -347,12 +341,7 @@ fn cached(known: Option<&Manifest>, rel: &str, path: &Path) -> Option<FileEntry>
     fresh.then(|| old.clone())
 }
 
-/// Compute a manifest for the tree rooted at `root`, skipping engine-internal
-/// files and directories.
-///
-/// The walk collects the file list serially (metadata-bound), then hashes
-/// files in parallel across all cores. Each file is streamed through SHA-256
-/// in 64 KiB chunks, so peak memory stays constant regardless of file size.
+/// The manifest of the tree at `root`.
 pub fn compute(root: &Path) -> Result<Manifest> {
     compute_with(root, None)
 }
@@ -388,7 +377,6 @@ fn compute_with(root: &Path, known: Option<&Manifest>) -> Result<Manifest> {
     Ok(entries.into_iter().collect())
 }
 
-/// The classification of a path between two manifests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
     Added,
@@ -447,10 +435,8 @@ pub fn write_baseline(ws_dir: &Path, manifest: &Manifest) -> Result<()> {
     Ok(fs_utils::write_atomic(&ws_dir.join(BASELINE_FILE), &json)?)
 }
 
-/// Load the baseline manifest recorded when the workspace was created.
-///
-/// Leaves out folders that are no longer tracked in the workspace, or their
-/// files would look deleted and a merge would delete them from the project.
+/// The baseline without folders that are no longer tracked: their files would look
+/// deleted, and a merge would delete them from the project.
 pub fn baseline(ws_dir: &Path) -> Result<Manifest> {
     let mut manifest = recorded_baseline(ws_dir)?;
     let rules = cow::ignore_rules(ws_dir);

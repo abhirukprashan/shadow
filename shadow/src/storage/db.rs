@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Embedded `redb` metadata store.
+//! The metadata database, `.shadow/metadata.redb`.
 //!
-//! All durable shadow state (workspaces, internal commits and the operation
-//! log) lives in a single `.shadow/metadata.redb` file. Retries are reserved
-//! for genuine transient storage conditions (interrupted/would-block I/O);
-//! logic errors surface immediately instead of being masked by backoff.
+//! Only one process can have it open, so commands hold it as briefly as they can.
 
-// `redb::Error` is a large flat enum; boxing it would churn every call site
-// for a negligible gain on the error path only.
+// Boxing redb::Error would touch every call site to speed up the error path.
 #![allow(clippy::result_large_err)]
 
 use crate::engine::workspace::hidden_char;
@@ -52,9 +48,8 @@ const MAX_RETRIES: u32 = 8;
 /// How long to wait for another shadow process in silence.
 const QUIET_WAIT: Duration = Duration::from_secs(3);
 
-/// Handle to the embedded metadata database. Cheap to clone; the underlying
-/// [`redb::Database`] is shared behind an `Arc<Mutex<..>>`. It can be released
-/// while a long command runs and is opened again on the next use.
+/// The database, shared by its clones. [`Db::release`] lets other processes in; the
+/// next use opens it again.
 #[derive(Clone)]
 pub struct Db {
     path: std::path::PathBuf,
@@ -71,13 +66,7 @@ impl std::ops::Deref for Held<'_> {
     }
 }
 
-/// Whether a redb error is worth retrying (transient I/O only).
-///
-/// Contention inside this process is already serialised by the mutex, so the
-/// only realistic transient failures are interrupted/would-block I/O from the
-/// storage layer. Serde failures, corruption, type mismatches, etc. are
-/// deterministic and retried never. (`redb::Error` is a flat enum that
-/// collapses nested storage/table/transaction errors into top-level variants.)
+/// Whether trying again may help: only for interrupted I/O.
 fn is_transient(err: &redb::Error) -> bool {
     match err {
         redb::Error::Io(e) => matches!(
@@ -108,10 +97,7 @@ fn guard_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 impl Db {
-    /// Open (creating if necessary) the metadata database at `path`.
-    ///
-    /// Only one process can hold the database, so wait for a concurrent
-    /// command to finish instead of failing straight away.
+    /// Open or create the database, waiting while another command has it.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -179,8 +165,7 @@ impl Db {
         Ok(Held(guard))
     }
 
-    /// Run a write `f` against the database, retrying with exponential backoff
-    /// only when the storage layer reports a transient I/O condition.
+    /// Run the write `f`, again after a pause if the storage was interrupted.
     pub fn with_retry<F, T>(&self, f: F) -> Result<T>
     where
         F: Fn(&Database) -> std::result::Result<T, redb::Error>,
@@ -235,14 +220,12 @@ impl Db {
         })
     }
 
-    /// Insert or update a workspace record.
     pub fn put_workspace(&self, ws: &Workspace) -> Result<()> {
         self.put(WORKSPACES, ws.id, ws)
     }
 
     /// Replace the oldest workspace that `pick` changes, and return the change.
-    /// Reading and writing happen in one transaction, so two callers never get the same one.
-    /// The event `(kind, by, text)` is appended in that same transaction.
+    /// One transaction, so two callers never get the same task; the event goes with it.
     pub fn claim_workspace(
         &self,
         pick: impl Fn(&Workspace) -> Option<Workspace>,
@@ -282,8 +265,7 @@ impl Db {
         })
     }
 
-    /// Apply several workspace insertions and removals in a single atomic
-    /// transaction (one fsync instead of one per record).
+    /// Remove and store several workspaces in one transaction.
     pub fn apply_workspace_changes(&self, removes: &[String], puts: &[Workspace]) -> Result<()> {
         let puts: Vec<(String, Vec<u8>)> = puts
             .iter()
@@ -304,7 +286,6 @@ impl Db {
         })
     }
 
-    /// Remove a workspace record (used when pruning ghost metadata).
     pub fn remove_workspace(&self, key: &str) -> Result<()> {
         self.remove(WORKSPACES, key)
     }
@@ -463,7 +444,7 @@ impl Db {
         })
     }
 
-    /// The newest events that `keep` accepts, up to `count` (oldest first), and the newest sequence number.
+    /// Up to `count` of the newest events `keep` accepts, oldest first, and the newest number.
     pub fn newest_events(
         &self,
         count: usize,

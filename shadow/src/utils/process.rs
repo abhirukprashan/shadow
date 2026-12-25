@@ -11,8 +11,7 @@ use std::{env, fs};
 
 use uuid::Uuid;
 
-/// The shell used for `shadow checkout`, honouring `$SHELL`, which Git Bash
-/// sets on Windows too.
+/// The shell for `shadow checkout`: `$SHELL`, which Git Bash sets on Windows too.
 pub fn shell_path() -> String {
     env::var("SHELL").unwrap_or_else(|_| {
         let default = if !cfg!(windows) {
@@ -26,9 +25,8 @@ pub fn shell_path() -> String {
     })
 }
 
-/// Find the file that `name` runs on Windows, looking in `dir` when it is a
-/// relative path. Windows itself only finds `.exe` files, but npm, bun and most
-/// other Node tools are `.cmd` files.
+/// The file that `name` runs on Windows, below `dir` if it is a path. Windows itself
+/// finds only `.exe`, but most Node tools are `.cmd` files.
 pub fn find_program(name: &str, dir: &Path) -> Option<PathBuf> {
     let path = env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<PathBuf> = if name.contains(['/', '\\']) {
@@ -138,8 +136,8 @@ pub(crate) struct Captured {
     pub truncated: bool,
 }
 
-/// A private temporary file that a child writes its output to. A file, not a
-/// pipe: a background process the command started cannot keep us waiting.
+/// A private file for the output of a child. Not a pipe: a background process that the
+/// child leaves behind would keep us waiting.
 fn spool() -> io::Result<(fs::File, PathBuf)> {
     let path = env::temp_dir().join(format!("shadow-out-{}", Uuid::new_v4().simple()));
     let mut options = fs::OpenOptions::new();
@@ -149,8 +147,8 @@ fn spool() -> io::Result<(fs::File, PathBuf)> {
     Ok((options.open(&path)?, path))
 }
 
-/// Windows hands every inheritable handle to a child, our own stdout pipe too: a
-/// background process the command starts would keep whoever reads us waiting.
+/// Keep our own handles from the child: Windows hands down every inheritable one, and
+/// whoever reads our stdout would wait for the background processes too.
 fn keep_own_handles() {
     #[cfg(windows)]
     {
@@ -217,9 +215,8 @@ fn wait_for(
     Ok(None)
 }
 
-/// Run `command` and wait for it. Past `limit`, its whole process tree is stopped and the
-/// status is `None`. With `keep`, the last characters of its stdout and stderr are returned
-/// instead of shown.
+/// Run `command`. Past `limit` it is killed with its children, and has no status. With
+/// `keep`, the last characters it wrote are returned instead of shown.
 pub(crate) fn run_command(
     command: &mut Command,
     limit: Option<Duration>,

@@ -5,7 +5,7 @@
 
 use super::*;
 
-/// Serialisable manifest written to `.shadow/conflicts/<workspaces>.json`.
+/// `.shadow/conflicts/<merge>.json`.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct ConflictManifest {
     kind: String,
@@ -163,7 +163,7 @@ pub fn pending(engine: &Engine, key: Option<&str>) -> Result<Vec<PendingConflict
     Ok(rows)
 }
 
-/// Make the staged file of a conflict the whole file of one side: `project` or a source workspace.
+/// Settle a conflict with the whole file of one side: `project` or a source workspace.
 /// `edited` keeps the file as resolved by hand.
 pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<()> {
     check_key(key)?;
@@ -230,7 +230,7 @@ pub fn take_side(engine: &Engine, key: &str, path: &str, side: &str) -> Result<(
     blob.write(&engine.staging_dir(key), path)
 }
 
-/// Forget merge `key`: its conflicts, staging and saved resolutions. Returns false when none were pending.
+/// Forget a merge: its conflicts, staging and saved resolutions. False if none were pending.
 pub fn abort(engine: &Engine, key: &str) -> Result<bool> {
     check_key(key)?;
     let Some(manifest) = read_manifest(engine, key)? else {
@@ -246,11 +246,8 @@ pub fn abort(engine: &Engine, key: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Keep the edits a user or agent made to the staged conflict files.
-///
-/// Staging is wiped by every merge, so this must run first. Each edited file is
-/// stored under its conflict's fingerprint. A missing file is not an edit:
-/// clearing out staging must never delete anything from the project.
+/// Save what was edited in staging, which the next merge wipes, under the fingerprint
+/// of its conflict. A missing file is no edit: it must not delete anything.
 pub(super) fn save_staged_edits(engine: &Engine, key: &str) -> Result<()> {
     let json_path = engine.conflicts_json_path(key);
     if !json_path.exists() {
@@ -264,8 +261,7 @@ pub(super) fn save_staged_edits(engine: &Engine, key: &str) -> Result<()> {
             )
         })?;
     for c in manifest.conflicts {
-        // The manifest is a plain file: never trust it to name paths. An empty
-        // fingerprint means an older version of shadow wrote it.
+        // A plain file: never trust its paths. An old version wrote no fingerprint.
         merger::sanitize_rel(&c.path)?;
         if !is_fingerprint(&c.fingerprint) {
             continue;
@@ -279,10 +275,8 @@ pub(super) fn save_staged_edits(engine: &Engine, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Replace a conflict with the user's saved edit of it, if there is one.
-///
-/// An edit that still contains conflict markers is unfinished: it stays a
-/// conflict, but is staged again as the user left it.
+/// Replace a conflict with its saved edit. One that still has markers is unfinished: it
+/// is staged again as it was left.
 pub(super) fn apply_saved_edit(
     engine: &Engine,
     decision: Decision,

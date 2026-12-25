@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Line-level three-way (diff3) merging with Git-compatible conflict markers.
+//! Three-way merge of lines, with the conflict markers Git uses.
 //!
-//! Given a shared `base` and two derived versions (`ours`, `theirs`) the merge
-//! is performed hunk-by-hunk:
-//!
-//! * changes to non-overlapping line ranges are merged automatically;
-//! * changes to overlapping ranges are reported as [`ConflictHunk`]s and, when
-//!   materialised, written using standard `<<<<<<<` / `=======` / `>>>>>>>`
-//!   markers so that native IDE merge UIs light up.
-//!
-//! Lines are borrowed from the inputs. Only marker lines are allocated.
+//! Changes to different lines merge; changes that touch conflict. Lines are borrowed
+//! from the inputs.
 
 use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffOp, DiffTag, capture_diff_slices_deadline};
@@ -19,8 +12,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-/// A conflicting region, expressed as 1-based inclusive line ranges in each of
-/// the three inputs, together with the competing snippets.
+/// Where a conflict is: 1-based inclusive lines in each input, and the text there.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConflictHunk {
     pub base_start: usize,
@@ -34,13 +26,10 @@ pub struct ConflictHunk {
     pub theirs_snippet: String,
 }
 
-/// The result of merging one file's lines.
 #[derive(Debug, Clone)]
 pub enum MergeOutcome<'a> {
-    /// No overlapping changes; the merged lines are conflict-free.
     Clean(Vec<Cow<'a, str>>),
-    /// Overlapping changes were found. `lines` contains the merged content with
-    /// Git conflict markers already injected.
+    /// `lines` has the conflict markers in it.
     Conflicted {
         lines: Vec<Cow<'a, str>>,
         conflicts: Vec<ConflictHunk>,
@@ -193,8 +182,7 @@ pub fn as_text(bytes: &[u8]) -> Option<&str> {
         .filter(|text| !text.contains('\0'))
 }
 
-/// Split file content into lines in a way that round-trips exactly when
-/// joined with `\n`. Borrows from `content` — no allocations.
+/// The lines of `content`; joined with `\n` they give it back exactly.
 pub fn split_lines(content: &str) -> Vec<&str> {
     if content.is_empty() {
         Vec::new()

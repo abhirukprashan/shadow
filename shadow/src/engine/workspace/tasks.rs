@@ -40,9 +40,8 @@ impl Engine {
         }
     }
 
-    /// Hand the oldest task that needs an owner (or, as `reviewer`, a review) to the acting agent.
-    /// A reviewer also gets a copy of the task to test in.
-    /// `only` limits the claim to that one workspace.
+    /// Give the acting agent the oldest task that needs an owner, or a review if `reviewer`,
+    /// with a copy to test in. `only` limits it to one workspace.
     pub fn claim(
         &self,
         reviewer: bool,
@@ -280,7 +279,7 @@ impl Engine {
         Ok(done)
     }
 
-    /// Mark the task as failed. Only its owner may, when it has one.
+    /// Give up on a task. Only its owner may, when it has one.
     pub fn fail(&self, ws: &Workspace, text: &str) -> Result<Workspace> {
         let agent = self.actor();
         check_line("summary", text)?;
@@ -369,8 +368,8 @@ impl Engine {
         })
     }
 
-    /// Remove the review copy `reviewer` made of task `name`, if any. Only warns on
-    /// failure: the task record already changed, and the copy can be dropped later.
+    /// Remove the review copy of task `name`. A failure is only a warning: the task has
+    /// already moved on.
     pub fn drop_review_copy(&self, name: &str, reviewer: Option<&str>) {
         let Some(reviewer) = reviewer else { return };
         let Ok(copy) = self.find(&review_copy_name(name, reviewer)) else {

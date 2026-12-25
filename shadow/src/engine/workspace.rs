@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! The central workspace engine.
-//!
-//! [`Engine`] ties together the CoW primitives, the `redb` metadata store, the
-//! heartbeat liveness tracker and the manifest-based snapshotting. It is the
-//! single entry point used by the CLI.
+//! The engine: a project and its workspaces.
 
 mod tasks;
 mod undo;
@@ -29,16 +25,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-/// Name of the sidecar file holding a workspace's baseline manifest.
+/// The manifest of a workspace as it was made.
 pub const BASELINE_FILE: &str = ".shadow-baseline.json";
 
-/// Directory inside a workspace holding a reflinked copy of the pristine base
-/// tree, used as the merge base for line-level three-way merging.
+/// The files of a workspace as it was made: the merge base.
 pub const BASELINE_DIR: &str = ".shadow-baseline";
 
-/// Directory inside a workspace holding its checkpoints, so that they come and
-/// go with the workspace. Each has a `manifest.json` describing the whole tree,
-/// and under `files/` only what differs from the baseline.
+/// The checkpoints of a workspace: each a `manifest.json` of the whole tree, and in
+/// `files/` only what differs from the baseline.
 const CHECKPOINTS_DIR: &str = ".shadow-checkpoints";
 
 /// Marks the undo directory of a merge that has not finished.
@@ -47,7 +41,6 @@ const UNFINISHED: &str = "unfinished";
 /// Largest brief a task can be given.
 pub const MAX_BRIEF: usize = 64 * 1024;
 
-/// Root-relative locations owned by the engine.
 #[derive(Clone)]
 pub struct Engine {
     root: PathBuf,
@@ -76,14 +69,12 @@ impl Engine {
         self.actor.as_deref()
     }
 
-    /// Open the engine rooted at `root`, creating engine directories and the
-    /// metadata store if they do not yet exist.
+    /// Open the project at `root`, setting it up if it is new.
     pub fn open(root: &Path) -> Result<Self> {
         let workspaces_dir = root.join(".shadow-workspaces");
         let staging_dir = root.join(".shadow").join("staging");
         let db_path = root.join(".shadow/metadata.redb");
 
-        // Creating the staging dir also creates its `.shadow` parent.
         fs::create_dir_all(&workspaces_dir)?;
         fs::create_dir_all(&staging_dir)?;
         for dir in [&workspaces_dir, &root.join(".shadow")] {
@@ -163,8 +154,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Roll back a merge that was killed half way. The open database proves
-    /// that no other merge is running.
+    /// Roll back a merge that was killed half way: we have the database, so none is running.
     fn recover(&self) -> Result<Option<String>> {
         let Ok(kept) = fs::read_dir(self.root.join(".shadow/undo")) else {
             return Ok(None);
@@ -252,11 +242,7 @@ impl Engine {
         self.recovered.as_deref()
     }
 
-    /// Find the project root for `start` by walking up its ancestors looking
-    /// for an existing engine layout (`.shadow/metadata.redb`).
-    ///
-    /// This lets commands such as `shadow commit` work from inside a workspace
-    /// directory, where the current directory is not itself the project root.
+    /// The project that `start` is in, also from inside a workspace.
     pub fn discover(start: &Path) -> Option<PathBuf> {
         let start = canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
         for ancestor in start.ancestors() {
@@ -267,8 +253,7 @@ impl Engine {
         None
     }
 
-    /// Open the engine for `start`, using [`Engine::discover`] to locate the
-    /// project root, or `start` itself when no existing engine is found.
+    /// Open the project that `start` is in, or a new one there.
     pub fn open_discovered(start: &Path) -> Result<Self> {
         let root = Self::discover(start).unwrap_or_else(|| start.to_path_buf());
         Self::open(&root)
@@ -287,7 +272,6 @@ impl Engine {
         &self.db_path
     }
 
-    /// Path to the machine-readable conflict manifest.
     pub fn conflicts_json_path(&self, key: &str) -> PathBuf {
         self.root
             .join(".shadow")
@@ -295,7 +279,6 @@ impl Engine {
             .join(format!("{key}.json"))
     }
 
-    /// Directory holding the user's saved edits to conflicted files.
     pub fn resolutions_dir(&self) -> PathBuf {
         self.root.join(".shadow/resolved")
     }
@@ -304,7 +287,6 @@ impl Engine {
         &self.db
     }
 
-    /// Canonical directory name for a workspace (`<name>_<uuid>`).
     pub(crate) fn dir_name(name: &str, id: Uuid) -> String {
         format!("{name}_{id}")
     }
@@ -319,11 +301,7 @@ impl Engine {
         ws
     }
 
-    /// Create a new CoW workspace, optionally stacked on `parent`.
-    ///
-    /// The base tree (the parent workspace, or the project root when `parent`
-    /// is `None`) is materialised via reflinks *and hashed in the same walk*,
-    /// so the baseline manifest costs no extra tree traversal.
+    /// Make a workspace from the project, or from the workspace `parent`.
     pub fn create(&self, name: &str, parent: Option<&str>) -> Result<Workspace> {
         self.create_with(name, parent, &Details::default(), |_| Ok(()))
     }
@@ -345,8 +323,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Like [`Engine::create`], but runs `extra` on the new folder after it is
-    /// filled and before the workspace is recorded. Its failure leaves nothing behind.
+    /// [`Engine::create`], but `extra` runs on the new folder before it is recorded. If it
+    /// fails, nothing is left behind.
     pub fn create_with(
         &self,
         name: &str,
@@ -404,8 +382,8 @@ impl Engine {
         let marker = creating.join(&dir);
         fs::write(&marker, "")?;
         fs::create_dir_all(&ws_path)?;
-        // Copying can take minutes: let other agents use the database meanwhile.
-        // The heartbeat tells their cleanup that this folder is still being made.
+        // Copying can take minutes, so let others have the database; the heartbeat keeps
+        // their cleanup away from this folder.
         let alive = Heartbeat::new(&ws_path).start_refresher();
         self.db.release()?;
         if let Err(e) = self
@@ -452,7 +430,6 @@ impl Engine {
         Ok(ws)
     }
 
-    /// Fill a new workspace directory from `base_dir`.
     fn fill(&self, name: &str, base_dir: &Path, ws_path: &Path, bare: bool) -> Result<()> {
         let baseline = ws_path.join(BASELINE_DIR);
         let manifest = match bare {
@@ -463,8 +440,7 @@ impl Engine {
             false => {
                 let manifest = cow::materialize(base_dir, &baseline, ws_path)
                     .with_context(|| format!("copying '{name}' from base"))?;
-                // Always the project's packages, even for a stacked workspace: links to
-                // a parent's would break once the parent is merged or dropped.
+                // From the project even for a stacked workspace: its parent may be dropped.
                 cow::link_packages(&self.root, ws_path)
                     .with_context(|| format!("linking installed packages into '{name}'"))?;
                 manifest
@@ -492,9 +468,7 @@ impl Engine {
     }
 
     pub fn find(&self, name: &str) -> Result<Workspace> {
-        // Every name-based command lands here, so checking up front covers
-        // them all in one place. A folder name `<name>_<uuid>` (as in the path) is accepted too,
-        // but only when no workspace has the exact name.
+        // A folder name, `<name>_<uuid>`, is accepted too if no workspace has that name.
         let all = self.list()?;
         let active = |w: &&Workspace| w.status == WorkspaceStatus::Active;
         let exact = all
@@ -637,14 +611,11 @@ impl Engine {
         self.touch_workspace(&ws)
     }
 
-    /// Refresh a workspace's heartbeat (avoids a second DB lookup when the
-    /// caller already resolved the record).
     pub fn touch_workspace(&self, ws: &Workspace) -> Result<()> {
         Heartbeat::new(Path::new(&ws.path)).write()
     }
 
-    /// Mark `ws` as in use until the returned file is closed. The system closes
-    /// it even if shadow is killed, so a crash never blocks a workspace.
+    /// Mark `ws` as in use until the file is closed, which the system does even if we crash.
     pub fn hold(&self, ws: &Workspace) -> Result<fs::File> {
         let path = self.busy_path(ws);
         fs::create_dir_all(path.parent().unwrap_or(&self.root))?;
@@ -696,7 +667,6 @@ impl Engine {
         snapshot::baseline(Path::new(&ws.path))
     }
 
-    /// Directory holding the workspace's pristine base tree (merge base).
     pub fn baseline_dir(&self, ws: &Workspace) -> PathBuf {
         Path::new(&ws.path).join(BASELINE_DIR)
     }
@@ -711,7 +681,6 @@ impl Engine {
         Ok(dir)
     }
 
-    /// Load the current (live) manifest of a workspace's tracked files.
     pub fn workspace_manifest(&self, ws: &Workspace) -> Result<Manifest> {
         snapshot::compute(Path::new(&ws.path))
     }
@@ -746,7 +715,7 @@ impl Engine {
             .join(id.to_string())
     }
 
-    /// Save the workspace's current files, returning them as a manifest too.
+    /// Save the files of `ws`, and return their manifest too.
     fn checkpoint(&self, ws: &Workspace, message: &str) -> Result<(Commit, Manifest)> {
         let commit = Commit {
             id: Uuid::new_v4(),
@@ -775,8 +744,7 @@ impl Engine {
         Ok((commit, manifest))
     }
 
-    /// Put a workspace's files back to the checkpoint whose id starts with
-    /// `prefix`. The current files are checkpointed first, so nothing is lost.
+    /// Put a workspace back to a checkpoint, saving its files in a new one first.
     pub fn restore(&self, prefix: &str) -> Result<Commit> {
         let mut found = self.db.commits()?;
         found.retain(|c| c.id.to_string().starts_with(prefix));
@@ -844,12 +812,10 @@ impl Engine {
         Ok(commit)
     }
 
-    /// Internal checkpoints across all workspaces, oldest first.
     pub fn commits(&self) -> Result<Vec<Commit>> {
         self.db.commits()
     }
 
-    /// Resolve the workspace that contains `path`, if any.
     pub fn find_by_path(&self, path: &Path) -> Result<Workspace> {
         let canonical = canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let all = self.list()?;
@@ -863,19 +829,12 @@ impl Engine {
             .ok_or_else(|| anyhow::anyhow!("not inside a tracked workspace"))
     }
 
-    /// Drop a workspace: detach any children, set the directory aside and remove
-    /// the metadata.
-    ///
-    /// Reflink-based children hold independent references to their data, so
-    /// deleting a parent never corrupts a child; children are simply detached
-    /// from the dropped parent. All metadata mutations happen in one atomic
-    /// transaction.
+    /// Drop a workspace; undo can bring it back. Workspaces made from it stay, without a parent.
     pub fn drop(&self, name: &str) -> Result<()> {
         let ws = self.find(name)?;
         self.check_idle(&ws)?;
         let reviewer = ws.reviewer.clone();
 
-        // Detach children (CoW refcounts stay valid; lineage just changes).
         let detached: Vec<Workspace> = self
             .list()?
             .into_iter()
@@ -1012,14 +971,12 @@ impl Engine {
         Ok(pruned)
     }
 
-    /// The filesystem name for this project's root (cached at open).
     pub fn fs_name(&self) -> &str {
         &self.fs_name
     }
 }
 
-/// Workspace names become directory names and DB keys, so a name like
-/// `../x` or `/abs` has to be rejected before it reaches the filesystem.
+/// A name becomes a folder, so refuse `../x` and the like.
 pub fn validate_workspace_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 64

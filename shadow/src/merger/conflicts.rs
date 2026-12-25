@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Merge orchestration for both merge modes.
+//! The merge itself, into the project (promotion) or a new workspace (integration).
 //!
-//! * **Promotion** (`shadow merge <ws>`): squash the workspace HEAD state into
-//!   the project root, staged in `.shadow/staging/<ws>/` and applied atomically.
-//! * **Integration** (`shadow merge <a> <b> --out <new>`): combine the HEAD
-//!   states of two finished workspaces into a brand-new CoW workspace without
-//!   mutating the sources.
+//! 1. [`merge_onto`] decides per changed path: write, delete or conflict.
+//! 2. [`finalize`] stages the result, runs the check and applies it.
 //!
-//! Both paths run a line-level diff3 merge. Non-overlapping changes are merged
-//! automatically; overlapping changes abort the merge, keep the target pristine
-//! and are delivered either to a TTY or as a machine-readable
-//! `.shadow/conflicts/<workspaces>.json` manifest.
-//!
-//! Edits made to the staged conflict files are picked up by the next merge
-//! (see [`save_staged_edits`]), so resolving them there and retrying works.
-//!
-//! Decisions are evaluated in parallel (one task per changed path).
+//! On a conflict the target stays as it was. The files with markers wait in
+//! `.shadow/staging`, and the next merge picks up what was edited there.
 
 mod resolve;
 mod revert;
@@ -57,13 +47,12 @@ struct Used {
     root: BTreeMap<String, Option<FileEntry>>,
 }
 
-/// Names the staging folder and manifest of a merge: merges of other workspaces do not touch them.
+/// The name of a merge, for its staging folder and conflicts manifest.
 fn merge_key(sources: &[&Workspace]) -> String {
     let names: Vec<&str> = sources.iter().map(|w| w.name.as_str()).collect();
     names.join("+")
 }
 
-/// Which flavour of merge is being performed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeKind {
@@ -80,7 +69,6 @@ impl MergeKind {
     }
 }
 
-/// A conflict in a single file, with the staged path containing markers.
 #[derive(Debug, Clone, Serialize)]
 pub struct FileConflict {
     pub path: String,
@@ -102,7 +90,6 @@ pub struct MergeReport {
     pub written: Vec<String>,
     pub deleted: Vec<String>,
     pub conflicts: Vec<FileConflict>,
-    /// Name of the newly created workspace (integration merges only).
     pub output_workspace: Option<String>,
     /// Path of the conflict manifest when the merge conflicted.
     pub conflicts_json: Option<PathBuf>,
@@ -227,7 +214,7 @@ fn identity(entry: Option<&FileEntry>) -> Option<(&str, Kind)> {
     entry.map(|e| (e.hash.as_str(), e.kind))
 }
 
-/// The mode of a merged file: an existing project file keeps its own, and the executable bit follows `kind`.
+/// The mode of a merged file: `mode`, with the executable bit that `kind` asks for.
 fn merged_mode(kind: Kind, mode: u32) -> u32 {
     match kind {
         Kind::Executable => mode | ((mode & 0o444) >> 2),
@@ -235,10 +222,8 @@ fn merged_mode(kind: Kind, mode: u32) -> u32 {
     }
 }
 
-/// Identify a conflict by its path and the content hashes of its three inputs.
-///
-/// A saved resolution only applies to the inputs it was made for: if any side
-/// changes afterwards, the fingerprint differs and the conflict is raised anew.
+/// Names a conflict by its path and three inputs, so that a saved resolution is not
+/// used once one of them has changed.
 fn fingerprint(
     path: &str,
     base: Option<&FileEntry>,
@@ -279,7 +264,7 @@ fn crlf(text: &str) -> Option<bool> {
     (crlf == 0 || crlf == lf).then_some(crlf > 0)
 }
 
-/// `ours` in the line endings of `theirs`, when only the workspace changed a text file's CRLF style.
+/// `ours` with the line endings of `theirs`, when only the workspace changed them.
 fn restyle(ours: &[u8], base: &[u8], theirs: &[u8]) -> Option<Vec<u8>> {
     let (o, b, t) = (
         diff3::as_text(ours)?,
@@ -315,7 +300,6 @@ fn as_lf(text: &str, unify: bool) -> Cow<'_, str> {
     }
 }
 
-/// Three-way merge of a single path.
 fn merge_path(
     path: &str,
     base: Option<Blob>,
@@ -437,8 +421,8 @@ impl std::fmt::Display for LeftOut {
 
 impl std::error::Error for LeftOut {}
 
-/// What `ws` changed, or an error naming the changed files that the project's rules leave out:
-/// dropping them quietly would lose the work when the workspace is removed.
+/// What `ws` changed; an error if the project's rules leave some of it out, since
+/// those edits would be lost with the workspace.
 fn changed_paths(
     engine: &Engine,
     ws: &Workspace,
@@ -516,15 +500,10 @@ fn take_ours(
     Ok(Decision::Write(path.to_string(), content))
 }
 
-/// Merge everything `ws` changed since its own baseline onto the project root.
+/// Decide every path that `ws` changed since its baseline.
 ///
-/// `prior` (with the label of the workspace it came from) holds decisions
-/// already taken for an earlier workspace; they stand in for the root's copy of
-/// those paths. The result contains `prior` plus this workspace's decisions.
-///
-/// Paths changed only in the root are skipped entirely: the outcome would write
-/// the root's own bytes back over itself. This keeps the cost proportional to
-/// the workspace's changes.
+/// `prior` holds the decisions of an earlier workspace, `prior_label`; they stand in
+/// for the project's files. Paths that only the project changed need no decision.
 fn merge_onto(
     engine: &Engine,
     ws: &Workspace,
@@ -538,8 +517,7 @@ fn merge_onto(
     let ours = engine.workspace_manifest(ws)?;
     let paths = changed_paths(engine, ws, &base, &ours)?;
 
-    // Baseline manifests are plain files, so treat every key as hostile
-    // before it touches the filesystem.
+    // The manifest is a plain file: check its paths before using them.
     for p in &paths {
         merger::sanitize_rel(p)?;
     }
@@ -583,8 +561,7 @@ fn merge_onto(
                 return Ok((path, decision, from_root, theirs_label));
             }
 
-            // Paths the manifests do not list count as absent even if something
-            // is there, such as a link out of the project.
+            // A path the manifest does not list is absent, even if a link out of the project is there.
             let read = |dir: &Path, entry: Option<&FileEntry>| match entry {
                 Some(_) => Blob::read(dir, &path),
                 None => Ok(None),
@@ -612,13 +589,13 @@ fn merge_onto(
     Ok(prior)
 }
 
-/// Promotion merge: squash a workspace's HEAD into the project root.
+/// Merge a workspace into the project.
 pub fn promote(engine: &Engine, name: &str, dry_run: bool) -> Result<MergeReport> {
     promote_checked(engine, name, dry_run, None, &|| Ok(()))
 }
 
-/// [`promote`] that first runs `check` on the merged result; a failing check applies nothing.
-/// `gate` is asked again once the merge has its turn, since the wait can be long.
+/// [`promote`], but `check` must pass on the result first. `gate` is asked again after
+/// the wait for the merge turn, which can be long.
 pub fn promote_checked(
     engine: &Engine,
     name: &str,
@@ -638,7 +615,7 @@ fn merge_into_project(
     gate: &dyn Fn() -> Result<()>,
 ) -> Result<MergeReport> {
     crate::engine::workspace::check_not_copy(ws)?;
-    // Held until the merge is applied, also across retries: it blocks other merges, never the person's edits.
+    // Held across retries too. It blocks other merges, never edits by hand.
     let _turn = (!dry_run).then(|| engine.merge_turn()).transpose()?;
     if !dry_run {
         gate().context("changed while waiting for another merge; run the merge again")?;
@@ -727,7 +704,7 @@ fn merge_held(
     Ok(report)
 }
 
-/// Keep, for a `merge --out`, the files it wrote (`merged/`) and what the project had at those paths (`root/`).
+/// Keep what a `merge --out` wrote (`merged/`), and what the project had there (`root/`).
 fn keep_merge_files(engine: &Engine, op: Uuid, merged: &Path, writes: &[String]) -> Result<()> {
     let dir = engine.undo_dir(op);
     for rel in writes {
@@ -839,8 +816,7 @@ fn finalize(
 
     apply_staged(engine, plan, &staging, &writes, &deletes)?;
 
-    // The merge is in place, so its resolutions are spent, and the manifest
-    // describes staged files that no longer exist.
+    // The merge is in place: its resolutions and manifest are used up.
     for fingerprint in &plan.used.resolutions {
         let _ = fs::remove_dir_all(engine.resolutions_dir().join(fingerprint));
     }
@@ -1016,7 +992,7 @@ fn is_fingerprint(text: &str) -> bool {
     text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Run `check` in a temporary copy of the project with the staged merge applied, then remove the copy.
+/// Run `check` in a copy of the project with the staged merge applied.
 fn run_check(
     engine: &Engine,
     check: &Check,
@@ -1115,12 +1091,7 @@ fn prune_resolutions(engine: &Engine) {
     }
 }
 
-/// Integration merge: combine two workspaces into a new one.
-///
-/// The new workspace starts from the current root, so each source contributes
-/// what it changed since its *own* baseline, exactly as promoting them one
-/// after the other would. The sources may have been created at different times
-/// and the root may have moved on since.
+/// Merge two workspaces into a new one, as if one were promoted after the other.
 pub fn integrate(
     engine: &Engine,
     first: &str,

@@ -55,14 +55,9 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-/// Warn when creating a workspace would clone more than this many bytes.
-/// Reflink filesystems share blocks (cheap), but copy-fallback filesystems
-/// pay the full cost — plus a pristine baseline copy — per workspace.
+/// Above either of these, `new` warns that every workspace is a big copy.
 const WARN_TREE_BYTES: u64 = 1 << 30; // 1 GiB
 
-/// Warn when creating a workspace would clone more than this many files.
-/// Tiny-file trees (e.g. huge `src/` checkouts) are slow to walk and copy
-/// even when their byte size looks modest.
 const WARN_TREE_FILES: u64 = 50_000;
 
 /// How long a merge check may run when no `--check-timeout` is given.
@@ -80,10 +75,8 @@ pub fn handle_command(cmd: Commands, agent: Option<String>, chief: bool) -> Resu
     let agent = agent.as_deref();
     let chief = chief || env::var("SHADOW_CHIEF").is_ok_and(|v| v == "1");
     let cwd = env::current_dir()?;
-    // Only `init`/`new` may bootstrap an engine layout in the current
-    // directory; every other command must find an existing project, so a
-    // stray invocation from e.g. `/tmp` can no longer litter a fresh
-    // `.shadow/` tree into an unrelated directory.
+    // Only these two set up a project: any other command run in the wrong folder must
+    // not leave a `.shadow` there.
     let engine = match &cmd {
         Commands::Init { .. } | Commands::New { .. } => Engine::open_discovered(&cwd)?,
         _ => {
@@ -780,8 +773,7 @@ fn print_event(e: &Event) {
 
 /// Print the events after `since` (default: the last 20). With `follow`, keep printing.
 ///
-/// The database is opened only for each read: between reads it is released, and
-/// the published event number (`events.seq`) says when there is something new.
+/// `events.seq` says when there is a new one, so the database stays free in between.
 fn cmd_events(
     engine: Engine,
     since: Option<u64>,
@@ -912,8 +904,8 @@ fn cmd_wait(
     let mut all = Vec::new();
     let mut polls = 0u32;
     loop {
-        // Reopened only when a change was published (or every 10th poll, in case a publish was lost):
-        // a waiting command must not lock out the others.
+        // Opened only after a change, or every 10th poll in case one was missed: waiting must
+        // not lock out the others.
         let now = Db::published_seq(&db_path);
         if published != Some(now) || polls.is_multiple_of(10) {
             published = Some(now);
@@ -990,9 +982,7 @@ fn cmd_checkout(engine: Engine, name: &str) -> Result<()> {
     check_unfrozen(&ws)?;
     let ws_path = Path::new(&ws.path);
 
-    // Non-interactive contexts (scripts, CI, AI agents) cannot use an
-    // interactive subshell: print the path so callers can `cd` themselves,
-    // and keep the workspace heartbeat alive while they work.
+    // A script or agent cannot use a subshell: print the path instead.
     if !std::io::stdin().is_terminal() {
         engine.touch_workspace(&ws)?;
         println!("{}", ws.path);
@@ -1004,8 +994,7 @@ fn cmd_checkout(engine: Engine, name: &str) -> Result<()> {
         return Ok(());
     }
 
-    // The open database locks out every other shadow process, so release it
-    // before handing over to the shell.
+    // Let other commands have the database while the shell runs.
     let _busy = engine.hold(&ws)?;
     drop(engine);
 
@@ -1016,8 +1005,6 @@ fn cmd_checkout(engine: Engine, name: &str) -> Result<()> {
         name,
         ws_path.display()
     );
-    // Keep the heartbeat fresh for the whole subshell session so long-lived
-    // checkouts never look idle.
     let _guard = Heartbeat::new(ws_path).start_refresher();
     ignore_ctrl_c();
     let status = checkout_command(&shell, ws_path)
@@ -1031,8 +1018,7 @@ fn cmd_checkout(engine: Engine, name: &str) -> Result<()> {
 
 fn cmd_path(engine: &Engine, name: &str, json: bool) -> Result<()> {
     let ws = engine.find(name)?;
-    // Acting as a keep-alive: every path resolution refreshes the heartbeat,
-    // so scripts/agents that poll `shadow path` keep the workspace active.
+    // Counts as use, so an agent that asks for the path keeps the workspace active.
     engine.touch_workspace(&ws)?;
     show(
         json,
@@ -1344,13 +1330,11 @@ fn cmd_exec(
     }
     let ws_path = Path::new(&ws.path);
     let root = engine.root().to_path_buf();
-    // The open database locks out every other shadow process, so release it
-    // before running a command of unknown length.
+    // Let other commands have the database while this one runs.
     let _busy = engine.hold(&ws)?;
     drop(engine);
 
-    // Local artifact isolation: keep build output inside the workspace. npm's
-    // download cache is safe to share, and saves downloading everything again.
+    // Build output stays in the workspace. The npm download cache is safe to share.
     let artifacts = ws_path.join(".shadow-artifacts");
     std::fs::create_dir_all(&artifacts)?;
 
@@ -1379,8 +1363,6 @@ fn cmd_exec(
     command.env("SHADOW_WORKSPACE", &ws.name);
     command.env("SHADOW_WORKSPACE_PATH", ws_path);
 
-    // Refresh the heartbeat for the entire command runtime, however long it
-    // runs, so the workspace never looks idle mid-build.
     let _guard = Heartbeat::new(ws_path).start_refresher();
 
     ignore_ctrl_c();
@@ -2015,10 +1997,7 @@ fn cmd_undo(engine: &Engine, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Render a workspace's ancestry as `main -> parent -> ... -> name`.
-///
-/// Takes the pre-loaded workspace list so callers looping over many workspaces
-/// don't trigger a full metadata scan per row.
+/// Where a workspace comes from: `main -> parent -> name`.
 fn describe_lineage(all: &[Workspace], ws: &Workspace) -> String {
     let mut chain = vec![ws.name.clone()];
     let mut cursor = ws.parent_id;
@@ -2036,12 +2015,7 @@ fn describe_lineage(all: &[Workspace], ws: &Workspace) -> String {
     chain.join(" -> ")
 }
 
-/// Warn (non-blocking) when the project tree is large enough that cloning it
-/// into a workspace deserves a heads-up.
-///
-/// Uses the exact copy set (`tree_stats` skips everything `materialize`
-/// skips), so the numbers describe the real clone cost. Runs on stderr and
-/// never prompts: script/agent flows stay unattended.
+/// Warn on stderr when the project is large. Never asks: scripts and agents run this.
 fn warn_if_large(engine: &Engine) {
     let Ok((bytes, files)) = crate::co_w::cow::tree_stats(engine.root()) else {
         return;
@@ -2089,10 +2063,7 @@ fn humanize_age(created: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
-/// Print a colorized, git-style line diff with 3 lines of context.
-///
-/// Unchanged runs longer than the context window collapse into a `...`
-/// marker instead of flooding the terminal.
+/// Print the changed lines in colour, with 3 lines around them.
 fn print_line_diff(old: &str, new: &str) {
     const CONTEXT: usize = 3;
     let old: Vec<&str> = old.lines().collect();

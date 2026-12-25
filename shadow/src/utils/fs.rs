@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Filesystem helpers: type detection and content hashing.
+//! Hashing files, real paths, and the name of a filesystem.
 
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Chunk size for streaming file reads (keeps peak memory constant regardless
-/// of file size).
 const HASH_CHUNK: usize = 64 * 1024;
 
-/// Stream a file through SHA-256, returning `(hex digest, size in bytes)`.
-///
-/// Unlike a whole-file `fs::read` + hash, this uses constant memory and works
-/// on files much larger than RAM.
+/// The SHA-256 and size of a file, read in chunks so its size does not matter.
 pub fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -48,10 +43,7 @@ pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Detect the filesystem name for the volume containing `path`.
-///
-/// Falls back to `"unknown"` rather than failing so callers can always choose a
-/// safe copy-based strategy.
+/// The filesystem `path` is on, or `unknown`.
 pub fn detect_fs_name(path: &Path) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -103,11 +95,9 @@ fn windows_fs_name(path: &Path) -> Option<String> {
     found.then(|| String::from_utf16_lossy(&name[..len]).to_ascii_lowercase())
 }
 
-/// Map a Linux `statfs.f_type` magic to a human-readable name.
 #[cfg(target_os = "linux")]
 fn magic_to_name(magic: i64) -> String {
-    // Magic constants (from `linux/magic.h`). Some only exist on certain libc
-    // versions, so compare numerically.
+    // From linux/magic.h; not every libc version has them all.
     const EXT2: i64 = 0xEF53;
     const BTRFS: i64 = 0x9123_683E;
     const XFS: i64 = 0x5846_5342;

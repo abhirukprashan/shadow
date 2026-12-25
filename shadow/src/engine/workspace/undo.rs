@@ -5,7 +5,7 @@
 
 use super::*;
 
-/// How much history is kept: finished records, operations, events, and merges whose files stay for `revert`.
+/// How much history is kept; `revert` works for as many merges as keep their files.
 const KEEP_RECORDS: usize = 200;
 const KEEP_OPERATIONS: usize = 1000;
 const KEEP_EVENTS: u64 = 5000;
@@ -238,8 +238,7 @@ impl Engine {
         self.root.join(".shadow/undo").join(op.to_string())
     }
 
-    /// Give up the undo data of every operation but the latest one that can be
-    /// undone, and delete the folders kept for them.
+    /// Delete the undo data of every operation that can no longer be undone.
     fn forget_old(&self, id: Uuid) -> Result<()> {
         let ops = self.db.operations()?;
         let latest = ops
@@ -321,13 +320,10 @@ impl Engine {
         self.db.prune_events(KEEP_EVENTS)
     }
 
-    /// Apply staged merge results to the project root and retire the workspace.
+    /// Apply a staged merge to the project and retire the workspace.
     ///
-    /// The directory is set aside but the metadata record stays, flagged
-    /// `Merged`, so `shadow status` can keep reporting the workspace as a
-    /// consumed member of the project history. The record survives
-    /// reconciliation and `find` no longer resolves it, so a merged name is
-    /// inert for checkout/exec/merge while still being visible as history.
+    /// Its folder is set aside for undo. Its record stays as history, marked merged, and
+    /// `find` no longer returns it.
     pub fn promote_staged(
         &self,
         op: Uuid,
@@ -387,8 +383,8 @@ impl Engine {
         })?;
 
         let applied = (|| {
-            // Windows does not move a directory that a program works in. Find out
-            // before the project is touched.
+            // Windows does not move a folder a program works in: find out before the project
+            // is touched.
             if cfg!(windows) {
                 self.set_aside(op, ws)?;
                 self.bring_back(op, ws)?;
@@ -430,10 +426,7 @@ impl Engine {
         Ok(undo)
     }
 
-    /// Put the project root and the workspace back as they were before merge `op`.
-    ///
-    /// Also copes with a merge that stopped half way: each file may be either
-    /// as merged or as it was before.
+    /// Undo merge `op`, also one that stopped half way with only some files changed.
     pub(super) fn unpromote(
         &self,
         op: Uuid,
@@ -545,8 +538,7 @@ impl Engine {
         let dir = self.undo_dir(op);
         fs::create_dir_all(&dir)?;
         if Path::new(&ws.path).exists() {
-            // Waits for `status` and `diff` that are still reading the files, but not
-            // forever: one writing into a paused pager would hold everyone up.
+            // Wait for commands still reading the files, but not forever: one may sit in a pager.
             let exclusive = self.reading_file()?;
             for i in 0..300 {
                 match exclusive.try_lock() {
@@ -576,8 +568,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Move the staged merge files of the workspace `name` (also `<a>+<b>`
-    /// keys) into drop `op`'s undo folder. Best effort.
+    /// Keep the staged merges of `name` with drop `op`. Best effort.
     pub(super) fn set_aside_staged(&self, op: Uuid, name: &str) {
         let dir = self.undo_dir(op);
         let conflicts = self.root.join(".shadow/conflicts");
@@ -613,7 +604,7 @@ impl Engine {
     }
 }
 
-/// The records to delete so that at most `keep` remain: the earliest finished, never a `protected` one.
+/// The records to delete to leave at most `keep`: oldest first, never a `protected` one.
 pub(super) fn records_to_drop(
     finished: &[(Uuid, chrono::DateTime<Utc>)],
     protected: &std::collections::HashSet<Uuid>,

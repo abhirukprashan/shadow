@@ -1,16 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Shadow - a high-performance, OS-native copy-on-write (CoW) workspace
-//! orchestration engine built on filesystem reflinks.
+//! Shadow: isolated workspaces for people and agents, merged back safely.
 //!
-//! The crate is split into focused modules:
-//! - [`co_w`]: low-level copy-on-write reflink primitives and filesystem probes.
-//! - [`engine`]: workspace lifecycle, heartbeat liveness and reconciliation.
-//! - [`storage`]: the embedded `redb` metadata store and its data models.
-//! - [`merger`]: staging and atomic directory-swap merge machinery.
-//! - [`utils`]: shared filesystem helpers.
-//! - [`cli`]: command-line surface built with `clap`.
+//! - [`cli`]: the commands
+//! - [`mcp`]: the same commands as an MCP server
+//! - [`engine`]: workspaces, tasks, checkpoints and undo
+//! - [`merger`]: merge, revert and sync
+//! - [`storage`]: the metadata database
+//! - [`co_w`]: copying trees, sharing blocks where the filesystem can
+//! - [`utils`]: files and processes
 
 pub mod cli;
 pub mod co_w;

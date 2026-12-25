@@ -63,7 +63,7 @@ pub(super) struct SentBack {
     pub(super) reason: String,
 }
 
-/// The lead gate for each of `names` that is a workspace (names not found are left to the command).
+/// [`Engine::check_lead`] for each name that is a workspace; the command reports the rest.
 pub(super) fn check_leads(engine: &Engine, names: &[String]) -> Result<()> {
     for name in names {
         if let Ok(ws) = engine.find(name) {

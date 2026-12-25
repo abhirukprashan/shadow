@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Serializable data models persisted in the [`redb`](redb) metadata store.
+//! What the database stores.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,12 +9,9 @@ use uuid::Uuid;
 
 use crate::engine::snapshot::Manifest;
 
-/// Lifecycle state of a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkspaceStatus {
-    /// Heartbeat is fresh and the workspace is in use.
     Active,
-    /// Changes were merged back into the project root.
     Merged,
 }
 
@@ -23,8 +20,7 @@ pub enum WorkspaceStatus {
 #[serde(rename_all = "lowercase")]
 pub enum TaskState {
     Working,
-    /// Promoted: waiting for the approvals of other agents. Records from before
-    /// promotion existed said `done`.
+    /// Waiting for approvals. Old records say `done`.
     #[serde(alias = "done")]
     Review,
     Approved,
@@ -51,14 +47,12 @@ pub struct Note {
     pub at: DateTime<Utc>,
 }
 
-/// A CoW workspace tracked by the engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: Uuid,
     pub name: String,
-    /// Parent workspace id when this workspace is stacked on another.
+    /// The workspace it was made from, if not the project.
     pub parent_id: Option<Uuid>,
-    /// Physical directory backing this workspace.
     pub path: String,
     pub created_at: DateTime<Utc>,
     pub status: WorkspaceStatus,
@@ -148,7 +142,7 @@ pub struct Details {
     pub tags: Vec<String>,
 }
 
-/// A lightweight internal checkpoint within a workspace timeline.
+/// A checkpoint of a workspace (`shadow commit`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Commit {
     pub id: Uuid,
@@ -177,7 +171,7 @@ pub struct Event {
     pub reviewer: Option<String>,
 }
 
-/// An entry in the append-only operation log, used for `shadow undo`.
+/// One operation of `shadow log --ops`, for `shadow undo`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OperationLog {
     pub id: Uuid,
@@ -189,8 +183,7 @@ pub struct OperationLog {
     pub undo: Option<Undo>,
 }
 
-/// What `shadow undo` needs to reverse an operation. Files it has to bring back
-/// are kept in `.shadow/undo/<operation id>/`.
+/// What `shadow undo` needs; the files are in `.shadow/undo/<operation id>/`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Undo {
     Create {

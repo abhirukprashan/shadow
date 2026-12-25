@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! Staging and atomic application of workspace changes into the project root.
+//! Putting staged files in place, one atomic rename each.
 
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,8 +13,7 @@ use crate::co_w::cow::{is_reserved, short_alias};
 use crate::co_w::fs_utils::retry_busy;
 use crate::engine::snapshot::{self, FileEntry, rel_path};
 
-/// Manifest keys come from a plain JSON file on disk, so treat them as
-/// hostile until they pass this check.
+/// Refuse a path that leaves its tree: manifests are plain files anyone can edit.
 pub fn sanitize_rel(rel: &str) -> Result<()> {
     use std::path::Component;
 
@@ -200,7 +199,7 @@ fn touch_now(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuse files another program has open for writing: a rename would leave it writing into the old copy.
+/// Refuse files that a program is writing: after the rename it would write to the old copy.
 #[cfg(windows)]
 pub fn check_not_open(root: &Path, writes: &[String]) -> Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
@@ -224,8 +223,8 @@ pub fn check_not_open(_: &Path, _: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Delete `deletes` from `root`, then move `writes` from `staging` into it, one
-/// atomic rename per file. `staging` must be on the same filesystem.
+/// Delete `deletes` from `root`, then move `writes` in from `staging`, which must be on
+/// the same filesystem.
 pub fn apply(staging: &Path, root: &Path, writes: &[String], deletes: &[String]) -> Result<()> {
     check(root, writes, deletes)?;
     for rel in deletes {

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
-//! `shadow mcp`: an MCP server on stdio. Each tool runs the shadow CLI with `--json`,
-//! so the server never holds the project database.
+//! `shadow mcp`: an MCP server on stdio. Each tool runs the CLI with `--json`, so the
+//! server never holds the database.
 
 use std::collections::HashMap;
 use std::fs;
@@ -1130,8 +1130,8 @@ fn start_seq(who: &Who) -> u64 {
         })
 }
 
-/// Sends each event after `last` as a `notifications/message`, from one long-lived
-/// `events --follow` child; a child that exits is started again from the last seq seen.
+/// Sends each event after `last` as a `notifications/message`, from one `events --follow`
+/// child. If that exits, another goes on from the last event seen.
 fn follow(who: Who, mut last: u64, child: Arc<Mutex<Option<Child>>>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::SeqCst) {
         let spawned = Command::new(&who.exe)

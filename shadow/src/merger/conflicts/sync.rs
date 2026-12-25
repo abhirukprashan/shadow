@@ -5,10 +5,10 @@
 
 use super::*;
 
-/// Name of the file in a workspace listing the paths its last sync left in conflict.
+/// Lists the paths the last sync left in conflict.
 pub const SYNC_CONFLICTS: &str = ".shadow-sync-conflicts.json";
 
-/// Folder in a workspace holding its own version of each sync conflict.
+/// The workspace's own version of each sync conflict.
 pub const SYNC_SIDES: &str = ".shadow-sync-sides";
 
 /// The paths `ws` listed as sync conflicts, whether or not they still have markers.
@@ -90,8 +90,8 @@ pub(super) fn sync_guard(ws: &Workspace) -> Result<()> {
     Ok(())
 }
 
-/// A folder where the file goes, or a file or link where a folder goes: the
-/// workspace's shape wins, so sync keeps it and calls it a conflict.
+/// A folder where the file goes, or the other way round: the workspace keeps its own,
+/// and it is a conflict.
 fn blocked(dir: &Path, rel: &str) -> bool {
     let path = dir.join(snapshot::rel_path(rel));
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
@@ -110,12 +110,7 @@ pub(super) fn remove_entry(dir: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
-/// Bring the project's changes since the workspace's baseline into the workspace.
-///
-/// Each changed path is merged like a workspace change: where only the project
-/// changed it, the project's version is copied in. The baseline then moves to
-/// the project's state, so a later merge carries only the workspace's own work.
-/// What a sync would do: the project's changes since the baseline, decided per path.
+/// What a sync would do, decided per path.
 struct SyncPlan {
     ws: Workspace,
     before: Manifest,
@@ -191,6 +186,8 @@ fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
     })
 }
 
+/// Bring the project's changes into a workspace. Its baseline moves along, so a later merge
+/// carries only the workspace's own work.
 pub fn sync(engine: &Engine, name: &str) -> Result<SyncReport> {
     let SyncPlan {
         ws,
@@ -275,8 +272,8 @@ fn apply_sync(
                     report.updated.push(rel.clone());
                     true
                 }
-                // Markers: the staged file is what the user resolves. Anything else (binary, link)
-                // keeps the workspace file, and its baseline stays so that a merge conflicts again.
+                // A file with markers replaces the workspace file. Anything else (binary, link) keeps
+                // it and its baseline, so that a merge conflicts again.
                 Decision::Conflict(_, _, Some(staged), _) if has_marker_line(&staged.bytes) => {
                     // Kept for `resolve --take workspace`, before the markers replace it.
                     if let Some(own) = Blob::read(&ws_dir, &rel)? {

@@ -86,8 +86,8 @@ fn merged_paths(engine: &Engine, id: Uuid) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Revert `paths` inside workspace `name` by a three-way merge: base is what the operation wrote,
-/// theirs what it found before, ours the workspace now. Changes nothing when a path overlaps.
+/// Revert `paths` in workspace `name`: base is what the operation wrote, theirs what it
+/// found, ours the workspace now. Changes nothing if a path overlaps.
 fn in_place(
     engine: &Engine,
     id: Uuid,
@@ -128,7 +128,7 @@ fn in_place(
     })
 }
 
-/// Three-way merge of `rels` into `dir`: returns the overlapping paths, and writes nothing if there are any.
+/// Merge `rels` into `dir`. Returns the paths that overlap, and then writes nothing.
 fn merge_in_place(
     dir: &Path,
     base: &Path,
@@ -195,7 +195,7 @@ fn copy_name(engine: &Engine, task: &str) -> Result<String> {
         .expect("an unused number"))
 }
 
-/// Take back merge `id` of `name` (its `written` and `deleted` files) with a new merge into the project.
+/// Take back merge `id` of `name` with a new merge into the project.
 fn revert_merge(
     engine: &Engine,
     id: Uuid,
@@ -223,8 +223,7 @@ fn revert_merge(
     // The merge below can take long, and other commands remove copies that look dead.
     let _alive = Heartbeat::new(Path::new(&ws.path)).start_refresher();
     let merged = merge_held(engine, &ws, false, check);
-    // A conflict of an old merge would be listed forever with no copy to resolve it in;
-    // a three-way revert keeps its copy, so that `resolve` and `merge` can settle it.
+    // Without its copy, a conflict would be listed forever and could not be resolved.
     let keep = matches!(&merged, Ok(report) if !report.conflicts.is_empty());
     if !keep && matches!(&merged, Ok(report) if !report.clean) {
         abort(engine, &ws.name)?;
@@ -254,12 +253,12 @@ fn revert_merge(
     Ok(report)
 }
 
-/// Make the revert copy at `path` a three-way input: its files are those from before the merge
-/// (`backup`), and its baseline the files the merge wrote (`merged`).
+/// Set up the revert copy at `path`: its files are those from before the merge, its
+/// baseline the ones the merge wrote.
 fn three_way_inputs(path: &Path, backup: &Path, merged: &Path, touched: &[String]) -> Result<()> {
     let mut base = snapshot::recorded_baseline(path)?;
     let base_dir = path.join(BASELINE_DIR);
-    // Remove all first: on Windows `Foo` and `foo` are one file, and an add must survive a later remove.
+    // Remove first: `Foo` and `foo` are one file on Windows, and the add must survive.
     for rel in touched {
         remove_entry(path, rel)?;
         remove_entry(&base_dir, rel)?;
