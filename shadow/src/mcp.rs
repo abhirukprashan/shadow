@@ -4,6 +4,8 @@
 //! `shadow mcp`: an MCP server on stdio. Each tool runs the CLI with `--json`, so the
 //! server never holds the database.
 
+#![allow(clippy::disallowed_types, reason = "requests are JSON of any shape")]
+
 mod client;
 mod session;
 mod tools;
@@ -21,6 +23,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::engine::workspace::agent_name;
+use crate::storage::models::Event;
 use client::{Who, lock};
 use session::Session;
 use tools::Args;
@@ -231,7 +234,7 @@ impl Server {
             let mut session = lock(&session);
             // A call queued past its timer or its cancel must not start.
             session.who.kids.begin(late);
-            let reply = session.call(&call.name, &call.args);
+            let reply = session.call(&call.name, Args(&call.args));
             drop(session);
             let _ = tx.send(reply);
         });
@@ -346,12 +349,11 @@ impl Follower {
 
 /// Send the event in `line` if it is newer than `last`.
 fn forward(line: &str, last: &mut u64) {
-    let Ok(event) = serde_json::from_str::<Value>(line) else {
+    let Ok(event) = serde_json::from_str::<Event>(line) else {
         return;
     };
-    let seq = event["seq"].as_u64().unwrap_or(0);
-    if seq > *last {
-        *last = seq;
+    if event.seq > *last {
+        *last = event.seq;
         send(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/message",
@@ -369,7 +371,7 @@ fn newest_event(who: &Who) -> u64 {
             let events = who.events(None).run().stdout;
             events
                 .lines()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok()?["seq"].as_u64())
+                .filter_map(|l| Some(serde_json::from_str::<Event>(l).ok()?.seq))
                 .max()
                 .unwrap_or(0)
         })

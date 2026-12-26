@@ -84,14 +84,14 @@ fn stays_inside(root: &Path, rel: &Path, target: &Path, depth: u32) -> bool {
     // `a/` and `a/.` go through `a`, though components() drops the end.
     let raw = target.as_os_str().as_encoded_bytes();
     let through = raw.ends_with(b"/") || raw.ends_with(b"/.");
-    let mut cur = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+    let mut cur = rel.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
     let mut parts = target.components().peekable();
     while let Some(c) = parts.next() {
         match c {
             Component::CurDir => continue,
             Component::ParentDir if cur.pop() => continue,
             Component::Normal(n) => cur.push(n),
-            _ => return false,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
         }
         let here = root.join(&cur);
         if !here.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
@@ -220,6 +220,7 @@ pub fn copy_entry(src: &Path, rel: &str, base: &Path, ws: &Path) -> Result<Optio
     } else {
         let mut input =
             fs::File::open(src).with_context(|| format!("reading {}", src.display()))?;
+        #[expect(clippy::disallowed_methods, reason = "a failed reflink leaves a file")]
         let (mut a, mut b) = (fs::File::create(base)?, fs::File::create(ws)?);
         let (mut hasher, mut size) = (Sha256::new(), 0u64);
         let mut buf = vec![0u8; 64 * 1024];
@@ -294,7 +295,9 @@ impl Blob {
             let target = std::ffi::OsStr::from_bytes(&self.bytes);
             return fs_utils::make_symlink(Path::new(target), &path);
         }
-        fs::write(&path, &self.bytes).with_context(|| format!("writing {}", path.display()))?;
+        fs::File::create_new(&path)
+            .and_then(|mut file| file.write_all(&self.bytes))
+            .with_context(|| format!("writing {}", path.display()))?;
         #[cfg(unix)]
         fs::set_permissions(
             &path,
@@ -306,6 +309,10 @@ impl Blob {
 
 pub type Manifest = BTreeMap<String, FileEntry>;
 
+/// The char that stands for byte 0 of a non-UTF-8 name.
+#[cfg(unix)]
+const RAW_BYTE: u32 = 0x10_FF00;
+
 /// A relative path as a manifest key: `/` separators on Windows only, and no lossy names.
 ///
 /// On Unix, each byte of a non-UTF-8 name maps to a private-use char (see [`rel_path`]).
@@ -315,13 +322,13 @@ pub fn rel_name(rel: &Path) -> Result<String> {
     let mut name = String::new();
     for chunk in rel.as_os_str().as_bytes().utf8_chunks() {
         for c in chunk.valid().chars() {
-            if (0x10FF00..=0x10FFFF).contains(&(c as u32)) {
+            if u32::from(c) >= RAW_BYTE {
                 anyhow::bail!("'{}' uses a reserved character; rename it", rel.display());
             }
             name.push(c);
         }
         for &b in chunk.invalid() {
-            name.push(char::from_u32(0x10FF00 + b as u32).unwrap());
+            name.push(char::from_u32(RAW_BYTE + u32::from(b)).context("no such character")?);
         }
     }
     Ok(name)
@@ -342,9 +349,10 @@ pub fn rel_path(rel: &str) -> PathBuf {
     let mut bytes = Vec::with_capacity(rel.len());
     let mut buf = [0; 4];
     for c in rel.chars() {
-        match c as u32 {
-            n @ 0x10FF00..=0x10FFFF => bytes.push((n - 0x10FF00) as u8),
-            _ => bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
+        let raw = u32::from(c).checked_sub(RAW_BYTE);
+        match raw.and_then(|byte| u8::try_from(byte).ok()) {
+            Some(byte) => bytes.push(byte),
+            None => bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()),
         }
     }
     PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))
@@ -414,16 +422,28 @@ fn compute_with(root: &Path, known: Option<&Manifest>) -> Result<Manifest> {
     Ok(entries.into_iter().collect())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ChangeKind {
     Added,
     Modified,
     Deleted,
 }
 
-#[derive(Debug, Clone)]
+impl ChangeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Change {
     pub path: String,
+    #[serde(rename = "change")]
     pub kind: ChangeKind,
 }
 

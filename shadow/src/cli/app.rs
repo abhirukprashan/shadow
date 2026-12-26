@@ -11,12 +11,11 @@ use crate::engine::workspace::Seat;
 /// A duration such as `90`, `30s`, `5m` or `2h`; a bare number is seconds.
 pub fn parse_duration(text: &str) -> Result<Duration, String> {
     let bad = || format!("'{text}' is not a duration like 30s, 5m or 2h");
-    let (digits, unit) = match text.chars().last() {
-        Some('s') => (&text[..text.len() - 1], 1),
-        Some('m') => (&text[..text.len() - 1], 60),
-        Some('h') => (&text[..text.len() - 1], 3600),
-        _ => (text, 1),
-    };
+    let units = [('s', 1), ('m', 60), ('h', 3600)];
+    let (digits, unit) = units
+        .iter()
+        .find_map(|(end, unit)| Some((text.strip_suffix(*end)?, *unit)))
+        .unwrap_or((text, 1));
     let n: u64 = digits.parse().map_err(|_| bad())?;
     match n.checked_mul(unit) {
         Some(secs) if secs > 0 => Ok(Duration::from_secs(secs)),

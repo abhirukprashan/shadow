@@ -3,13 +3,17 @@
 
 //! The commands, by topic. This file finds the project and picks the command.
 
+#![allow(clippy::exit, reason = "the exit code tells scripts what happened")]
+
+use crate::cli::answers::{Claimed, Held, Part, Place, Task};
 use crate::cli::app::*;
 use crate::cli::queue::*;
 use crate::co_w::cargo::reuse_dependencies;
+use crate::co_w::fs_utils::write_atomic;
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{Blob, ChangeKind, workspace_changes, workspace_changes_quick};
 use crate::engine::workspace::{
-    BASELINE_DIR, Engine, MAX_TAGS, Seat, agent_name, check_unfrozen, same, validate_tag,
+    BASELINE_DIR, Engine, MAX_TAGS, Seat, agent_name, check_unfrozen, same, short_id, validate_tag,
 };
 use crate::merger::conflicts::{self, CleanSync, FileConflict, MergeReport};
 use crate::merger::diff3::{as_text, compare};
@@ -66,16 +70,16 @@ pub(super) struct Reply {
 }
 
 impl Reply {
-    pub(super) fn new(json: serde_json::Value, text: impl Into<String>) -> Self {
+    pub(super) fn new(json: impl serde::Serialize, text: impl Into<String>) -> Self {
         Self {
-            json: json.to_string(),
+            json: json!(json).to_string(),
             text: text.into(),
             error: None,
         }
     }
 
     /// For a step that went well.
-    pub(super) fn done(json: serde_json::Value, text: String) -> Self {
+    pub(super) fn done(json: impl serde::Serialize, text: String) -> Self {
         Self::new(json, format!("{} {text}", "✓".green()))
     }
 

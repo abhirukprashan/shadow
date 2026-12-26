@@ -15,7 +15,7 @@ fn write_agents_md(root: &Path, json: bool) -> Result<()> {
         "'{}' is not a regular file; replace it with one and run `shadow init --agents` again",
         path.display()
     );
-    let mut text = match std::fs::read_to_string(&path) {
+    let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
@@ -23,18 +23,14 @@ fn write_agents_md(root: &Path, json: bool) -> Result<()> {
     // Replace an earlier section, or add one at the end.
     let (start, end) = ("<!-- shadow:start -->", "<!-- shadow:end -->");
     let old = text
-        .find(start)
-        .and_then(|from| Some(from..from + text[from..].find(end)? + end.len()));
-    match old {
-        Some(range) => text.replace_range(range, AGENTS.trim_end()),
-        None => {
-            if !text.is_empty() {
-                text = format!("{}\n\n", text.trim_end());
-            }
-            text.push_str(AGENTS);
-        }
-    }
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+        .split_once(start)
+        .and_then(|(before, rest)| Some((before, rest.split_once(end)?.1)));
+    let text = match old {
+        Some((before, after)) => format!("{before}{}{after}", AGENTS.trim_end()),
+        None if text.is_empty() => AGENTS.to_string(),
+        None => format!("{}\n\n{AGENTS}", text.trim_end()),
+    };
+    write_atomic(&path, text.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
     if !json {
         println!("{} explained shadow in {}", "✓".green(), path.display());
     }

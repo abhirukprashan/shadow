@@ -9,9 +9,9 @@ mod undo;
 pub use tasks::*;
 
 use crate::co_w::cow;
-use crate::co_w::fs_utils::{open_lock, refuse_link, retry_busy};
+use crate::co_w::fs_utils::{open_lock, refuse_link, retry_busy, write_atomic};
 use crate::engine::heartbeat::Heartbeat;
-use crate::engine::snapshot::{self, FileEntry, Manifest};
+use crate::engine::snapshot::{self, ChangeKind, FileEntry, Manifest};
 use crate::merger::merger::{self, Staged};
 use crate::storage::db::Db;
 use crate::storage::models::{
@@ -35,6 +35,11 @@ pub const BASELINE_DIR: &str = ".shadow-baseline";
 /// The checkpoints of a workspace: each a `manifest.json` of the whole tree, and in
 /// `files/` only what differs from the baseline.
 const CHECKPOINTS_DIR: &str = ".shadow-checkpoints";
+
+/// The start of an id, as people see and type it.
+pub(crate) fn short_id(id: Uuid) -> String {
+    format!("{:.8}", id.to_string())
+}
 
 /// Marks the undo directory of a merge that has not finished.
 const UNFINISHED: &str = "unfinished";
@@ -87,7 +92,7 @@ impl Engine {
         for dir in [&workspaces_dir, &root.join(".shadow")] {
             let ignore = dir.join(".gitignore");
             if ignore.symlink_metadata().is_err() {
-                fs::write(ignore, "*\n")?;
+                write_atomic(&ignore, b"*\n")?;
             }
         }
 
@@ -380,7 +385,7 @@ impl Engine {
         let creating = self.root.join(".shadow/creating");
         fs::create_dir_all(&creating)?;
         let marker = creating.join(&dir);
-        fs::write(&marker, "")?;
+        fs::File::create_new(&marker)?;
         fs::create_dir_all(&ws_path)?;
         // Copying can take minutes, so let others have the database; the heartbeat keeps
         // their cleanup away from this folder.
@@ -448,9 +453,9 @@ impl Engine {
         };
 
         // Git run in here finds no repository instead of acting on the project.
-        fs::write(
-            ws_path.join(".git"),
-            "gitdir: shadow-workspace-has-no-repository\n",
+        write_atomic(
+            &ws_path.join(".git"),
+            b"gitdir: shadow-workspace-has-no-repository\n",
         )?;
         snapshot::write_baseline(ws_path, &manifest)?;
         Heartbeat::new(ws_path).write()
@@ -735,7 +740,7 @@ impl Engine {
             *entry = snapshot::entry(&saved.join(snapshot::rel_path(rel)), rel)?
                 .with_context(|| format!("'{rel}' changed while it was being saved"))?;
         }
-        fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+        write_atomic(&dir.join("manifest.json"), &serde_json::to_vec(&manifest)?)?;
         self.db.put_commits(std::slice::from_ref(&commit))?;
         Ok((commit, manifest))
     }
@@ -749,7 +754,7 @@ impl Engine {
             [] => anyhow::bail!("no checkpoint '{prefix}'; see `shadow log`"),
             _ => anyhow::bail!("checkpoint '{prefix}' is ambiguous; use more characters"),
         };
-        let short = &commit.id.to_string()[..8];
+        let short = short_id(commit.id);
         let ws = self
             .by_id(commit.workspace_id)?
             .filter(|w| w.status == WorkspaceStatus::Active)
@@ -776,8 +781,8 @@ impl Engine {
         };
         for change in snapshot::diff(&current, &wanted) {
             match change.kind {
-                snapshot::ChangeKind::Deleted => staged.deletes.push(change.path),
-                _ => staged.writes.push(change.path),
+                ChangeKind::Deleted => staged.deletes.push(change.path),
+                ChangeKind::Added | ChangeKind::Modified => staged.writes.push(change.path),
             }
         }
         let ws_path = Path::new(&ws.path);

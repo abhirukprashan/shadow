@@ -57,14 +57,12 @@ pub(super) fn print_check_output(result: &conflicts::CheckResult) {
     }
 }
 
-pub(super) fn check_row(name: &str, result: &conflicts::CheckResult) -> serde_json::Value {
-    json!({
-        "workspace": name,
-        "command": result.command,
-        "exit_code": result.exit_code,
-        "output": result.output,
-        "passed": result.passed,
-    })
+/// The check that ran on the merge of one workspace.
+#[derive(serde::Serialize)]
+pub(super) struct Checked {
+    workspace: String,
+    #[serde(flatten)]
+    result: conflicts::CheckResult,
 }
 
 #[derive(serde::Serialize)]
@@ -108,11 +106,11 @@ pub(super) fn create_queue(engine: &Engine, queue: &Queue) -> Result<()> {
         .write(true)
         .create_new(true)
         .open(queue_path(engine))
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AlreadyExists => anyhow::anyhow!(
+        .map_err(|e| match e.kind() == std::io::ErrorKind::AlreadyExists {
+            true => anyhow::anyhow!(
                 "a merge of several workspaces is in progress; --continue or --abort it first"
             ),
-            _ => e.into(),
+            false => e.into(),
         })?;
     std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(queue)?)?;
     Ok(())
@@ -287,7 +285,7 @@ pub(super) fn run_queue(engine: &Engine, mut queue: Queue, json: bool) -> Result
 struct Run {
     sent_back: Vec<SentBack>,
     skipped: Vec<SentBack>,
-    checks: Vec<serde_json::Value>,
+    checks: Vec<Checked>,
 }
 
 /// What became of one workspace of the queue, with the reason.
@@ -327,7 +325,7 @@ fn merge_next(
     engine: &Engine,
     queue: &Queue,
     name: &str,
-    checks: &mut Vec<serde_json::Value>,
+    checks: &mut Vec<Checked>,
 ) -> Result<Outcome> {
     if !queue.force && changed_after_approval(engine, name) {
         let reason = format!("'{name}' changed after approval; promote it again");
@@ -348,7 +346,10 @@ fn merge_next(
         result => result?,
     };
     if let Some(result) = &report.check {
-        checks.push(check_row(name, result));
+        checks.push(Checked {
+            workspace: name.into(),
+            result: result.clone(),
+        });
         if !result.passed {
             let note = check_note(result);
             let ws = engine.find(name)?;

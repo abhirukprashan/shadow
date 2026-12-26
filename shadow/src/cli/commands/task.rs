@@ -210,17 +210,25 @@ pub(super) fn cmd_claim(engine: &Engine, args: &ClaimArgs) -> Result<Reply> {
         ));
     }
     Ok(Reply::done(
-        json!({"name": ws.name, "role": role, "path": path, "review": review, "brief": ws.brief, "synced": synced, "needs_sync": needs_sync}),
+        Claimed {
+            name: ws.name,
+            role: role.into(),
+            path,
+            review,
+            brief: ws.brief,
+            synced,
+            needs_sync,
+        },
         lines.join("\n"),
     ))
 }
 
 /// The role `agent` plays in `ws`, if it owns or reviews it.
-fn role_of(ws: &Workspace, agent: &str) -> Option<&'static str> {
+fn role_of(ws: &Workspace, agent: &str) -> Option<Part> {
     if same(ws.owner.as_deref(), agent) {
-        Some("owner")
+        Some(Part::Owner)
     } else if same(ws.reviewer.as_deref(), agent) {
-        Some("reviewer")
+        Some(Part::Reviewer)
     } else {
         None
     }
@@ -234,9 +242,13 @@ fn tasks_of(engine: &Engine, agent: &str) -> Result<Reply> {
             continue;
         }
         if let Some(role) = role_of(&ws, agent) {
-            rows.push(json!({"name": ws.name, "state": ws.state, "role": role}));
             let state = ws.state.map_or("no task", TaskState::as_str);
-            lines.push(format!("{}: {role}, {state}", ws.name));
+            lines.push(format!("{}: {}, {state}", ws.name, role.as_str()));
+            rows.push(Held {
+                name: ws.name,
+                state: ws.state,
+                role,
+            });
         }
     }
     Reply::list(&rows, lines)
@@ -265,19 +277,19 @@ pub(super) fn cmd_task(engine: &Engine, args: &TaskArgs) -> Result<Reply> {
         let by = note.by.as_deref().unwrap_or("leader");
         lines.push(format!("  {by}: {} {}", note.action, note.text));
     }
-    let row = json!({
-        "name": ws.name,
-        "state": ws.state,
-        "owner": ws.owner,
-        "reviewer": ws.reviewer,
-        "approvals": ws.approvals,
-        "reviews": ws.reviews_needed(),
-        "brief": ws.brief,
-        "notes": ws.notes,
-        "role": agent.and_then(|a| role_of(&ws, a)),
-        "leader": ws.leader,
-        "tags": ws.tags,
-    });
+    let row = Task {
+        role: agent.and_then(|a| role_of(&ws, a)),
+        reviews: ws.reviews_needed(),
+        name: ws.name,
+        state: ws.state,
+        owner: ws.owner,
+        reviewer: ws.reviewer,
+        approvals: ws.approvals,
+        brief: ws.brief,
+        notes: ws.notes,
+        leader: ws.leader,
+        tags: ws.tags,
+    };
     Reply::list(&row, lines)
 }
 

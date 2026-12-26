@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde::de::DeserializeOwned;
 
 use super::tools::Role;
 use crate::utils::process::kill_tree;
@@ -41,7 +41,7 @@ impl Who {
         let call = Call::new(self, sub).arg("--agent").arg(&self.agent);
         match self.role {
             Role::Chief => call.arg("--chief"),
-            _ => call,
+            Role::Lead | Role::Worker | Role::Reviewer => call,
         }
     }
 
@@ -156,8 +156,9 @@ pub(super) struct Run {
 }
 
 impl Run {
-    pub fn json(&self) -> Value {
-        serde_json::from_str(&self.stdout).unwrap_or(Value::Null)
+    /// Its answer; none when it failed without one.
+    pub fn json<T: DeserializeOwned>(&self) -> Option<T> {
+        serde_json::from_str(&self.stdout).ok()
     }
 
     pub fn reply(self) -> Reply {
@@ -248,24 +249,18 @@ fn cap(s: String, keep_tail: bool) -> String {
     if s.len() <= CAP {
         return s;
     }
+    let (head, rest) = split(&s, if keep_tail { CAP / 2 } else { CAP });
     if !keep_tail {
-        let mut h = CAP;
-        while !s.is_char_boundary(h) {
-            h -= 1;
-        }
-        return format!("{}\n...truncated, {} more bytes", &s[..h], s.len() - h);
+        return format!("{head}\n...truncated, {} more bytes", rest.len());
     }
-    let (mut h, mut t) = (CAP / 2, s.len() - CAP / 2);
-    while !s.is_char_boundary(h) {
-        h -= 1;
+    let (cut, tail) = split(rest, rest.len() - CAP / 2);
+    format!("{head}\n...truncated, {} more bytes\n{tail}", cut.len())
+}
+
+/// Splits `s` at byte `at`, or just before the character that is there.
+fn split(s: &str, mut at: usize) -> (&str, &str) {
+    while !s.is_char_boundary(at) {
+        at -= 1;
     }
-    while !s.is_char_boundary(t) {
-        t += 1;
-    }
-    format!(
-        "{}\n...truncated, {} more bytes\n{}",
-        &s[..h],
-        t - h,
-        &s[t..]
-    )
+    s.split_at(at)
 }

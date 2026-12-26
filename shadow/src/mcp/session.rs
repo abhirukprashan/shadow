@@ -6,11 +6,15 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::json;
 
 use super::client::{Call, Reply, Run, Who};
 use super::tools::{Args, Role, hint};
+use crate::cli::answers::{Claimed, Held, Part, Place, Task};
+use crate::engine::snapshot::Change;
 use crate::engine::workspace::review_copy_name;
+use crate::merger::conflicts::SyncReport;
+use crate::storage::models::{Note, TaskState};
 
 const READ_LIMIT: u64 = 200 * 1024;
 
@@ -25,11 +29,10 @@ impl Session {
         Session { who, current: None }
     }
 
-    pub fn call(&mut self, name: &str, args: &Value) -> Reply {
+    pub fn call(&mut self, name: &str, args: Args) -> Reply {
         if !self.who.role.may_use(name) {
             return Err(no_tool(name));
         }
-        let args = Args(args);
         let text = match self.who.role {
             Role::Chief | Role::Lead => self.lead(name, args),
             Role::Worker => self.worker(name, args),
@@ -79,7 +82,7 @@ impl Session {
                 .value(args.name("workspace")?)
                 .value(args.name("agent")?)
                 .reply(),
-            "events" => who.events(args.0["since"].as_u64()).reply(),
+            "events" => who.events(args.number("since")?).reply(),
             "assign_lead" => assign_lead(who, args),
             _ => Err(no_tool(name)),
         }
@@ -114,11 +117,11 @@ impl Session {
             "diff" => diff(&self.who, self.current()?, args.opt("path")),
             "read" => {
                 let rel = args.need("path")?;
-                let found = self.who.call("path").value(self.current()?).run().json();
-                let root = found["path"]
-                    .as_str()
+                let found = self.who.call("path").value(self.current()?).run();
+                let place: Place = found
+                    .json()
                     .ok_or("cannot find the task's workspace: check it with task")?;
-                read(Path::new(root), rel)
+                read(Path::new(&place.path), rel)
             }
             "exec" => {
                 let copy = review_copy_name(self.current()?, &self.who.agent);
@@ -142,8 +145,7 @@ impl Session {
     }
 
     fn switch(&mut self, ws: &str) -> Reply {
-        let mine = self.who.call("task").run().json();
-        if find(&mine, |task| task["name"] == ws).is_none() {
+        if !self.mine().iter().any(|task| task.name == ws) {
             return Err(format!(
                 "'{ws}' is not your task: claim one first, or switch to one listed by task"
             ));
@@ -156,14 +158,7 @@ impl Session {
 
     /// Claim a task and say what it holds, in one result.
     fn claim(&mut self, args: Args) -> Reply {
-        // A misspelled argument must not fall back to "any task".
-        let mut keys = args.0.as_object().into_iter().flat_map(|o| o.keys());
-        if let Some(k) = keys.find(|k| !["workspace", "timeout"].contains(&k.as_str())) {
-            return Err(format!("unknown argument '{k}': claim takes 'workspace'"));
-        }
-        if !matches!(args.0["workspace"], Value::Null | Value::String(_)) {
-            return Err("'workspace' must be a string".into());
-        }
+        args.only_text("workspace")?;
         let who = &self.who;
         let reviewing = who.role == Role::Reviewer;
         let role = if reviewing { "reviewer" } else { "worker" };
@@ -174,25 +169,24 @@ impl Session {
             .fold(call, |call, tag| call.set("tag", tag))
             .values(args.opt_name("workspace")?)
             .run();
-        if !run.ok {
+        let Some(claimed) = run.json::<Claimed>() else {
             return run.reply();
-        }
-        let claimed = run.json();
-        let name = claimed["name"].as_str().unwrap_or_default();
-        let task = who.call("task").value(name).run().json();
+        };
+        let name = claimed.name;
         let mut text = format!(
             "claimed {name} ({role})\npath: {}\nbrief: {}\ncatch-up: {} synced, {} need sync\n",
-            claimed["path"].as_str().unwrap_or("-"),
-            claimed["brief"].as_str().unwrap_or("-"),
-            claimed["synced"].as_array().map_or(0, Vec::len),
-            claimed["needs_sync"].as_array().map_or(0, Vec::len),
+            claimed.path,
+            claimed.brief.as_deref().unwrap_or("-"),
+            claimed.synced.len(),
+            claimed.needs_sync.len(),
         );
         if reviewing {
-            let diff = who.call("diff").value(name).run();
+            let diff = who.call("diff").value(&name).run();
             text += &format!("changed: {}\n", changed_list(&diff));
         }
-        text += &notes_text(&task["notes"]);
-        self.current = Some(name.to_string());
+        let task = task(who, &name);
+        text += &notes_text(&task.map(|t| t.notes).unwrap_or_default());
+        self.current = Some(name);
         Ok(text)
     }
 
@@ -202,27 +196,31 @@ impl Session {
             self.current = self.held();
         }
         let Some(current) = &self.current else {
-            return self.claim(Args(&Value::Null));
+            return self.claim(Args::NONE);
         };
         let run = self.who.call("task").value(current).run();
-        if !run.ok {
-            return run.reply();
+        match run.json::<Task>() {
+            Some(task) => Ok(format!("current {current}\n{}", notes_text(&task.notes))),
+            None => run.reply(),
         }
-        Ok(format!(
-            "current {current}\n{}",
-            notes_text(&run.json()["notes"])
-        ))
     }
 
     /// The task this agent holds, which the session forgot in a restart.
     fn held(&self) -> Option<String> {
         let (role, state) = match self.who.role {
-            Role::Reviewer => ("reviewer", "review"),
-            _ => ("owner", "working"),
+            Role::Reviewer => (Part::Reviewer, TaskState::Review),
+            Role::Worker | Role::Lead | Role::Chief => (Part::Owner, TaskState::Working),
         };
-        let mine = self.who.call("task").run().json();
-        let held = find(&mine, |task| task["role"] == role && task["state"] == state)?;
-        held["name"].as_str().map(String::from)
+        let mut mine = self.mine().into_iter();
+        Some(
+            mine.find(|t| t.role == role && t.state == Some(state))?
+                .name,
+        )
+    }
+
+    /// The tasks this agent holds.
+    fn mine(&self) -> Vec<Held> {
+        self.who.call("task").run().json().unwrap_or_default()
     }
 }
 
@@ -230,27 +228,20 @@ fn no_tool(name: &str) -> String {
     format!("no tool '{name}' for this role")
 }
 
-fn find(list: &Value, wanted: impl Fn(&Value) -> bool) -> Option<&Value> {
-    list.as_array()?.iter().find(|item| wanted(item))
+fn task(who: &Who, name: &str) -> Option<Task> {
+    who.call("task").value(name).run().json()
 }
 
 fn new_task<'w>(who: &'w Who, args: Args) -> Result<Call<'w>, String> {
     let name = args.name("name")?;
     let mut call = who.call("new");
-    if args.0["task"].as_bool().unwrap_or(true) {
+    if args.flag("task").unwrap_or(true) {
         call = call.arg("--task");
     }
-    let reviews = match &args.0["reviews"] {
-        Value::Null => None,
-        n => Some(
-            n.as_u64()
-                .ok_or("'reviews' must be a whole number, e.g. 2")?,
-        ),
-    };
     call = call
         .set_some("brief", args.opt("brief"))
         .set_some("owner", args.opt_name("owner")?)
-        .set_some("reviews", reviews);
+        .set_some("reviews", args.number("reviews")?);
     for tag in args.names("tags")? {
         call = call.set("tag", tag);
     }
@@ -258,13 +249,13 @@ fn new_task<'w>(who: &'w Who, args: Args) -> Result<Call<'w>, String> {
 }
 
 fn new_tasks(who: &Who, args: Args) -> Reply {
-    let tasks = args.0["tasks"]
-        .as_array()
+    let tasks = args
+        .objects("tasks")
         .ok_or("missing argument 'tasks': pass an array of {name, brief, owner, reviews, tags}")?;
     // Argument types are checked first; the CLI checks names and tags as it goes.
     let calls = tasks
-        .iter()
-        .map(|task| Ok((Args(task).name("name")?, new_task(who, Args(task))?)))
+        .into_iter()
+        .map(|task| Ok((task.name("name")?, new_task(who, task)?)))
         .collect::<Result<Vec<_>, String>>()?;
     let mut made = Vec::new();
     for (name, call) in calls {
@@ -307,23 +298,23 @@ fn merge(who: &Who, args: Args) -> Reply {
 /// Give a task another leader and keep its owner.
 fn assign_lead(who: &Who, args: Args) -> Reply {
     let ws = args.name("workspace")?;
-    let task = who.call("task").value(ws).run().json();
-    let owner = task["owner"]
-        .as_str()
+    let owner = task(who, ws)
+        .and_then(|task| task.owner)
         .ok_or("the task has no owner: reassign it to an agent first")?;
     who.call("reassign")
         .set("lead", args.name("lead")?)
         .value(ws)
-        .value(owner)
+        .value(&owner)
         .reply()
 }
 
 /// `sync`, naming the next step when it leaves conflicts (the CLI says it only without `--json`).
 fn sync(who: &Who, ws: &str) -> Reply {
     let mut run = who.call("sync").value(ws).run();
-    if find(&run.json()["conflicts"], |_| true).is_some() {
-        let task = who.call("task").value(ws).run().json();
-        run.text += match (who.role, task["state"].is_null()) {
+    let report = run.json::<SyncReport>().unwrap_or_default();
+    if !report.conflicts.is_empty() {
+        let state = task(who, ws).and_then(|task| task.state);
+        run.text += match (who.role, state.is_none()) {
             (Role::Worker, _) => "\nremove the conflict markers in those files, then promote",
             (_, true) => "\nresolve them (resolve tool), then merge",
             (_, false) => {
@@ -392,20 +383,16 @@ fn read(root: &Path, rel: &str) -> Reply {
 }
 
 fn changed_list(diff: &Run) -> String {
-    let rows = diff.json();
-    let field = |row: &Value, key: &str| row[key].as_str().unwrap_or("?").to_string();
-    let changes: Vec<String> = rows
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|row| format!("{} {}", field(row, "change"), field(row, "path")))
+    let changes: Vec<Change> = diff.json().unwrap_or_default();
+    let changes: Vec<String> = changes
+        .iter()
+        .map(|c| format!("{} {}", c.kind.as_str(), c.path))
         .collect();
     changes.join(", ")
 }
 
-fn notes_text(notes: &Value) -> String {
-    let notes = notes.as_array().into_iter().flatten();
-    let rows: Vec<String> = notes.map(Value::to_string).collect();
+fn notes_text(notes: &[Note]) -> String {
+    let rows: Vec<String> = notes.iter().map(|n| json!(n).to_string()).collect();
     if rows.is_empty() {
         "notes: none\n".into()
     } else {

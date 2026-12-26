@@ -50,8 +50,11 @@ pub(super) fn cmd_path(engine: &Engine, args: &PathArgs) -> Result<Reply> {
     // Counts as use, so an agent that asks for the path keeps the workspace active.
     engine.touch_workspace(&ws)?;
     Ok(Reply::new(
-        json!({"name": ws.name, "path": ws.path}),
-        ws.path.clone(),
+        Place {
+            name: ws.name,
+            path: ws.path.clone(),
+        },
+        ws.path,
     ))
 }
 
@@ -136,12 +139,8 @@ pub(super) fn cmd_diff(engine: Engine, args: &DiffArgs) -> Result<Reply> {
     let mut changes = workspace_changes(ws_path)?;
     changes.retain(|c| args.path.as_ref().is_none_or(|p| c.path.starts_with(p)));
     if args.json || changes.is_empty() {
-        let rows: Vec<_> = changes
-            .iter()
-            .map(|c| json!({"path": c.path, "change": format!("{:?}", c.kind).to_lowercase()}))
-            .collect();
         let none = format!("No changes in '{}' relative to base.", args.name);
-        return Reply::list(&rows, vec![none]);
+        return Reply::list(&changes, vec![none]);
     }
 
     let base_dir = ws_path.join(BASELINE_DIR);
@@ -211,11 +210,7 @@ pub(super) fn cmd_commit(engine: &Engine, ws: &Workspace, args: &CommitArgs) -> 
     let commit = engine.commit_as(ws, &args.message)?;
     Ok(Reply::done(
         json!({"id": commit.id, "message": args.message}),
-        format!(
-            "checkpoint {} {}",
-            &commit.id.to_string()[..8],
-            args.message
-        ),
+        format!("checkpoint {} {}", short_id(commit.id), args.message),
     ))
 }
 
@@ -234,7 +229,7 @@ pub(super) fn cmd_log(engine: &Engine, args: &LogArgs) -> Result<Reply> {
         lines.push(format!(
             "{} {} {}: {}",
             c.timestamp.format("%Y-%m-%d %H:%M:%S"),
-            c.id.to_string()[..8].yellow(),
+            short_id(c.id).yellow(),
             name.unwrap_or("(removed)"),
             c.message
         ));
@@ -267,7 +262,7 @@ pub(super) fn cmd_restore(engine: &Engine, args: &RestoreArgs) -> Result<Reply> 
         json!({"id": commit.id, "message": commit.message}),
         format!(
             "restored checkpoint {} {}",
-            &commit.id.to_string()[..8],
+            short_id(commit.id),
             commit.message
         ),
     ))

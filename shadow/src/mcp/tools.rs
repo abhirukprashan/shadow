@@ -130,6 +130,8 @@ const fn texts(name: &'static str, about: &'static str) -> Param {
 pub(super) struct Args<'a>(pub &'a Value);
 
 impl<'a> Args<'a> {
+    pub const NONE: Self = Args(&Value::Null);
+
     pub fn opt(self, key: &str) -> Option<&'a str> {
         self.0.get(key)?.as_str().filter(|s| !s.is_empty())
     }
@@ -163,8 +165,39 @@ impl<'a> Args<'a> {
         names.into_iter().map(|name| plain(name, key)).collect()
     }
 
+    pub fn flag(self, key: &str) -> Option<bool> {
+        self.0.get(key)?.as_bool()
+    }
+
     pub fn on(self, key: &str) -> bool {
-        self.0.get(key).and_then(Value::as_bool).unwrap_or(false)
+        self.flag(key).unwrap_or(false)
+    }
+
+    pub fn number(self, key: &str) -> Result<Option<u64>, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(n) => n
+                .as_u64()
+                .map(Some)
+                .ok_or_else(|| format!("'{key}' must be a whole number, e.g. 2")),
+        }
+    }
+
+    pub fn objects(self, key: &str) -> Option<Vec<Self>> {
+        Some(self.0.get(key)?.as_array()?.iter().map(Args).collect())
+    }
+
+    /// Refuse all but a text `key`: a misspelled argument must not mean "any task".
+    pub fn only_text(self, key: &str) -> Result<(), String> {
+        for (name, value) in self.0.as_object().into_iter().flatten() {
+            if name != key && name != TIMEOUT.name {
+                return Err(format!("unknown argument '{name}': claim takes '{key}'"));
+            }
+            if !matches!(value, Value::Null | Value::String(_)) {
+                return Err(format!("'{name}' must be a string"));
+            }
+        }
+        Ok(())
     }
 
     /// The optional `timeout`, read the way the CLI reads it (0 and overflow refused).

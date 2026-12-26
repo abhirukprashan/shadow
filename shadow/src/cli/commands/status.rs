@@ -4,6 +4,7 @@
 //! `status`: the workspaces and how far each one is.
 
 use super::*;
+use crate::storage::models::Note;
 
 /// How many merged workspaces `status` lists.
 const MERGED_SHOWN: usize = 5;
@@ -48,36 +49,66 @@ pub(super) fn selected(ws: &Workspace, tags: &[String], leader: Option<&str>) ->
     tags.iter().all(|t| ws.tags.contains(t)) && leader.is_none_or(|l| same(ws.leader.as_deref(), l))
 }
 
-fn status_row(
-    workspaces: &[Workspace],
-    ws: &Workspace,
+/// A workspace in the answer of `status`.
+#[derive(serde::Serialize)]
+struct Row<'a> {
+    name: &'a str,
+    status: &'static str,
+    changed_files: Option<usize>,
+    path: &'a str,
+    parent: Option<&'a str>,
+    created_at: DateTime<Utc>,
+    owner: Option<&'a str>,
+    description: Option<&'a str>,
+    state: Option<TaskState>,
+    summary: Option<&'a str>,
+    state_at: Option<DateTime<Utc>>,
+    approvals: &'a [String],
+    reviews: u32,
+    behind: bool,
+    leader: Option<&'a str>,
+    tags: &'a [String],
+    #[serde(flatten)]
+    full: Option<Full<'a>>,
+}
+
+/// What `status --full` adds.
+#[derive(serde::Serialize)]
+struct Full<'a> {
+    brief: Option<&'a str>,
+    notes: &'a [Note],
+}
+
+fn status_row<'a>(
+    workspaces: &'a [Workspace],
+    ws: &'a Workspace,
     changed: Option<usize>,
     behind: bool,
     full: bool,
-) -> serde_json::Value {
-    let mut row = json!({
-        "name": ws.name,
-        "status": status_of(ws),
-        "changed_files": changed,
-        "path": ws.path,
-        "parent": workspaces.iter().find(|w| Some(w.id) == ws.parent_id).map(|w| &w.name),
-        "created_at": ws.created_at,
-        "owner": ws.owner,
-        "description": ws.description,
-        "state": ws.state,
-        "summary": ws.summary,
-        "state_at": ws.state_at,
-        "approvals": ws.approvals,
-        "reviews": ws.reviews_needed(),
-        "behind": behind,
-        "leader": ws.leader,
-        "tags": ws.tags,
-    });
-    if full {
-        row["brief"] = json!(ws.brief);
-        row["notes"] = json!(ws.notes);
+) -> Row<'a> {
+    let parent = workspaces.iter().find(|w| Some(w.id) == ws.parent_id);
+    Row {
+        name: &ws.name,
+        status: status_of(ws),
+        changed_files: changed,
+        path: &ws.path,
+        parent: parent.map(|w| w.name.as_str()),
+        created_at: ws.created_at,
+        owner: ws.owner.as_deref(),
+        description: ws.description.as_deref(),
+        state: ws.state,
+        summary: ws.summary.as_deref(),
+        state_at: ws.state_at,
+        approvals: &ws.approvals,
+        reviews: ws.reviews_needed(),
+        behind,
+        leader: ws.leader.as_deref(),
+        tags: &ws.tags,
+        full: full.then_some(Full {
+            brief: ws.brief.as_deref(),
+            notes: &ws.notes,
+        }),
     }
-    row
 }
 
 fn status_line(

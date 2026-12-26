@@ -61,7 +61,7 @@ fn list_conflicts(dir: &Path, conflicts: &[String]) -> Result<()> {
 }
 
 /// What a sync did: the paths it updated and the ones it left in conflict.
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SyncReport {
     pub updated: Vec<String>,
     pub conflicts: Vec<String>,
@@ -215,7 +215,7 @@ impl SyncPlan {
         for step in &self.steps {
             let list = match step.decision {
                 Decision::Conflict { .. } => &mut report.conflicts,
-                _ => &mut report.updated,
+                Decision::Write(_) | Decision::Delete => &mut report.updated,
             };
             list.push(step.path.clone());
         }
