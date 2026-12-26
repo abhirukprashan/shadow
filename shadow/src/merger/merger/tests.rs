@@ -26,6 +26,8 @@ fn short_names_of_reserved_names_are_recognised() {
     ] {
         assert!(!short_alias(name, ".shadow-workspaces"), "{name}");
     }
+    // Cut inside the `é`, this name once crashed every walk.
+    assert!(!short_alias("aéabc~1", ".git"));
     assert!(!short_alias("a~1.txt", ".git") && !short_alias("SHADOW~1", ".git"));
 }
 

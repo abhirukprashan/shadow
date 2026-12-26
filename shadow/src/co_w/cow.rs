@@ -87,8 +87,9 @@ pub fn short_alias(name: &str, long: &str) -> bool {
     !stem.is_empty()
         && (plain.starts_with(&stem)
             || stem.len() == 6
-                && plain.starts_with(&stem[..2])
-                && stem[2..].bytes().all(|b| b.is_ascii_hexdigit()))
+                && stem.split_at_checked(2).is_some_and(|(start, hex)| {
+                    plain.starts_with(start) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                }))
 }
 
 /// Folders that tools fill with caches and build output.
