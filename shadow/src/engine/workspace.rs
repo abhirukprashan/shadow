@@ -715,6 +715,7 @@ impl Engine {
 
     /// Save the files of `ws`, and return their manifest too.
     fn checkpoint(&self, ws: &Workspace, message: &str) -> Result<(Commit, Manifest)> {
+        cow::refuse_own_links(Path::new(&ws.path))?;
         let commit = Commit {
             id: Uuid::new_v4(),
             workspace_id: ws.id,

@@ -74,6 +74,7 @@ pub(super) fn cmd_exec(engine: Engine, args: &ExecArgs) -> Result<Reply> {
     drop(engine);
 
     // Build output stays in the workspace. The npm download cache is safe to share.
+    crate::co_w::cow::refuse_own_links(ws_path)?;
     let artifacts = ws_path.join(".shadow-artifacts");
     std::fs::create_dir_all(&artifacts)?;
 

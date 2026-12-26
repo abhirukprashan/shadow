@@ -6974,6 +6974,100 @@ fn link_folder(target: &Path, link: &Path) {
     junction::create(target, link).unwrap();
 }
 
+/// A workspace `dev` with a sync conflict in `d/f.txt`, and a folder outside the project.
+fn sync_conflict() -> (tempfile::TempDir, tempfile::TempDir, Workspace) {
+    let proj = project(&[]);
+    put(proj.path(), "d/f.txt", "base\n");
+    let ws = Engine::open(proj.path())
+        .unwrap()
+        .create("dev", None)
+        .unwrap();
+    fs::write(file(&ws, "d/f.txt"), "ours\n").unwrap();
+    fs::write(proj.path().join("d/f.txt"), "theirs\n").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("f.txt"), "outside\n").unwrap();
+    (proj, outside, ws)
+}
+
+#[test]
+fn resolve_does_not_write_through_a_linked_folder() {
+    let (proj, outside, ws) = sync_conflict();
+    let p = proj.path();
+    let _ = shadow(p, &["sync", "dev"]).status().unwrap();
+    assert!(read(file(&ws, "d/f.txt")).contains("<<<<<<<"));
+    fs::remove_dir_all(file(&ws, "d")).unwrap();
+    link_folder(outside.path(), &file(&ws, "d"));
+    for side in ["workspace", "project"] {
+        let args = ["resolve", "dev", "d/f.txt", "--take", side];
+        assert!(!shadow(p, &args).status().unwrap().success(), "{side}");
+        assert_eq!(read(outside.path().join("f.txt")), "outside\n");
+    }
+}
+
+#[test]
+fn sync_and_commit_do_not_write_through_links_in_shadows_folders() {
+    for name in [
+        ".shadow-sync-sides",
+        ".shadow-baseline",
+        ".shadow-checkpoints",
+    ] {
+        let (proj, outside, ws) = sync_conflict();
+        let _ = fs::rename(file(&ws, name), file(&ws, "moved"));
+        link_folder(outside.path(), &file(&ws, name));
+        for args in [&["sync", "dev"][..], &["commit", "dev", "-m", "x"]] {
+            let done = shadow(proj.path(), args).status().unwrap();
+            assert!(!done.success(), "{name}: {args:?}");
+        }
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1, "{name}");
+        assert_eq!(read(file(&ws, "d/f.txt")), "ours\n");
+    }
+}
+
+#[test]
+fn undo_of_a_sync_leaves_a_linked_folder_alone() {
+    let (proj, outside, ws) = sync_conflict();
+    let p = proj.path();
+    fs::remove_dir_all(file(&ws, "d")).unwrap();
+    link_folder(outside.path(), &file(&ws, "d"));
+    fs::write(p.join("new.txt"), "new\n").unwrap();
+    let _ = shadow(p, &["sync", "dev"]).status().unwrap();
+    assert_eq!(read(file(&ws, "new.txt")), "new\n");
+    fs::write(outside.path().join("f.txt"), "later\n").unwrap();
+    assert!(shadow(p, &["undo"]).status().unwrap().success());
+    assert!(!file(&ws, "new.txt").exists());
+    assert_eq!(read(outside.path().join("f.txt")), "later\n");
+}
+
+#[test]
+fn undo_of_a_sync_is_refused_whole_when_a_folder_became_a_link() {
+    let (proj, _outside, ws) = sync_conflict();
+    let p = proj.path();
+    fs::write(file(&ws, "d/f.txt"), "base\n").unwrap();
+    fs::write(p.join("a.txt"), "new\n").unwrap();
+    assert!(shadow(p, &["sync", "dev"]).status().unwrap().success());
+    fs::rename(file(&ws, "d"), file(&ws, "real")).unwrap();
+    link_folder(&file(&ws, "real"), &file(&ws, "d"));
+    assert!(!shadow(p, &["undo"]).status().unwrap().success());
+    assert_eq!(read(file(&ws, "a.txt")), "new\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_project_can_become_a_real_folder() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let outside = tempfile::tempdir().unwrap();
+    link_folder(outside.path(), &p.join("data"));
+    let ws = Engine::open(p).unwrap().create("dev", None).unwrap();
+    for data in [p.join("data"), file(&ws, "data")] {
+        fs::remove_file(data).unwrap();
+    }
+    put(p, "data/new", "new\n");
+    assert!(shadow(p, &["sync", "dev"]).status().unwrap().success());
+    assert_eq!(read(file(&ws, "data/new")), "new\n");
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn a_project_whose_shadow_folders_are_links_is_refused() {
     for name in [

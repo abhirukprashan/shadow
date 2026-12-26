@@ -28,6 +28,7 @@ pub(super) fn take_sync_side(
 ) -> Result<()> {
     merger::sanitize_rel(path)?;
     let dir = PathBuf::from(&ws.path);
+    cow::refuse_own_links(&dir)?;
     if side == "edited" {
         check_edited(&dir.join(snapshot::rel_path(path)), path)?;
     } else {
@@ -39,7 +40,7 @@ pub(super) fn take_sync_side(
         let blob = blob.with_context(|| format!("'{side}' has no file '{path}'"))?;
         blob.write(&dir, path)?;
     }
-    let _ = fs::remove_file(dir.join(SYNC_SIDES).join(snapshot::rel_path(path)));
+    let _ = remove_entry(&dir.join(SYNC_SIDES), path);
     let mut left = sync_listing(ws)?;
     left.retain(|p| p != path);
     list_conflicts(&dir, &left)
@@ -96,17 +97,13 @@ pub(super) fn sync_guard(ws: &Workspace) -> Result<()> {
 /// and it is a conflict.
 fn blocked(dir: &Path, rel: &str) -> bool {
     let path = dir.join(snapshot::rel_path(rel));
-    path.symlink_metadata().is_ok_and(|m| m.is_dir())
-        || path
-            .ancestors()
-            .skip(1)
-            .take_while(|a| *a != dir)
-            .any(|a| a.symlink_metadata().is_ok_and(|m| !m.is_dir()))
+    snapshot::blocking_parent(dir, rel).is_some()
+        || path.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
 pub(super) fn remove_entry(dir: &Path, rel: &str) -> Result<()> {
     let path = dir.join(snapshot::rel_path(rel));
-    if path.symlink_metadata().is_ok() {
+    if snapshot::blocking_parent(dir, rel).is_none() && path.symlink_metadata().is_ok() {
         fs::remove_file(&path)?;
     }
     Ok(())
@@ -140,6 +137,7 @@ fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
              started from the project"
         );
     }
+    cow::refuse_own_links(Path::new(&ws.path))?;
     check_sync_resolved(&ws)?;
     let (root, ws_dir) = (engine.root(), PathBuf::from(&ws.path));
     let base_dir = engine.baseline_dir(&ws);
