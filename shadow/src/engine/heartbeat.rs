@@ -60,12 +60,11 @@ impl Heartbeat {
 
     /// Whether the heartbeat exists and is younger than [`heartbeat_ttl`].
     pub fn is_alive(&self) -> bool {
-        self.last_timestamp()
-            .map(|ts| {
-                Utc::now().signed_duration_since(ts).num_seconds()
-                    < heartbeat_ttl().as_secs() as i64
-            })
-            .unwrap_or(false)
+        // One from the future is alive: the clock was set back.
+        self.last_timestamp().is_some_and(|at| {
+            let age = Utc::now().signed_duration_since(at).to_std();
+            age.map_or(true, |age| age < heartbeat_ttl())
+        })
     }
 
     pub fn last_timestamp(&self) -> Option<DateTime<Utc>> {

@@ -5,5 +5,5 @@
 
 pub mod conflicts;
 pub mod diff3;
-#[allow(clippy::module_inception)] // historical layout: merger::merger holds the primitives
+#[allow(clippy::module_inception, reason = "it holds the primitives")]
 pub mod merger;

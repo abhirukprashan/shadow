@@ -25,15 +25,16 @@ impl Rng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n.max(1)
+    #[expect(clippy::cast_possible_truncation, reason = "less than `n`")]
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
     }
 
     fn string(&mut self) -> String {
         const ALPHA: &[u8] = b"abcXYZ019 \t\r\n-_/#*";
-        let len = self.below(48) as usize;
+        let len = self.below(48);
         (0..len)
-            .map(|_| ALPHA[self.below(ALPHA.len() as u64) as usize] as char)
+            .map(|_| ALPHA[self.below(ALPHA.len())] as char)
             .collect()
     }
 }
@@ -108,11 +109,11 @@ fn fuzz_sanitize_rel_never_accepts_escapes() {
     ];
 
     for _ in 0..3_000 {
-        let segments = rng.below(5) as usize + 1;
+        let segments = rng.below(5) + 1;
         let mut parts: Vec<String> = Vec::new();
         for i in 0..segments {
             if i > 0 && rng.below(3) == 0 {
-                parts.push(NASTY[rng.below(NASTY.len() as u64) as usize].to_string());
+                parts.push(NASTY[rng.below(NASTY.len())].to_string());
             } else {
                 parts.push(format!("seg{}", rng.below(100)));
             }
@@ -137,11 +138,11 @@ fn fuzz_workspace_names_follow_the_contract() {
     const SAFE: &[char] = &['a', 'Z', '0', '-', '_', '.'];
 
     for _ in 0..2_000 {
-        let len = rng.below(40) as usize + 1;
+        let len = rng.below(40) + 1;
         let mut name = String::new();
-        name.push(SAFE[rng.below(3) as usize]); // a/Z/0 only
+        name.push(SAFE[rng.below(3)]); // a/Z/0 only
         for _ in 1..len {
-            name.push(SAFE[rng.below(SAFE.len() as u64) as usize]);
+            name.push(SAFE[rng.below(SAFE.len())]);
         }
         if name.len() <= 64 {
             assert!(

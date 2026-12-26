@@ -185,12 +185,13 @@ fn copy_name(engine: &Engine, task: &str) -> Result<String> {
         .filter(|w| w.status == crate::storage::models::WorkspaceStatus::Active)
         .map(|w| w.name)
         .collect();
-    let base = format!("revert-{}", &task[..task.len().min(50)]);
-    let numbered = (2..).map(|n| format!("{base}-{n}"));
-    Ok(std::iter::once(base.clone())
+    let base = format!("revert-{task:.50}");
+    // One more number than there are names, so one is free.
+    let numbered = (2..taken.len() + 3).map(|n| format!("{base}-{n}"));
+    std::iter::once(base.clone())
         .chain(numbered)
         .find(|name| !taken.contains(name))
-        .expect("an unused number"))
+        .context("no free name for the revert")
 }
 
 /// Take back merge `id` of `name` with a new merge into the project.

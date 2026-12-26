@@ -302,7 +302,7 @@ impl Engine {
             commits: self.commits_of(ws)?,
         };
         let marker = self.undo_dir(op).join(UNFINISHED);
-        fs::write(&marker, "")?;
+        fs::File::create_new(&marker)?;
         self.db.put_operation(&OperationLog {
             id: op,
             operation: "promotion-merge".into(),

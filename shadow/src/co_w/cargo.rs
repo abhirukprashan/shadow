@@ -105,7 +105,7 @@ fn check_reuse_size(total: u64) -> Result<()> {
 pub fn reuse_dependencies(root: &Path, ws: &Path, target: &Path, args: &[String]) -> Result<bool> {
     let package = Path::new(manifest_arg(args))
         .parent()
-        .unwrap_or(Path::new(""));
+        .unwrap_or_else(|| Path::new(""));
     let profile = profile_dir(args);
     let from = root.join(package).join("target").join(profile);
     let to = target.join(profile);

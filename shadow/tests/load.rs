@@ -4,6 +4,12 @@
 //! Load test, run on demand: `cargo test --test load -- --ignored --nocapture`.
 //! Agents, reviewers, a lead and a person all use the CLI in one project for about 60 s.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests make their own files and read any answer"
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -220,13 +226,10 @@ fn ten_agents_two_reviewers_a_lead_and_a_person() {
         .collect();
     assert!(junk.is_empty(), "{junk:?}");
     let dirs = fs::read_dir(p.join(".shadow-workspaces")).unwrap().count() - 1; // .gitignore
-    let live: Vec<_> = rows(&p)
-        .into_iter()
-        .filter(|x| x["status"] != "merged")
-        .collect();
+    let live = rows(&p).iter().filter(|x| x["status"] != "merged").count();
     assert_eq!(
         dirs,
-        live.len(),
+        live,
         "{:?}",
         fs::read_dir(p.join(".shadow-workspaces"))
             .unwrap()

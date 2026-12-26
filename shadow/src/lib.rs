@@ -11,6 +11,11 @@
 //! - [`co_w`]: copying trees, sharing blocks where the filesystem can
 //! - [`utils`]: files and processes
 
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests make their own files")
+)]
+
 pub mod cli;
 pub mod co_w;
 pub mod engine;

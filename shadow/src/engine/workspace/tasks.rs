@@ -263,7 +263,7 @@ impl Engine {
             w.approvals.push(agent.to_string());
             w.reviewer = None;
             w.log(Some(agent), "approve", text);
-            if w.approvals.len() as u32 >= w.reviews_needed() {
+            if w.approvals.len() >= w.reviews_needed() as usize {
                 w.state = Some(TaskState::Approved);
                 w.state_at = Some(Utc::now());
             }

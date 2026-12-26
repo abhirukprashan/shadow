@@ -4,6 +4,12 @@
 //! Parallel CLI use, integration merges against a moving root, resolving
 //! conflicts through the staged files, checkpoints, undo, and what is tracked.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests make their own files and read any answer"
+)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -424,7 +430,9 @@ fn checkpoints_can_be_restored_and_the_restore_undone() {
     fs::remove_file(file(&ws, "gone.txt")).unwrap();
     fs::write(file(&ws, "later.txt"), "two\n").unwrap();
 
-    engine.restore(&one.id.to_string()[..8]).unwrap();
+    engine
+        .restore(&format!("{:.8}", one.id.to_string()))
+        .unwrap();
     assert_eq!(read(file(&ws, "f.txt")), "one\n");
     assert_eq!(read(file(&ws, "new.txt")), "one\n");
     assert_eq!(read(file(&ws, "gone.txt")), "base\n");
@@ -1383,7 +1391,7 @@ fn drop_waits_for_a_status_that_is_still_reading() {
     engine.create("work", None).unwrap();
     let reading = engine.reading_lock().unwrap();
 
-    let (other, start) = (engine.clone(), std::time::Instant::now());
+    let (other, start) = (engine, std::time::Instant::now());
     let dropping = std::thread::spawn(move || other.drop("work"));
     std::thread::sleep(std::time::Duration::from_millis(300));
     drop(reading);
@@ -3219,7 +3227,9 @@ fn restore_of_a_checkpoint_from_before_a_sync_is_refused() {
     );
 
     let engine = Engine::open(proj.path()).unwrap();
-    let err = engine.restore(&before.id.to_string()[..8]).unwrap_err();
+    let err = engine
+        .restore(&format!("{:.8}", before.id.to_string()))
+        .unwrap_err();
     assert!(
         err.to_string().contains("taken before the last sync"),
         "{err:#}"
@@ -6023,7 +6033,12 @@ fn revert_that_overlaps_a_later_edit_conflicts_and_changes_nothing_until_resolve
     assert_eq!(read(p.join("calc.txt")), lines_with(&[(0, "C")]));
 
     let start = err.find("shadow conflicts ").unwrap() + "shadow conflicts ".len();
-    let copy: String = err[start..].chars().take_while(|c| *c != '`').collect();
+    let copy: String = err
+        .get(start..)
+        .unwrap()
+        .chars()
+        .take_while(|c| *c != '`')
+        .collect();
     assert_eq!(copy, "revert-a", "{err}");
     let take = shadow(p, &["resolve", &copy, "calc.txt", "--take", &copy])
         .output()
@@ -6232,7 +6247,9 @@ fn revert_op_refuses_an_operation_that_wrote_no_files() {
     new_ws(p, "x");
     let ops = json_out(p, &["log", "--ops", "--json"], 0);
     let id = ops[0]["id"].as_str().unwrap().to_string();
-    let out = shadow(p, &["revert", "--op", &id[..8]]).output().unwrap();
+    let out = shadow(p, &["revert", "--op", &format!("{id:.8}")])
+        .output()
+        .unwrap();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(!out.status.success());
     assert!(err.contains("wrote no files"), "{err}");
@@ -6758,12 +6775,8 @@ fn a_file_being_written_during_a_merge_is_never_half_written() {
     let log = read(p.join("log.txt"));
     let lines: Vec<&str> = log.lines().collect();
     // Every line the person wrote is there, whole and in order.
-    let mine: Vec<&str> = lines
-        .iter()
-        .copied()
-        .filter(|l| l.starts_with("line "))
-        .collect();
-    assert_eq!(mine.len(), 60, "{code:?}: {log}");
+    let mine = lines.iter().filter(|l| l.starts_with("line ")).count();
+    assert_eq!(mine, 60, "{code:?}: {log}");
     assert!(log.ends_with("line 59\n") && !log.contains("<<<<"));
     assert!(matches!(lines[0], "head" | "HEAD"), "{log}");
     if code == Some(0) {

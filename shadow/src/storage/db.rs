@@ -5,8 +5,10 @@
 //!
 //! Only one process can have it open, so commands hold it as briefly as they can.
 
-// Boxing redb::Error would touch every call site to speed up the error path.
-#![allow(clippy::result_large_err)]
+#![allow(
+    clippy::result_large_err,
+    reason = "boxing redb::Error would touch every call to speed up errors"
+)]
 
 use crate::engine::workspace::hidden_char;
 use crate::storage::models::{Commit, Event, OperationLog, Workspace};
@@ -61,6 +63,10 @@ struct Held<'a>(std::sync::MutexGuard<'a, Option<Database>>);
 
 impl std::ops::Deref for Held<'_> {
     type Target = Database;
+    #[expect(
+        clippy::expect_used,
+        reason = "only `Db::lock` makes one, and it opens it"
+    )]
     fn deref(&self) -> &Database {
         self.0.as_ref().expect("opened by Db::lock")
     }
@@ -68,13 +74,8 @@ impl std::ops::Deref for Held<'_> {
 
 /// Whether trying again may help: only for interrupted I/O.
 fn is_transient(err: &redb::Error) -> bool {
-    match err {
-        redb::Error::Io(e) => matches!(
-            e.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-        ),
-        _ => false,
-    }
+    use std::io::ErrorKind::{Interrupted, WouldBlock};
+    matches!(err, redb::Error::Io(e) if matches!(e.kind(), WouldBlock | Interrupted))
 }
 
 /// A panic inside redb means the file is damaged: report it as an error, silently.
@@ -363,7 +364,7 @@ impl Db {
                     .timestamp
                     .max(newest + chrono::Duration::milliseconds(1));
             }
-            let value = serde_json::to_vec(&stamped).expect("operations always serialize");
+            let value = serde_json::to_vec(&stamped).map_err(|e| redb::Error::Io(e.into()))?;
             table.insert(op.id.to_string().as_str(), value.as_slice())?;
             Ok(())
         })
@@ -396,7 +397,7 @@ impl Db {
             owner: ws.owner.clone(),
             reviewer: ws.reviewer.clone(),
         };
-        let value = serde_json::to_vec(&event).expect("events always serialize");
+        let value = serde_json::to_vec(&event).map_err(|e| redb::Error::Io(e.into()))?;
         table.insert(seq, value.as_slice())?;
         Ok(seq)
     }

@@ -538,7 +538,7 @@ impl Plan<'_> {
                     hunks[0].ours_snippet = "<a file and a folder have the same name>".into();
                     (hunks, None, fingerprint(path, None, None, None))
                 }
-                _ => continue,
+                Decision::Write(_) | Decision::Delete => continue,
             };
             if let Some(file) = file {
                 file.write(&staged.dir, path)?;

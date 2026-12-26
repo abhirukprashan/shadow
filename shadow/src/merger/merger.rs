@@ -146,7 +146,7 @@ fn make_writable(path: &Path) -> Result<()> {
         && md.permissions().readonly()
     {
         let mut permissions = md.permissions();
-        #[allow(clippy::permissions_set_readonly_false)] // Windows only
+        #[allow(clippy::permissions_set_readonly_false, reason = "Windows only")]
         permissions.set_readonly(false);
         fs::set_permissions(path, permissions)?;
     }

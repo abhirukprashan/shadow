@@ -6,6 +6,7 @@
 use super::*;
 use std::process::Command;
 
+use crate::engine::workspace::short_id;
 use crate::storage::models::TaskState;
 use crate::utils::process::{Limits, run_command};
 
@@ -119,11 +120,7 @@ impl Check<'_> {
 
     /// Run in a copy of the project that has the staged merge applied.
     fn run_in_copy(&self, engine: &Engine, label: &str, staged: &Staged) -> Result<CheckResult> {
-        let name = format!(
-            "check-{}-{}",
-            &label[..label.len().min(40)],
-            &Uuid::new_v4().simple().to_string()[..8]
-        );
+        let name = format!("check-{label:.40}-{}", short_id(Uuid::new_v4()));
         let details = Details {
             internal: true,
             ..Details::default()

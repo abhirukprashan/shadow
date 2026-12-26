@@ -65,7 +65,9 @@ impl Content {
         if fs_utils::reflink(source, &path).is_err() {
             let mut input =
                 fs::File::open(source).with_context(|| format!("reading {}", source.display()))?;
-            std::io::copy(&mut input, &mut fs::File::create(&path)?)?;
+            #[expect(clippy::disallowed_methods, reason = "a failed reflink leaves a file")]
+            let mut output = fs::File::create(&path)?;
+            std::io::copy(&mut input, &mut output)?;
         }
         #[cfg(unix)]
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(*mode))?;
@@ -84,7 +86,7 @@ impl Content {
 fn merged_mode(kind: Kind, mode: u32) -> u32 {
     match kind {
         Kind::Executable => mode | ((mode & 0o444) >> 2),
-        _ => mode & !0o111,
+        Kind::File | Kind::Symlink => mode & !0o111,
     }
 }
 

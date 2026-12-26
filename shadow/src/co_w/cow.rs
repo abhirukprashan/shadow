@@ -222,7 +222,7 @@ pub fn walk(root: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEnt
         .follow_links(false)
         .into_iter()
         .filter_entry(move |e| {
-            let rel = e.path().strip_prefix(root).unwrap_or(e.path());
+            let rel = e.path().strip_prefix(root).unwrap_or_else(|_| e.path());
             let is_dir = e.file_type().is_dir();
             !is_reserved(rel)
                 && !(is_dir && is_generated(e.path()))
