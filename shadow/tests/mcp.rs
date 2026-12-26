@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (c) 2026 Abhiruk Perera
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests make their own files and read any answer"
+)]
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -964,8 +970,15 @@ fn a_huge_timeout_does_not_kill_the_server() {
         "tools/call",
         json!({"name": "status", "arguments": {"timeout": "18446744073709551615h"}}),
     );
-    let r = lead.reply(20);
-    assert!(r.is_some(), "no reply: the server died on timeout overflow");
+    lead.req(
+        6,
+        "tools/call",
+        json!({"name": "wait", "arguments": {"timeout": "18446744073709551615s"}}),
+    );
+    for _ in 0..2 {
+        let r = lead.reply(20);
+        assert!(r.is_some(), "no reply: the server died on timeout overflow");
+    }
     assert!(lead.child.try_wait().unwrap().is_none(), "server exited");
 }
 

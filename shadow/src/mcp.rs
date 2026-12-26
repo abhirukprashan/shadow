@@ -139,7 +139,7 @@ impl TryFrom<&Value> for ToolCall {
             name: name.to_string(),
             args: args.clone(),
             limit: match name {
-                "exec" | "wait" => limit.map(|t| t + TOOL_GRACE),
+                "exec" | "wait" => limit.map(|t| t.saturating_add(TOOL_GRACE)),
                 _ => limit,
             },
         })
