@@ -81,3 +81,23 @@ exit = "deny"
 missing_safety_doc = "deny"
 multiple_unsafe_ops_per_block = "deny"
 undocumented_unsafe_blocks = "deny"
+
+# Performance: reject extra allocations, clones, copies, and oversized values.
+perf = "deny"
+iter_over_hash_type = "deny"
+large_include_file = "deny"
+large_types_passed_by_value = "deny"
+rc_buffer = "deny"
+rc_mutex = "deny"
+redundant_clone = "deny"
+slow_vector_initialization = "deny"
+unnecessary_to_owned = "deny"
+vec_init_then_push = "deny"
+
+# Release build tuned for runtime speed; keep unwinding because the storage
+# layer relies on catch_unwind to recover from a damaged redb file.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"
