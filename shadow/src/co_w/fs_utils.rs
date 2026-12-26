@@ -6,6 +6,8 @@
 //! Linux has `FICLONE` on Btrfs and XFS; Windows shares blocks by itself when copying on
 //! a Dev Drive. Everywhere else a copy is a copy.
 
+#![allow(unsafe_code, reason = "calls the system")]
+
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
@@ -31,6 +33,7 @@ pub fn is_problematic_fs(fs: &str) -> bool {
 
 /// Make `dst` share the blocks of `src`; an error if the filesystem cannot.
 #[cfg(target_os = "linux")]
+#[expect(clippy::cast_sign_loss, reason = "an open fd is never negative")]
 pub fn reflink(src: &Path, dst: &Path) -> Result<()> {
     use std::fs::OpenOptions;
     use std::os::unix::io::AsRawFd;

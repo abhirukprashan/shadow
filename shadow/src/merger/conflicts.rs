@@ -628,16 +628,16 @@ fn is_fingerprint(text: &str) -> bool {
 
 /// Delete saved resolutions untouched for 30 days that no conflicts manifest mentions.
 fn prune_resolutions(engine: &Engine) {
-    let Ok(entries) = std::fs::read_dir(engine.resolutions_dir()) else {
+    let Ok(entries) = fs::read_dir(engine.resolutions_dir()) else {
         return;
     };
-    let manifests: String = std::fs::read_dir(engine.root().join(".shadow/conflicts"))
+    let manifests: String = fs::read_dir(engine.root().join(".shadow/conflicts"))
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|e| fs::read_to_string(e.path()).ok())
         .collect();
-    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+    let cutoff = std::time::SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let newest = walkdir::WalkDir::new(entry.path())
@@ -647,7 +647,7 @@ fn prune_resolutions(engine: &Engine) {
             .filter_map(|e| e.metadata().ok()?.modified().ok())
             .max();
         if newest.is_some_and(|t| t < cutoff) && !manifests.contains(&name) {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }

@@ -7,7 +7,7 @@ use tempfile::tempdir;
 
 fn sample_workspace() -> Workspace {
     Workspace {
-        id: uuid::Uuid::new_v4(),
+        id: Uuid::new_v4(),
         name: "dev".into(),
         parent_id: None,
         path: "/tmp/ws".into(),
@@ -76,7 +76,7 @@ fn non_transient_errors_fail_fast() {
     // A logic error inside with_retry must not be retried with backoff:
     // inject a closure that always fails deterministically and assert the
     // error surfaces immediately (well under the ~180ms total backoff).
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let result: Result<()> = db.with_retry(|_| Err(redb::Error::Corrupted("boom".into())));
     assert!(result.is_err());
     assert!(started.elapsed() < Duration::from_millis(50));

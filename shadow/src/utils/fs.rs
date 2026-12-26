@@ -3,6 +3,8 @@
 
 //! Hashing files, real paths, and the name of a filesystem.
 
+#![allow(unsafe_code, reason = "calls the system")]
+
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -76,10 +78,12 @@ fn windows_fs_name(path: &Path) -> Option<String> {
     let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut volume = vec![0u16; path.len().max(261)];
     let mut name = [0u16; 261];
+    let volume_len = u32::try_from(volume.len()).ok()?;
+    let name_len = u32::try_from(name.len()).ok()?;
     // SAFETY: both strings are NUL-terminated, and every buffer is passed with
     // its real length. The null pointers are for results we do not want.
     let found = unsafe {
-        GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) != 0
+        GetVolumePathNameW(path.as_ptr(), volume.as_mut_ptr(), volume_len) != 0
             && GetVolumeInformationW(
                 volume.as_ptr(),
                 std::ptr::null_mut(),
@@ -88,7 +92,7 @@ fn windows_fs_name(path: &Path) -> Option<String> {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 name.as_mut_ptr(),
-                name.len() as u32,
+                name_len,
             ) != 0
     };
     let len = name.iter().position(|c| *c == 0)?;

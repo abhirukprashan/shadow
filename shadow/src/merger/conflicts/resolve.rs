@@ -50,9 +50,9 @@ pub(super) fn write_conflicts_json(
             .collect(),
     };
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent)?;
     }
-    crate::co_w::fs_utils::write_atomic(path, &serde_json::to_vec_pretty(&manifest)?)
+    fs_utils::write_atomic(path, &serde_json::to_vec_pretty(&manifest)?)
         .with_context(|| format!("writing conflicts manifest to {}", path.display()))?;
     Ok(())
 }

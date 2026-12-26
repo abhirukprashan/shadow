@@ -387,7 +387,7 @@ pub fn compute(root: &Path) -> Result<Manifest> {
 /// keeps that entry unhashed.
 // shortcut: an edit that keeps size and mtime is missed, fine for a count
 fn compute_with(root: &Path, known: Option<&Manifest>) -> Result<Manifest> {
-    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
     if !root.exists() {
         return Ok(Manifest::new());
     }

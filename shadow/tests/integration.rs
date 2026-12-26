@@ -4,6 +4,12 @@
 //! End-to-end integration tests exercising the public `shadow` API across
 //! workspace creation, diffing, conflict detection and atomic merging.
 
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "tests make their own files and read any answer"
+)]
+
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -79,7 +85,7 @@ fn diff_reports_changes_against_baseline() {
     fs::write(ws_path.join("added.txt"), "brand new").unwrap();
 
     let base = engine.baseline(&ws).unwrap();
-    let changes = shadow::engine::snapshot::diff(&base, &engine.workspace_manifest(&ws).unwrap());
+    let changes = snapshot::diff(&base, &engine.workspace_manifest(&ws).unwrap());
     let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
     assert!(paths.contains(&"mod.txt"));
     assert!(paths.contains(&"gone.txt"));
@@ -663,7 +669,7 @@ fn a_merged_link_does_not_touch_what_it_points_to() {
     let proj = project(&[("target.txt", "t\n")]);
     let engine = Engine::open(proj.path()).unwrap();
     let ws = engine.create("dev", None).unwrap();
-    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(978_307_200);
+    let old = std::time::UNIX_EPOCH + Duration::from_secs(978_307_200);
     let target = proj.path().join("target.txt");
     fs::File::options()
         .write(true)

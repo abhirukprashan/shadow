@@ -1,8 +1,13 @@
-msrv = "1.89"
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
 
-# Untyped JSON is the Rust equivalent of `any`: use a concrete struct or enum
-# that models the data instead of passing values around dynamically.
+disallowed-methods = [
+    { path = "std::fs::write", reason = "a kill leaves half a file, and it follows links; use fs_utils::write_atomic" },
+    { path = "std::fs::File::create", reason = "it empties what a link points to; use File::create_new or fs_utils::open_lock" },
+]
+
 disallowed-types = [
-    { path = "serde_json::Value", reason = "Use a typed struct or enum that models the data instead of untyped JSON." },
-    { path = "std::any::Any", reason = "Use a concrete type or a trait object instead of type erasure." },
+    { path = "serde_json::Value", reason = "a wrong key goes unnoticed; use a struct, as in cli/answers.rs" },
+    { path = "std::any::Any", reason = "use an enum or a generic" },
 ]

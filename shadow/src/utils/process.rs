@@ -3,6 +3,8 @@
 
 //! Finding, running and stopping other programs.
 
+#![allow(unsafe_code, reason = "calls the system")]
+
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};

@@ -128,7 +128,7 @@ struct Step {
 fn plan_sync(engine: &Engine, name: &str) -> Result<SyncPlan> {
     let ws = engine.find(name)?;
     crate::engine::workspace::check_not_copy(&ws)?;
-    crate::engine::workspace::check_unfrozen(&ws)?;
+    check_unfrozen(&ws)?;
     engine.check_idle(&ws)?;
     // Its baseline is its parent's work, which the project does not have yet.
     if ws.parent_id.is_some() {

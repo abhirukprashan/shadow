@@ -208,7 +208,7 @@ fn revert_merge(
     );
     let backup = engine.undo_dir(id).join("root");
     let copy = copy_name(engine, name)?;
-    let details = crate::storage::models::Details {
+    let details = Details {
         internal: true,
         bare: true,
         ..Details::default()
