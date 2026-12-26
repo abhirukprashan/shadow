@@ -7108,3 +7108,26 @@ fn a_project_whose_shadow_folders_are_links_is_refused() {
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1, "{name}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn files_are_not_changed_through_links() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), "keep\n").unwrap();
+    let engine = Engine::open(p).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    drop(engine);
+
+    let link = |rel: &str| std::os::unix::fs::symlink(outside.path(), p.join(rel)).unwrap();
+    link("AGENTS.md");
+    assert!(!shadow(p, &["init", "--agents"]).status().unwrap().success());
+    fs::create_dir_all(p.join(".shadow/busy")).unwrap();
+    link(&format!(".shadow/busy/{}", ws.id));
+    let exec = ["exec", "dev", "--", "true"];
+    assert!(!shadow(p, &exec).status().unwrap().success());
+    link(".shadow/merge.lock");
+    assert!(!shadow(p, &["merge", "dev"]).status().unwrap().success());
+    assert_eq!(read(outside.path()), "keep\n");
+}
