@@ -3468,7 +3468,7 @@ fn a_review_copy_is_not_a_task() {
     let copy = "dev.review-rev";
     let out = shadow(p, &["promote", copy, "-m", "x"]).output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("is a review copy of 'dev'"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is a review copy, not a task"));
     assert!(!shadow(p, &["merge", copy]).status().unwrap().success());
     let out = shadow(p, &["reassign", copy, "bob"]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("review copy"));
@@ -7051,6 +7051,20 @@ fn undo_of_a_sync_is_refused_whole_when_a_folder_became_a_link() {
     assert_eq!(read(file(&ws, "a.txt")), "new\n");
 }
 
+#[test]
+fn a_review_copy_left_behind_by_a_drop_can_be_dropped() {
+    let proj = project(&[("a.txt", "a\n")]);
+    review_task(proj.path());
+    let engine = Engine::open(proj.path())
+        .unwrap()
+        .acting_as(Some("r1"), false);
+    let copy = engine.find("t.review-r1").unwrap();
+    let busy = engine.hold(&copy).unwrap();
+    engine.drop("t").unwrap();
+    drop(busy);
+    engine.drop("t.review-r1").unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_check_does_not_write_through_a_link_in_the_project() {
@@ -7130,4 +7144,30 @@ fn files_are_not_changed_through_links() {
     link(".shadow/merge.lock");
     assert!(!shadow(p, &["merge", "dev"]).status().unwrap().success());
     assert_eq!(read(outside.path()), "keep\n");
+}
+
+#[test]
+fn a_review_copy_belongs_to_one_task_and_one_reviewer() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    review_task(p);
+    let copy = ["path", "t.review-r1.review-bob"];
+    let release = ["release", "t", "-m", "x"];
+    assert!(as_agent(p, "r1", &release).status.success());
+
+    // The end of the name is also what bob's copies end with.
+    let odd = "r1.review-bob";
+    let claim = ["claim", "--role", "reviewer"];
+    assert!(as_agent(p, odd, &claim).status.success());
+    assert!(as_agent(p, odd, &copy).status.success());
+    assert!(!as_agent(p, "bob", &copy).status.success());
+    assert!(as_agent(p, odd, &release).status.success());
+
+    // A plain workspace that took the name of a dropped copy is not removed with the review.
+    assert!(as_agent(p, "r1", &claim).status.success());
+    for args in [["drop", "t.review-r1"], ["new", "t.review-r1"]] {
+        assert!(shadow(p, &args).status().unwrap().success());
+    }
+    assert!(as_agent(p, "r1", &release).status.success());
+    assert!(workspace_names(p).contains(&"t.review-r1".to_string()));
 }

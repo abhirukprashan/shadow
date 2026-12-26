@@ -490,7 +490,7 @@ impl Engine {
             found = newest(base, folder.map(|(_, id)| id));
         }
         match found {
-            Some(ws) if self.may_use(ws) => Ok(ws.clone()),
+            Some(ws) if self.may_use(ws, &all) => Ok(ws.clone()),
             Some(ws) => anyhow::bail!("'{}' is the review copy of another agent", ws.name),
             None => anyhow::bail!(
                 "workspace '{base}' not found{}",
@@ -503,7 +503,7 @@ impl Engine {
         let mut similar: Vec<&str> = all
             .iter()
             .filter(|w| w.status == WorkspaceStatus::Active && w.name != name)
-            .filter(|w| w.review_of.is_none() || self.may_use(w))
+            .filter(|w| self.may_use(w, all))
             .map(|w| w.name.as_str())
             .filter(|n| n.contains(base) || base.contains(n) || n.get(..3) == base.get(..3))
             .collect();
@@ -522,26 +522,23 @@ impl Engine {
             Some(agent)
                 if same(ws.reviewer.as_deref(), agent) && ws.state == Some(TaskState::Review) =>
             {
-                let copy = review_copy_name(&ws.name, agent);
-                self.find(&copy).map_err(|_| {
-                    anyhow::anyhow!(
-                        "your review copy is gone: run `shadow claim --role reviewer` again"
-                    )
-                })
+                self.review_copy(&ws, agent)?
+                    .context("your review copy is gone: run `shadow claim --role reviewer` again")
             }
             _ => Ok(ws),
         }
     }
 
     /// A review copy is used by its reviewer, or by the chief, or with no agent named.
-    fn may_use(&self, ws: &Workspace) -> bool {
+    fn may_use(&self, ws: &Workspace, all: &[Workspace]) -> bool {
         match (ws.review_of, self.actor.as_deref()) {
             (None, _) | (_, None) => true,
             _ if self.chief => true,
-            (Some(_), Some(agent)) => ws
-                .name
-                .to_ascii_lowercase()
-                .ends_with(&format!(".review-{}", agent.to_ascii_lowercase())),
+            // The copy of a dropped task may be left behind; anyone may clear it away.
+            (Some(task), Some(agent)) => all
+                .iter()
+                .find(|t| t.id == task)
+                .is_none_or(|t| is_review_copy(ws, t, agent)),
         }
     }
 
@@ -828,7 +825,6 @@ impl Engine {
     pub fn drop(&self, name: &str) -> Result<()> {
         let ws = self.find(name)?;
         self.check_idle(&ws)?;
-        let reviewer = ws.reviewer.clone();
 
         let detached: Vec<Workspace> = self
             .list()?
@@ -851,7 +847,7 @@ impl Engine {
             // Its review copy is gone for good, so undo must not bring back the reservation.
             workspace: Workspace {
                 reviewer: None,
-                ..ws
+                ..ws.clone()
             },
             children: detached.iter().map(|c| c.id).collect(),
             commits: commits.clone(),
@@ -864,7 +860,7 @@ impl Engine {
         )?;
         // Only now: the undo record above is what brings them back.
         self.db.remove_commits(&commits)?;
-        self.drop_review_copy(name, reviewer.as_deref());
+        self.drop_review_copy(&ws);
         Ok(())
     }
 

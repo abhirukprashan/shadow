@@ -167,7 +167,9 @@ pub(super) fn cmd_claim(engine: &Engine, args: &ClaimArgs) -> Result<Reply> {
     };
     let (path, review, synced, needs_sync) = match args.role {
         Seat::Reviewer => {
-            let copy = engine.find(&review_copy_name(&ws.name, agent))?;
+            let copy = engine
+                .review_copy(&ws, agent)?
+                .context("the review copy is gone")?;
             (copy.path, Some(copy.name), Vec::new(), Vec::new())
         }
         // Catch up with the project; a claim still succeeds when the task cannot sync now.
