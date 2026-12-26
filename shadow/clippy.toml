@@ -1,0 +1,8 @@
+msrv = "1.89"
+
+# Untyped JSON is the Rust equivalent of `any`: use a concrete struct or enum
+# that models the data instead of passing values around dynamically.
+disallowed-types = [
+    { path = "serde_json::Value", reason = "Use a typed struct or enum that models the data instead of untyped JSON." },
+    { path = "std::any::Any", reason = "Use a concrete type or a trait object instead of type erasure." },
+]
