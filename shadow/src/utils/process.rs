@@ -90,8 +90,8 @@ pub fn alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         use nix::{sys::signal::kill, unistd::Pid};
-        // Pid 0 would mean our own group, so it is never alive here.
-        pid != 0 && kill(Pid::from_raw(pid as i32), None).is_ok()
+        // Pid 0 and negative ones mean whole groups, so they are never alive here.
+        i32::try_from(pid).is_ok_and(|pid| pid > 0 && kill(Pid::from_raw(pid), None).is_ok())
     }
 }
 
@@ -112,9 +112,9 @@ pub fn kill_tree(pid: u32, group: bool) {
             sys::signal::{Signal, kill, killpg},
             unistd::Pid,
         };
-        // Pid 0 would signal our own group.
-        if pid != 0 {
-            let pid = Pid::from_raw(pid as i32);
+        // Pid 0 is our own group, and -1 every process of the user.
+        if let Ok(pid @ 1..) = i32::try_from(pid) {
+            let pid = Pid::from_raw(pid);
             let _ = if group {
                 killpg(pid, Signal::SIGKILL)
             } else {
@@ -299,3 +299,6 @@ pub(crate) fn run_command(
         .unwrap_or_default();
     Ok(Finished { status, out, err })
 }
+
+#[cfg(test)]
+mod tests;
