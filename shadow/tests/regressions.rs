@@ -7053,6 +7053,21 @@ fn undo_of_a_sync_is_refused_whole_when_a_folder_became_a_link() {
 
 #[cfg(unix)]
 #[test]
+fn a_check_does_not_write_through_a_link_in_the_project() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), "keep\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), p.join("config")).unwrap();
+    let ws = Engine::open(p).unwrap().create("dev", None).unwrap();
+    fs::remove_file(file(&ws, "config")).unwrap();
+    fs::write(file(&ws, "config"), "agent\n").unwrap();
+    let _ = shadow(p, &["merge", "dev", "--check", "true"]).status();
+    assert_eq!(read(outside.path()), "keep\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_link_out_of_the_project_can_become_a_real_folder() {
     let proj = project(&[("a.txt", "a\n")]);
     let p = proj.path();

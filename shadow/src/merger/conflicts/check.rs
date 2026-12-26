@@ -129,14 +129,17 @@ impl Check<'_> {
             ..Details::default()
         };
         let copy = engine.create_unrecorded(&name, None, &details, |path| {
-            // Copies, not moves: the staged files are still needed when the merge is applied.
-            for rel in &staged.writes {
-                snapshot::copy_path(&staged.dir, path, rel)
+            // Moves a copy: the staged files are still needed when the merge is applied.
+            let spare = Staged {
+                dir: path.join(".shadow-staging"),
+                ..staged.clone()
+            };
+            for rel in &spare.writes {
+                snapshot::copy_path(&staged.dir, &spare.dir, rel)
                     .with_context(|| format!("copying '{rel}' for the check"))?;
             }
-            for rel in &staged.deletes {
-                let _ = fs::remove_file(path.join(snapshot::rel_path(rel)));
-            }
+            spare.apply(path)?;
+            let _ = fs::remove_dir_all(&spare.dir);
             Ok(())
         })?;
         let result = self.run_in(engine, Path::new(&copy.path));
