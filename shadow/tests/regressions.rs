@@ -6965,3 +6965,37 @@ fn a_project_edit_during_a_merge_out_is_never_erased() {
         assert!(!names.any(|n| n.to_string_lossy().starts_with("c_")));
     }
 }
+
+/// Put a link to the folder `target` at `link`: a junction on Windows.
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    junction::create(target, link).unwrap();
+}
+
+#[test]
+fn a_project_whose_shadow_folders_are_links_is_refused() {
+    for name in [
+        ".shadow",
+        ".shadow-workspaces",
+        ".shadow/creating",
+        ".shadow/undo",
+        ".shadow/merge.lock",
+        ".shadow/undo/op",
+        ".shadow/staging/dev",
+    ] {
+        let proj = project(&[("a.txt", "a\n")]);
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path(), "check-1/keep.txt", "keep\n");
+        let link = proj.path().join(name);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        link_folder(outside.path(), &link);
+        let out = shadow(proj.path(), &["init"]).output().unwrap();
+        assert!(!out.status.success(), "{name}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("is a link"), "{name}: {err}");
+        assert_eq!(read(outside.path().join("check-1/keep.txt")), "keep\n");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1, "{name}");
+    }
+}

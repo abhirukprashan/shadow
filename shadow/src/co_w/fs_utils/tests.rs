@@ -81,3 +81,20 @@ fn reflink_uses_a_correct_ficlone_call() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn write_atomic_does_not_write_through_a_planted_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, outside) = (dir.path().join("lock"), dir.path().join("outside"));
+    std::fs::write(&outside, "keep").unwrap();
+    for seq in 0..500 {
+        let tmp = dir
+            .path()
+            .join(format!("lock.{}.{seq}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&outside, tmp).unwrap();
+    }
+    write_atomic(&path, b"new").unwrap();
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+}

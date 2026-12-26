@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Abhiruk Perera
 
 use crate::cli::commands::{Reply, shorten};
+use crate::co_w::fs_utils::open_lock;
 use crate::engine::workspace::{Engine, check_not_copy};
 use crate::merger::conflicts;
 use crate::storage::models::{TaskState, Workspace, WorkspaceStatus};
@@ -216,13 +217,13 @@ fn running_lock(engine: &Engine) -> std::path::PathBuf {
 
 /// Whether a queue is running now (not merely paused on a conflict).
 pub(super) fn queue_running(engine: &Engine) -> Result<bool> {
-    let file = std::fs::File::create(running_lock(engine))?;
+    let file = open_lock(&running_lock(engine))?;
     Ok(file.try_lock().is_err())
 }
 
 /// Merge the queue in order. A task that conflicts is sent back; a plain workspace stops the queue.
 pub(super) fn run_queue(engine: &Engine, mut queue: Queue, json: bool) -> Result<Reply> {
-    let _running = std::fs::File::create(running_lock(engine))?;
+    let _running = open_lock(&running_lock(engine))?;
     _running.lock()?;
     let mut run = Run::default();
     let outcome = drive_queue(engine, &mut queue, &mut run);

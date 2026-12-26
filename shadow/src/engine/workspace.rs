@@ -9,7 +9,7 @@ mod undo;
 pub use tasks::*;
 
 use crate::co_w::cow;
-use crate::co_w::fs_utils::retry_busy;
+use crate::co_w::fs_utils::{open_lock, refuse_link, retry_busy};
 use crate::engine::heartbeat::Heartbeat;
 use crate::engine::snapshot::{self, FileEntry, Manifest};
 use crate::merger::merger::{self, Staged};
@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+use walkdir::WalkDir;
 
 /// The manifest of a workspace as it was made.
 pub const BASELINE_FILE: &str = ".shadow-baseline.json";
@@ -75,11 +76,17 @@ impl Engine {
         let staging_dir = root.join(".shadow").join("staging");
         let db_path = root.join(".shadow/metadata.redb");
 
+        // Before the first write or cleanup.
+        cow::refuse_own_links(root)?;
+        let own = WalkDir::new(root.join(".shadow")).max_depth(2);
+        for entry in own.into_iter().flatten() {
+            refuse_link(entry.path())?;
+        }
         fs::create_dir_all(&workspaces_dir)?;
         fs::create_dir_all(&staging_dir)?;
         for dir in [&workspaces_dir, &root.join(".shadow")] {
             let ignore = dir.join(".gitignore");
-            if !ignore.exists() {
+            if ignore.symlink_metadata().is_err() {
                 fs::write(ignore, "*\n")?;
             }
         }
@@ -610,7 +617,7 @@ impl Engine {
     pub fn hold(&self, ws: &Workspace) -> Result<fs::File> {
         let path = self.busy_path(ws);
         fs::create_dir_all(path.parent().unwrap_or(&self.root))?;
-        let file = fs::File::create(path)?;
+        let file = open_lock(&path)?;
         file.lock_shared()?;
         Ok(file)
     }
@@ -619,7 +626,7 @@ impl Engine {
     pub fn merge_turn(&self) -> Result<fs::File> {
         // Let go of the database first: the merge holding the turn needs it back.
         self.db().release()?;
-        let file = fs::File::create(self.root.join(".shadow/merge.lock"))?;
+        let file = open_lock(&self.root.join(".shadow/merge.lock"))?;
         if file.try_lock().is_err() {
             eprintln!("waiting for another merge to finish");
             file.lock()?;
@@ -871,11 +878,7 @@ impl Engine {
     }
 
     fn reading_file(&self) -> Result<fs::File> {
-        Ok(fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(self.root.join(".shadow/reading"))?)
+        open_lock(&self.root.join(".shadow/reading"))
     }
 
     /// Shared lock held while reading workspace files without the database.
