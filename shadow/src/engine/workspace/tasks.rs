@@ -79,6 +79,22 @@ impl Engine {
         }
     }
 
+    /// A checkpoint is restored by the owner, reviewer or leader, the chief, or a person.
+    pub(super) fn check_restore(&self, ws: &Workspace) -> Result<()> {
+        if self.actor.is_none() || self.chief {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.may_use(ws, &self.list()?),
+            "'{}' is the review copy of another agent",
+            ws.name
+        );
+        match ws.leader {
+            Some(_) => self.check_lead_or_owner(ws),
+            None => self.check_owner(ws),
+        }
+    }
+
     /// Give the acting agent the oldest task with that seat open; a reviewer also gets a
     /// copy to test in. `only` limits it to one workspace.
     pub fn claim(

@@ -7147,6 +7147,28 @@ fn files_are_not_changed_through_links() {
 }
 
 #[test]
+fn only_the_owner_or_lead_restores_a_checkpoint() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    for (name, lead) in [("led", Some("boss")), ("free", None)] {
+        let mut new = vec!["new", name, "--task", "--owner", "alice"];
+        new.extend(lead.iter().flat_map(|lead| ["--agent", *lead]));
+        assert!(shadow(p, &new).status().unwrap().success());
+        let saved = json_out(
+            p,
+            &["commit", name, "-m", "one", "--agent", "alice", "--json"],
+            0,
+        );
+        let restore = ["restore", saved["id"].as_str().unwrap()];
+        assert!(!as_agent(p, "bob", &restore).status.success(), "{name}");
+        for agent in lead.into_iter().chain(["alice"]) {
+            assert!(as_agent(p, agent, &restore).status.success(), "{agent}");
+        }
+        assert!(shadow(p, &restore).status().unwrap().success());
+    }
+}
+
+#[test]
 fn a_review_copy_belongs_to_one_task_and_one_reviewer() {
     let proj = project(&[("a.txt", "a\n")]);
     let p = proj.path();
@@ -7161,6 +7183,11 @@ fn a_review_copy_belongs_to_one_task_and_one_reviewer() {
     assert!(as_agent(p, odd, &claim).status.success());
     assert!(as_agent(p, odd, &copy).status.success());
     assert!(!as_agent(p, "bob", &copy).status.success());
+    let save = ["commit", copy[1], "-m", "x", "--json"];
+    let saved = as_agent(p, odd, &save).stdout;
+    let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let restore = ["restore", saved["id"].as_str().unwrap()];
+    assert!(!as_agent(p, "bob", &restore).status.success());
     assert!(as_agent(p, odd, &release).status.success());
 
     // A plain workspace that took the name of a dropped copy is not removed with the review.

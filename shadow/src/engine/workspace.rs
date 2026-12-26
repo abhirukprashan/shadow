@@ -754,6 +754,7 @@ impl Engine {
             .by_id(commit.workspace_id)?
             .filter(|w| w.status == WorkspaceStatus::Active)
             .with_context(|| format!("the workspace of checkpoint {short} no longer exists"))?;
+        self.check_restore(&ws)?;
         check_unfrozen(&ws)?;
         self.check_idle(&ws)?;
         if ws.synced_at.is_some_and(|at| commit.timestamp < at) {
