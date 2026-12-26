@@ -30,3 +30,13 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 tempfile = "3.13"
+
+[lints.clippy]
+dbg_macro = "warn"
+implicit_clone = "warn"
+manual_let_else = "warn"
+needless_continue = "warn"
+semicolon_if_nothing_returned = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+uninlined_format_args = "warn"

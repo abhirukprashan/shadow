@@ -79,6 +79,22 @@ impl Engine {
         }
     }
 
+    /// A checkpoint is restored by the owner, reviewer or leader, the chief, or a person.
+    pub(super) fn check_restore(&self, ws: &Workspace) -> Result<()> {
+        if self.actor.is_none() || self.chief {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.may_use(ws, &self.list()?),
+            "'{}' is the review copy of another agent",
+            ws.name
+        );
+        match ws.leader {
+            Some(_) => self.check_lead_or_owner(ws),
+            None => self.check_owner(ws),
+        }
+    }
+
     /// Give the acting agent the oldest task with that seat open; a reviewer also gets a
     /// copy to test in. `only` limits it to one workspace.
     pub fn claim(
@@ -151,7 +167,7 @@ impl Engine {
             Ok(())
         })?;
         if seat == Seat::Reviewer {
-            self.drop_review_copy(&ws.name, Some(agent));
+            self.drop_review_copy(ws);
         }
         Ok(done)
     }
@@ -253,7 +269,7 @@ impl Engine {
             }
             Ok(())
         })?;
-        self.drop_review_copy(&ws.name, ws.reviewer.as_deref());
+        self.drop_review_copy(ws);
         Ok(done)
     }
 
@@ -290,7 +306,7 @@ impl Engine {
             w.move_to(TaskState::Working, agent, "demote", text);
             Ok(())
         })?;
-        self.drop_review_copy(&ws.name, ws.reviewer.as_deref());
+        self.drop_review_copy(ws);
         Ok(done)
     }
 
@@ -311,7 +327,7 @@ impl Engine {
             w.move_to(TaskState::Failed, agent, "fail", text);
             Ok(())
         })?;
-        self.drop_review_copy(&ws.name, ws.reviewer.as_deref());
+        self.drop_review_copy(ws);
         Ok(done)
     }
 
@@ -383,11 +399,19 @@ impl Engine {
         })
     }
 
-    /// Remove the review copy of task `name`. A failure is only a warning: the task has
+    /// The copy that `agent` reviews `task` in.
+    pub fn review_copy(&self, task: &Workspace, agent: &str) -> Result<Option<Workspace>> {
+        let mut all = self.list()?.into_iter();
+        Ok(all.find(|w| w.status == WorkspaceStatus::Active && is_review_copy(w, task, agent)))
+    }
+
+    /// Remove the review copy of `task`. A failure is only a warning: the task has
     /// already moved on.
-    pub fn drop_review_copy(&self, name: &str, reviewer: Option<&str>) {
-        let Some(reviewer) = reviewer else { return };
-        let Ok(copy) = self.find(&review_copy_name(name, reviewer)) else {
+    pub fn drop_review_copy(&self, task: &Workspace) {
+        let Some(reviewer) = &task.reviewer else {
+            return;
+        };
+        let Ok(Some(copy)) = self.review_copy(task, reviewer) else {
             return;
         };
         if let Err(e) = self.discard(&copy) {
@@ -400,14 +424,14 @@ impl Engine {
 
     /// A merged task has no reviewer any more: clear it and remove its review copy.
     pub fn end_review(&self, ws: &Workspace) -> Result<()> {
-        let Some(reviewer) = &ws.reviewer else {
+        if ws.reviewer.is_none() {
             return Ok(());
-        };
+        }
         if let Some(mut current) = self.by_id(ws.id)? {
             current.reviewer = None;
             self.db.put_workspace(&current)?;
         }
-        self.drop_review_copy(&ws.name, Some(reviewer));
+        self.drop_review_copy(ws);
         Ok(())
     }
 }
@@ -445,14 +469,21 @@ pub fn check_unfrozen(ws: &Workspace) -> Result<()> {
 
 /// A review copy is for testing a task; it is not a task itself.
 pub fn check_not_copy(ws: &Workspace) -> Result<()> {
-    if ws.review_of.is_some() {
-        let task = ws
-            .name
-            .rsplit_once(".review-")
-            .map_or(ws.name.as_str(), |(t, _)| t);
-        anyhow::bail!("'{}' is a review copy of '{task}'", ws.name);
-    }
+    anyhow::ensure!(
+        ws.review_of.is_none(),
+        "'{}' is a review copy, not a task",
+        ws.name
+    );
     Ok(())
+}
+
+/// Whether `copy` is the one `agent` reviews `task` in. The name alone does not tell:
+/// `t.review-a.review-b` is agent `a.review-b` on `t`, or agent `b` on `t.review-a`.
+pub fn is_review_copy(copy: &Workspace, task: &Workspace, agent: &str) -> bool {
+    copy.review_of == Some(task.id)
+        && copy
+            .name
+            .eq_ignore_ascii_case(&review_copy_name(&task.name, agent))
 }
 
 /// The workspace a reviewer `agent` works in on the task `ws`.

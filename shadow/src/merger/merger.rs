@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 
 use crate::co_w::cow::{is_reserved, short_alias};
 use crate::co_w::fs_utils::retry_busy;
-use crate::engine::snapshot::{self, FileEntry, rel_path};
+use crate::engine::snapshot::{self, FileEntry, blocking_parent, rel_path};
 
 /// A change that is ready to go into a tree.
 #[derive(Debug, Clone, Default)]
@@ -57,17 +57,6 @@ pub fn sanitize_rel(rel: &str) -> Result<()> {
 /// Windows also finds a file under other spellings of its name: `SHADOW~2` can be `.shadow`.
 fn has_other_spelling(name: &str) -> bool {
     name.contains(':') || name.ends_with(['.', ' ']) || short_alias(name, ".git")
-}
-
-/// The first parent of `rel` below `root` that exists but is no real directory.
-/// Going through a symlink could touch files outside the project.
-fn blocking_parent(root: &Path, rel: &str) -> Option<PathBuf> {
-    let rel = rel_path(rel);
-    rel.ancestors()
-        .skip(1)
-        .filter(|a| !a.as_os_str().is_empty())
-        .find(|a| root.join(a).symlink_metadata().is_ok_and(|md| !md.is_dir()))
-        .map(Path::to_path_buf)
 }
 
 /// On Windows, the name under which the file `rel` is really stored below

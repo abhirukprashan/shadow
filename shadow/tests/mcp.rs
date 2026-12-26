@@ -1174,7 +1174,7 @@ fn notifications_survive_a_follower_restart_without_gaps_or_repeats() {
             )
             .status
             .success()
-        )
+        );
     };
     mk("n1");
     mk("n2");

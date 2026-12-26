@@ -9,6 +9,7 @@
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::Result;
+use std::io::Write;
 use std::path::Path;
 
 #[cfg(target_os = "linux")]
@@ -88,10 +89,32 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.{seq}.tmp", std::process::id()));
     let tmp = std::path::PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)?;
+    // The name can be guessed: never write through a link that waits there.
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::File::create_new(&tmp)?.write_all(bytes)?;
     retry_busy(|| std::fs::rename(&tmp, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// Fail if `path` is a link (or a junction): Shadow's own files never are.
+pub fn refuse_link(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !path.is_symlink(),
+        "'{}' is a link; Shadow does not write or delete through links",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Open the lock file `path`, making it if needed, without touching what is in it.
+pub fn open_lock(path: &Path) -> Result<std::fs::File> {
+    refuse_link(path)?;
+    Ok(std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?)
 }
 
 /// Create a symlink. Links are only tracked on Unix, so elsewhere this is a no-op.

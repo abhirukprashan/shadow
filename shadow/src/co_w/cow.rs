@@ -32,6 +32,13 @@ pub const RESERVED_FILES: &[&str] = &[
     ".shadow-sync-conflicts.json",
 ];
 
+/// Fail if a file or folder that Shadow keeps in `dir` is a link.
+pub fn refuse_own_links(dir: &Path) -> Result<()> {
+    let own = RESERVED_DIRS.iter().chain(RESERVED_FILES);
+    own.filter(|name| name.starts_with(".shadow"))
+        .try_for_each(|name| fs_utils::refuse_link(&dir.join(name)))
+}
+
 /// Whether any part of `rel` is one of the names above.
 pub fn is_reserved(rel: &Path) -> bool {
     rel.components().any(|c| {

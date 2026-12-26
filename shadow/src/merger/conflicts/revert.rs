@@ -96,6 +96,7 @@ fn take_back(
                 "that sync was of an earlier workspace named '{}'",
                 workspace.name
             );
+            cow::refuse_own_links(Path::new(&ws.path))?;
             let report = in_place(engine, op.id, &ws, paths, "ws")?;
             // The baseline goes back too, or the next merge would write the old files over the project.
             engine.restore_baseline(op.id, &ws, &report.written, &baseline)?;

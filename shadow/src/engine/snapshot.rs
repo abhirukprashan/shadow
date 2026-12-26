@@ -144,17 +144,30 @@ fn link_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read_link(path)?.into_os_string().into_encoded_bytes())
 }
 
+/// The first parent of `rel` below `root` that exists but is no real directory.
+/// Going through a link could reach files outside the tree.
+pub fn blocking_parent(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = rel_path(rel);
+    rel.ancestors()
+        .skip(1)
+        .filter(|a| !a.as_os_str().is_empty())
+        .find(|a| root.join(a).symlink_metadata().is_ok_and(|md| !md.is_dir()))
+        .map(Path::to_path_buf)
+}
+
 /// Copy the file or link `rel` of the tree `from` to the same place below `to`.
 pub fn copy_path(from: &Path, to: &Path, rel: &str) -> Result<()> {
     let rel = rel_path(rel);
     cow::clone_entry(&from.join(&rel), &to.join(&rel))
 }
 
-/// Describe those of `rels` that are files or links below `dir`.
+/// Describe those of `rels` that are files or links below `dir`, not through a link.
 pub fn entries(dir: &Path, rels: &[String]) -> Result<Manifest> {
     let mut found = Manifest::new();
     for rel in rels {
-        if let Some(entry) = entry(&dir.join(rel_path(rel)), rel)? {
+        if blocking_parent(dir, rel).is_none()
+            && let Some(entry) = entry(&dir.join(rel_path(rel)), rel)?
+        {
             found.insert(rel.clone(), entry);
         }
     }
@@ -189,14 +202,18 @@ pub fn mode(dir: &Path, rel: &str) -> Result<Option<u32>> {
 }
 
 /// Copy the file or link at `src` to `base` and `ws`, reading it only once,
-/// and describe the copy. Links out of the project are copied but not described.
+/// and describe the copy. A link out of the project is untracked: it is only copied to `ws`.
 pub fn copy_entry(src: &Path, rel: &str, base: &Path, ws: &Path) -> Result<Option<FileEntry>> {
     let tracked = inspect(src, &rel_path(rel))?;
-    let Some((md, kind)) = tracked.filter(|(_, kind)| *kind != Kind::Symlink) else {
+    let Some((md, kind)) = tracked else {
+        cow::clone_entry(src, ws)?;
+        return Ok(None);
+    };
+    if kind == Kind::Symlink {
         cow::clone_entry(src, base)?;
         cow::clone_entry(src, ws)?;
         return entry(base, rel);
-    };
+    }
     let (hash, size) = if fs_utils::reflink(src, base).is_ok() {
         cow::clone_entry(base, ws)?;
         hash_file(base)?
@@ -231,8 +248,11 @@ pub fn copy_entry(src: &Path, rel: &str, base: &Path, ws: &Path) -> Result<Optio
 }
 
 impl Blob {
-    /// Read `rel` below `dir` without ever following a link at `rel`.
+    /// Read `rel` below `dir` without ever following a link.
     pub fn read(dir: &Path, rel: &str) -> Result<Option<Self>> {
+        if blocking_parent(dir, rel).is_some() {
+            return Ok(None);
+        }
         let rel = rel_path(rel);
         let path = dir.join(&rel);
         let Some((md, kind)) = inspect(&path, &rel)? else {
@@ -252,6 +272,14 @@ impl Blob {
 
     /// Write to `rel` below `dir`, replacing a file or link already there.
     pub fn write(&self, dir: &Path, rel: &str) -> Result<()> {
+        fs_utils::refuse_link(dir)?;
+        if let Some(parent) = blocking_parent(dir, rel) {
+            anyhow::bail!(
+                "cannot write '{rel}': '{}' is not a directory in {}",
+                parent.display(),
+                dir.display()
+            );
+        }
         let path = dir.join(rel_path(rel));
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)

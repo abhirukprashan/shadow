@@ -440,6 +440,7 @@ impl Engine {
         baseline: &Manifest,
     ) -> Result<()> {
         let ws_dir = PathBuf::from(&self.locate(ws.clone()).path);
+        cow::refuse_own_links(&ws_dir)?;
         let dir = self.undo_dir(op);
         for rel in paths {
             put_back(&dir.join("ws"), &ws_dir, rel)?;
@@ -571,8 +572,10 @@ pub(super) fn records_to_drop(
 /// Copy `dir/rel` into `saved/rel` when it exists.
 pub(super) fn keep_entry(dir: &Path, saved: &Path, rel: &str) -> Result<()> {
     let src = dir.join(snapshot::rel_path(rel));
-    // A folder in the way is never changed by a sync, so there is nothing to keep.
-    if src.symlink_metadata().is_ok_and(|m| !m.is_dir()) {
+    // A folder or link in the way is never changed by a sync, so there is nothing to keep.
+    if snapshot::blocking_parent(dir, rel).is_none()
+        && src.symlink_metadata().is_ok_and(|m| !m.is_dir())
+    {
         snapshot::copy_path(dir, saved, rel)?;
     }
     Ok(())
@@ -580,6 +583,9 @@ pub(super) fn keep_entry(dir: &Path, saved: &Path, rel: &str) -> Result<()> {
 
 /// Make `dir/rel` the copy kept in `saved/rel`, or remove it when none was kept.
 fn put_back(saved: &Path, dir: &Path, rel: &str) -> Result<()> {
+    if snapshot::blocking_parent(dir, rel).is_some() {
+        return Ok(());
+    }
     let dst = dir.join(snapshot::rel_path(rel));
     match dst.symlink_metadata() {
         Ok(m) if m.is_dir() => return Ok(()),
@@ -595,7 +601,7 @@ fn put_back(saved: &Path, dir: &Path, rel: &str) -> Result<()> {
 
 /// Move every entry of `from` into `to`. Best effort: a missing folder is fine.
 fn move_entries(from: &Path, to: &Path) {
-    let Ok(entries) = fs::read_dir(from) else {
+    let (false, Ok(entries)) = (from.is_symlink(), fs::read_dir(from)) else {
         return;
     };
     let _ = fs::create_dir_all(to);

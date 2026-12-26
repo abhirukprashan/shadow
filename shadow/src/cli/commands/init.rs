@@ -10,6 +10,11 @@ const AGENTS: &str = include_str!("../agents.md");
 
 fn write_agents_md(root: &Path, json: bool) -> Result<()> {
     let path = root.join("AGENTS.md");
+    anyhow::ensure!(
+        path.symlink_metadata().map_or(true, |md| md.is_file()),
+        "'{}' is not a regular file; replace it with one and run `shadow init --agents` again",
+        path.display()
+    );
     let mut text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),

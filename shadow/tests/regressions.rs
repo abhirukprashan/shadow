@@ -154,7 +154,7 @@ fn conflicted() -> (tempfile::TempDir, Engine, Workspace) {
 #[test]
 fn resolved_staged_files_are_used_when_the_merge_is_retried() {
     let (proj, engine, _) = conflicted();
-    let staging = engine.staging_dir("dev").to_path_buf();
+    let staging = engine.staging_dir("dev");
 
     // Resolve one file, leave the other half done.
     fs::write(staging.join("f.txt"), "resolved\n").unwrap();
@@ -3468,7 +3468,7 @@ fn a_review_copy_is_not_a_task() {
     let copy = "dev.review-rev";
     let out = shadow(p, &["promote", copy, "-m", "x"]).output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("is a review copy of 'dev'"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is a review copy, not a task"));
     assert!(!shadow(p, &["merge", copy]).status().unwrap().success());
     let out = shadow(p, &["reassign", copy, "bob"]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("review copy"));
@@ -6964,4 +6964,237 @@ fn a_project_edit_during_a_merge_out_is_never_erased() {
         let mut names = left.map(|e| e.unwrap().file_name());
         assert!(!names.any(|n| n.to_string_lossy().starts_with("c_")));
     }
+}
+
+/// Put a link to the folder `target` at `link`: a junction on Windows.
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    junction::create(target, link).unwrap();
+}
+
+/// A workspace `dev` with a sync conflict in `d/f.txt`, and a folder outside the project.
+fn sync_conflict() -> (tempfile::TempDir, tempfile::TempDir, Workspace) {
+    let proj = project(&[]);
+    put(proj.path(), "d/f.txt", "base\n");
+    let ws = Engine::open(proj.path())
+        .unwrap()
+        .create("dev", None)
+        .unwrap();
+    fs::write(file(&ws, "d/f.txt"), "ours\n").unwrap();
+    fs::write(proj.path().join("d/f.txt"), "theirs\n").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("f.txt"), "outside\n").unwrap();
+    (proj, outside, ws)
+}
+
+#[test]
+fn resolve_does_not_write_through_a_linked_folder() {
+    let (proj, outside, ws) = sync_conflict();
+    let p = proj.path();
+    let _ = shadow(p, &["sync", "dev"]).status().unwrap();
+    assert!(read(file(&ws, "d/f.txt")).contains("<<<<<<<"));
+    fs::remove_dir_all(file(&ws, "d")).unwrap();
+    link_folder(outside.path(), &file(&ws, "d"));
+    for side in ["workspace", "project"] {
+        let args = ["resolve", "dev", "d/f.txt", "--take", side];
+        assert!(!shadow(p, &args).status().unwrap().success(), "{side}");
+        assert_eq!(read(outside.path().join("f.txt")), "outside\n");
+    }
+}
+
+#[test]
+fn sync_and_commit_do_not_write_through_links_in_shadows_folders() {
+    for name in [
+        ".shadow-sync-sides",
+        ".shadow-baseline",
+        ".shadow-checkpoints",
+    ] {
+        let (proj, outside, ws) = sync_conflict();
+        let _ = fs::rename(file(&ws, name), file(&ws, "moved"));
+        link_folder(outside.path(), &file(&ws, name));
+        for args in [&["sync", "dev"][..], &["commit", "dev", "-m", "x"]] {
+            let done = shadow(proj.path(), args).status().unwrap();
+            assert!(!done.success(), "{name}: {args:?}");
+        }
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1, "{name}");
+        assert_eq!(read(file(&ws, "d/f.txt")), "ours\n");
+    }
+}
+
+#[test]
+fn undo_of_a_sync_leaves_a_linked_folder_alone() {
+    let (proj, outside, ws) = sync_conflict();
+    let p = proj.path();
+    fs::remove_dir_all(file(&ws, "d")).unwrap();
+    link_folder(outside.path(), &file(&ws, "d"));
+    fs::write(p.join("new.txt"), "new\n").unwrap();
+    let _ = shadow(p, &["sync", "dev"]).status().unwrap();
+    assert_eq!(read(file(&ws, "new.txt")), "new\n");
+    fs::write(outside.path().join("f.txt"), "later\n").unwrap();
+    assert!(shadow(p, &["undo"]).status().unwrap().success());
+    assert!(!file(&ws, "new.txt").exists());
+    assert_eq!(read(outside.path().join("f.txt")), "later\n");
+}
+
+#[test]
+fn undo_of_a_sync_is_refused_whole_when_a_folder_became_a_link() {
+    let (proj, _outside, ws) = sync_conflict();
+    let p = proj.path();
+    fs::write(file(&ws, "d/f.txt"), "base\n").unwrap();
+    fs::write(p.join("a.txt"), "new\n").unwrap();
+    assert!(shadow(p, &["sync", "dev"]).status().unwrap().success());
+    fs::rename(file(&ws, "d"), file(&ws, "real")).unwrap();
+    link_folder(&file(&ws, "real"), &file(&ws, "d"));
+    assert!(!shadow(p, &["undo"]).status().unwrap().success());
+    assert_eq!(read(file(&ws, "a.txt")), "new\n");
+}
+
+#[test]
+fn a_review_copy_left_behind_by_a_drop_can_be_dropped() {
+    let proj = project(&[("a.txt", "a\n")]);
+    review_task(proj.path());
+    let engine = Engine::open(proj.path())
+        .unwrap()
+        .acting_as(Some("r1"), false);
+    let copy = engine.find("t.review-r1").unwrap();
+    let busy = engine.hold(&copy).unwrap();
+    engine.drop("t").unwrap();
+    drop(busy);
+    engine.drop("t.review-r1").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_check_does_not_write_through_a_link_in_the_project() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), "keep\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), p.join("config")).unwrap();
+    let ws = Engine::open(p).unwrap().create("dev", None).unwrap();
+    fs::remove_file(file(&ws, "config")).unwrap();
+    fs::write(file(&ws, "config"), "agent\n").unwrap();
+    let _ = shadow(p, &["merge", "dev", "--check", "true"]).status();
+    assert_eq!(read(outside.path()), "keep\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_out_of_the_project_can_become_a_real_folder() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let outside = tempfile::tempdir().unwrap();
+    link_folder(outside.path(), &p.join("data"));
+    let ws = Engine::open(p).unwrap().create("dev", None).unwrap();
+    for data in [p.join("data"), file(&ws, "data")] {
+        fs::remove_file(data).unwrap();
+    }
+    put(p, "data/new", "new\n");
+    assert!(shadow(p, &["sync", "dev"]).status().unwrap().success());
+    assert_eq!(read(file(&ws, "data/new")), "new\n");
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_project_whose_shadow_folders_are_links_is_refused() {
+    for name in [
+        ".shadow",
+        ".shadow-workspaces",
+        ".shadow/creating",
+        ".shadow/undo",
+        ".shadow/merge.lock",
+        ".shadow/undo/op",
+        ".shadow/staging/dev",
+    ] {
+        let proj = project(&[("a.txt", "a\n")]);
+        let outside = tempfile::tempdir().unwrap();
+        put(outside.path(), "check-1/keep.txt", "keep\n");
+        let link = proj.path().join(name);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        link_folder(outside.path(), &link);
+        let out = shadow(proj.path(), &["init"]).output().unwrap();
+        assert!(!out.status.success(), "{name}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("is a link"), "{name}: {err}");
+        assert_eq!(read(outside.path().join("check-1/keep.txt")), "keep\n");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1, "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn files_are_not_changed_through_links() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    fs::write(outside.path(), "keep\n").unwrap();
+    let engine = Engine::open(p).unwrap();
+    let ws = engine.create("dev", None).unwrap();
+    drop(engine);
+
+    let link = |rel: &str| std::os::unix::fs::symlink(outside.path(), p.join(rel)).unwrap();
+    link("AGENTS.md");
+    assert!(!shadow(p, &["init", "--agents"]).status().unwrap().success());
+    fs::create_dir_all(p.join(".shadow/busy")).unwrap();
+    link(&format!(".shadow/busy/{}", ws.id));
+    let exec = ["exec", "dev", "--", "true"];
+    assert!(!shadow(p, &exec).status().unwrap().success());
+    link(".shadow/merge.lock");
+    assert!(!shadow(p, &["merge", "dev"]).status().unwrap().success());
+    assert_eq!(read(outside.path()), "keep\n");
+}
+
+#[test]
+fn only_the_owner_or_lead_restores_a_checkpoint() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    for (name, lead) in [("led", Some("boss")), ("free", None)] {
+        let mut new = vec!["new", name, "--task", "--owner", "alice"];
+        new.extend(lead.iter().flat_map(|lead| ["--agent", *lead]));
+        assert!(shadow(p, &new).status().unwrap().success());
+        let saved = json_out(
+            p,
+            &["commit", name, "-m", "one", "--agent", "alice", "--json"],
+            0,
+        );
+        let restore = ["restore", saved["id"].as_str().unwrap()];
+        assert!(!as_agent(p, "bob", &restore).status.success(), "{name}");
+        for agent in lead.into_iter().chain(["alice"]) {
+            assert!(as_agent(p, agent, &restore).status.success(), "{agent}");
+        }
+        assert!(shadow(p, &restore).status().unwrap().success());
+    }
+}
+
+#[test]
+fn a_review_copy_belongs_to_one_task_and_one_reviewer() {
+    let proj = project(&[("a.txt", "a\n")]);
+    let p = proj.path();
+    review_task(p);
+    let copy = ["path", "t.review-r1.review-bob"];
+    let release = ["release", "t", "-m", "x"];
+    assert!(as_agent(p, "r1", &release).status.success());
+
+    // The end of the name is also what bob's copies end with.
+    let odd = "r1.review-bob";
+    let claim = ["claim", "--role", "reviewer"];
+    assert!(as_agent(p, odd, &claim).status.success());
+    assert!(as_agent(p, odd, &copy).status.success());
+    assert!(!as_agent(p, "bob", &copy).status.success());
+    let save = ["commit", copy[1], "-m", "x", "--json"];
+    let saved = as_agent(p, odd, &save).stdout;
+    let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let restore = ["restore", saved["id"].as_str().unwrap()];
+    assert!(!as_agent(p, "bob", &restore).status.success());
+    assert!(as_agent(p, odd, &release).status.success());
+
+    // A plain workspace that took the name of a dropped copy is not removed with the review.
+    assert!(as_agent(p, "r1", &claim).status.success());
+    for args in [["drop", "t.review-r1"], ["new", "t.review-r1"]] {
+        assert!(shadow(p, &args).status().unwrap().success());
+    }
+    assert!(as_agent(p, "r1", &release).status.success());
+    assert!(workspace_names(p).contains(&"t.review-r1".to_string()));
 }

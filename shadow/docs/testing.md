@@ -204,6 +204,7 @@ numbers only grow; a led task refuses merge, drop and reassign by others.
 - Ctrl-C during `shadow exec ... -- sleep 30` stops the command.
 - `shadow exec x --timeout 2s -- sleep 30` stops after 2 s with exit 124.
 - A symlink in the project pointing outside it is never followed by a merge.
+- Replace `.shadow/undo` or `.shadow-workspaces` with a link: every command refuses and names it.
 - Kill a merge half-way (close the terminal), then run any shadow command:
   it recovers, and the project is either fully merged or untouched.
 - Two `shadow claim` at the same moment never get the same task.
