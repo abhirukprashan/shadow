@@ -154,7 +154,7 @@ fn conflicted() -> (tempfile::TempDir, Engine, Workspace) {
 #[test]
 fn resolved_staged_files_are_used_when_the_merge_is_retried() {
     let (proj, engine, _) = conflicted();
-    let staging = engine.staging_dir("dev").to_path_buf();
+    let staging = engine.staging_dir("dev");
 
     // Resolve one file, leave the other half done.
     fs::write(staging.join("f.txt"), "resolved\n").unwrap();
